@@ -1,0 +1,125 @@
+# Concourse
+
+<p>
+  <a href="https://github.com/Lamproom/concourse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/concourse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/concourse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/concourse?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
+  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
+</p>
+
+**One box for apps, binds, tasks, repos, files, windows and the clipboard.**
+Super+D, a few letters, Enter.
+
+A concourse is the station hall every platform opens onto. In Lamproom it is
+the launcher: [Switchyard](https://github.com/Lamproom/switchyard) tasks,
+[Waybill](https://github.com/Lamproom/waybill) cards and the other lamps are
+rows in the same box as your apps.
+
+## Why
+
+I used walker. It worked, but its backend (elephant) was the largest daemon
+on my desktop at 385 MB: 217 MB of that was 25 Go plugins mapped into
+memory, and most of the rest was an index of 427,000 files, a third of them
+in `~/go/pkg`. Over six weeks I had used it for 42 app launches, 16 file
+searches and 5 clipboard lookups. And none of it knew about my tasks,
+builds or meetings.
+
+Concourse's daemon holds clipboard history and the file index and stays
+small. The box is GTK, like every other drawer in the suite, and leaves
+memory 90 seconds after it closes.
+
+## The box
+
+Type and it searches everything at once: apps, Hyprland binds (by their
+descriptions, with the keys shown), Switchyard tasks with their last
+result, open Waybill cards, git repos under `~/Sites`, windows, the lamps'
+verbs (join the meeting, pause the music, connect the VPN), power, and the
+top few files. With nothing typed it shows what you usually pick at this
+hour, and cards for the next meeting, red Switchyard tasks and what is
+playing (F1 to F3).
+
+A prefix narrows it to one source:
+
+| Prefix | Mode | |
+|---|---|---|
+| `:` | clipboard | text and images, newest first |
+| `/` | files | the index, fresh and at-work paths first |
+| `.` | symbols | emoji with GTK's keywords, arrows, math, Greek |
+| `$` | windows | grouped by workspace; workspace 10 is the agents' |
+| `!` | notifications | Telegraph's, `!2d deploy` for two days |
+| `?` | transcripts | lines from Logbook recordings |
+| `+` | new task | `+fix the lamp project:tannoy +bug`; the project comes from the focused terminal's repo |
+| `=` | math | `2^10 + 15% of 80` |
+| `>` | shell | Enter runs it quietly, Ctrl+Enter in the terminal |
+
+A Switchyard task with ` @fri 17:30` after its name runs then.
+
+Every row has more than one thing to do. Enter is the main one, and
+Ctrl+Enter, Shift+Enter and Ctrl+letter do the rest: a repo opens a
+terminal there, the editor or the folder; a task shows its log in the terminal (Ctrl+Enter),
+acks (Ctrl+A) or stops (Ctrl+S); a clip pins (Ctrl+P) or forgets (Ctrl+D);
+a window comes here (Shift+Enter) or closes (Ctrl+W). Tab lists them all.
+The footer always says what the keys do to the selected row. Reboot and
+shut down ask for a second Enter, and say which builds are still running.
+
+Apps start in their own systemd scope, so they are not the box's children
+and the OOM killer sees each one alone.
+
+## Clipboard history
+
+The daemon runs `wl-paste --watch` for text and for images. It skips what
+password managers mark sensitive, keeps what looks like a token or a key
+for 10 minutes only, and keeps 200 entries (pinned ones never go). Enter
+on a clip pastes it into the window you came from (Ctrl+Shift+V in a
+terminal); Ctrl+Enter only copies.
+
+The waybar lamp says whether it is recording: green while it is, amber
+while a screen share hides previews, dim while paused, red when the
+watcher is down. A click opens the history; a right click pauses it for 30
+minutes or resumes it.
+
+While Hyprland reports a screen capture, clipboard, window and notification
+rows show only what kind of row they are. After a share earlier in the day,
+each open hides them for a moment until the daemon says no share started.
+
+## Scripts
+
+`concourse --dmenu` reads lines on stdin and prints the one you pick
+exactly as it was sent (leading spaces and all), or its number with
+`--index`. Closing the box exits 1.
+
+    printf 'Lock\nSuspend\nReboot\n' | concourse --dmenu --placeholder Power
+
+## Install
+
+    sudo pacman -S --needed gtk4 gtk4-layer-shell wl-clipboard wtype fd
+    git clone https://github.com/Lamproom/concourse.git ~/Sites/concourse
+    cd ~/Sites/concourse && cargo build --release
+    install -Dm755 target/release/concourse target/release/concourse-board -t ~/.local/bin/
+    concourse doctor
+
+The daemon starts the first time waybar runs `concourse bar`. To start it
+with the session instead, copy `packaging/systemd/concourse.service` to
+`~/.config/systemd/user/`, set `ExecStart=%h/.local/bin/concourse daemon`
+and `systemctl --user enable --now concourse`.
+
+`packaging/examples/` has the Hyprland binds (Super+D, Super+V for files,
+Super+Alt+V for the clipboard, Super+O for symbols, Alt+Tab), the waybar
+module and its colors, and `config.toml` with every default.
+
+## Configuration
+
+`~/.config/concourse/config.toml`; every key is optional and
+`packaging/examples/config.toml` explains each one. The ones people change:
+`files.roots` and `files.exclude` (what the index covers), `repos.roots`,
+`launch.terminal`, `clip.paste` and `board.linger`. A config that does not
+parse is reported in the box, and the defaults run.
+
+The box takes the suite's look from bar-anchor. Restyle every drawer in
+`~/.config/bar-anchor/style.css` or only this one in
+`~/.config/concourse/style.css`.
+
+## License
+
+MIT
