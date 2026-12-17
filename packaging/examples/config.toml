@@ -1,0 +1,56 @@
+# ~/.config/concourse/config.toml: every key here is the default. Delete
+# what you don't change.
+
+[board]
+width = 640.0
+# Seconds the box stays in memory after it closes, so the next open is
+# instant. 0 exits at once.
+linger = 90
+max_rows = 40
+
+[launch]
+# Start apps in a systemd user scope of their own (systemd-run --scope).
+scope = true
+# The terminal for Terminal=true apps, `>` lines, logs and repos.
+terminal = ["kitty"]
+# Window classes that paste with Ctrl+Shift+V instead of Ctrl+V.
+terminal_classes = ["kitty", "float-term", "foot", "Alacritty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty"]
+
+[files]
+# Folders to index, and fd --exclude globs to leave out below them. Hidden
+# files and what .gitignore lists are left out too.
+roots = ["~"]
+exclude = ["go/pkg", "Android/Sdk", "Rime/backups", "node_modules", "target", ".godot", "__pycache__", ".venv", "venv"]
+# Rebuild when file search opens and the index is older than this (seconds).
+fresh = 60
+# And in the background this often (minutes, 0 for never).
+every = 10
+
+[repos]
+# Git repos up to two levels below these folders are rows of their own.
+roots = ["~/Sites"]
+# Ctrl+Enter on a repo opens this in the terminal there.
+editor = "nvim"
+
+[clip]
+record = true
+max_items = 200
+# Minutes an entry that looks like a token or a key is kept.
+secret_minutes = 10
+# Enter pastes into the window you came from; Ctrl+Enter only copies.
+paste = true
+
+[web]
+search = "https://www.google.com/search?q={}"
+
+# Rows from the other Lamproom apps. Each is skipped when its program is
+# not installed.
+[lamps]
+switchyard = true
+waybill = true
+telegraph = true
+timetable = true
+tannoy = true
+logbook = true
+tablet = true
+layover = true

@@ -1,0 +1,27 @@
+# Optional: starts the Concourse daemon (clipboard history, the screen share
+# watch, the file index) with the graphical session. Without it, `concourse
+# bar` starts the daemon the first time waybar runs it.
+#
+#   systemctl --user enable --now concourse.service
+#
+# For a ~/.local/bin install, copy it to ~/.config/systemd/user/ and set
+# ExecStart=%h/.local/bin/concourse daemon.
+
+[Unit]
+Description=Concourse: clipboard history and the file index for the launcher
+Documentation=https://github.com/Lamproom/concourse
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/concourse daemon
+# Back after a crash, and after an upgrade retires the old daemon (exit 0).
+Restart=always
+RestartSec=2
+# 75: another daemon (one the bar started) holds the lock. One is running,
+# so stop trying, and do not call it a failure.
+RestartPreventExitStatus=75
+SuccessExitStatus=75
+
+[Install]
+WantedBy=graphical-session.target

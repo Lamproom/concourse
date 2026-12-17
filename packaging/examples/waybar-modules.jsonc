@@ -1,0 +1,9 @@
+// The clipboard lamp. Add "custom/concourse" to a modules list.
+"custom/concourse": {
+  "exec": "concourse bar",
+  "return-type": "json",
+  "format": "{}",
+  "tooltip": true,
+  "on-click": "concourse toggle clip",
+  "on-click-right": "concourse clip toggle"
+}

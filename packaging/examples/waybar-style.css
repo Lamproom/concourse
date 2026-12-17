@@ -1,0 +1,6 @@
+/* The clipboard lamp: green while recording, amber while a screen share
+   hides previews, dim while paused or off, red when the watcher is down. */
+#custom-concourse { color: #a3be8c; }
+#custom-concourse.hidden { color: #ebcb8b; }
+#custom-concourse.paused, #custom-concourse.off { color: #6c7380; }
+#custom-concourse.broken { color: #ea858e; }
