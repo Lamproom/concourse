@@ -1,0 +1,484 @@
+//! `concourse daemon`: the only part that always runs. It keeps
+//!
+//! - clipboard history: two `wl-paste --watch` children (text and images)
+//!   hand each copy to `concourse __store`;
+//! - the screen share watch, from Hyprland's event socket;
+//! - the file index, rebuilt with `fd` when the box asks and every few
+//!   minutes;
+//!
+//! and answers on `daemon.sock` (see `protocol`). One runs per runtime
+//! folder: a second exits with 75. When its binary is replaced it exits
+//! 0, and systemd (or the next `concourse bar`) starts the new one.
+
+use concourse_core::clip::Store;
+use concourse_core::config::Config;
+use concourse_core::proc;
+use concourse_core::protocol::{Recording, Request, State};
+use concourse_core::share::Shares;
+use concourse_core::{files, paths, time};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Exit code when another daemon holds the lock.
+const TAKEN: i32 = 75;
+
+/// Asks the daemon; with `start`, starts one when none answers.
+pub fn request(req: &Request, start: bool) -> Result<State, String> {
+    let try_once = || -> Option<State> {
+        let mut s = UnixStream::connect(paths::daemon_socket()).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        writeln!(s, "{}", serde_json::to_string(req).ok()?).ok()?;
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).ok()?;
+        serde_json::from_str(line.trim()).ok()
+    };
+    if let Some(s) = try_once() {
+        return Ok(s);
+    }
+    if !start {
+        return Err("the daemon is not running".into());
+    }
+    spawn()?;
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(s) = try_once() {
+            return Ok(s);
+        }
+    }
+    Err("the daemon did not start; run concourse daemon to see why".into())
+}
+
+/// Starts a daemon in the background.
+pub fn spawn() -> Result<(), String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    proc::detach(&[me.display().to_string(), "daemon".into()], None).map_err(|e| e.to_string())
+}
+
+#[derive(Default)]
+struct Inner {
+    paused_until: Option<f64>,
+    shares: Shares,
+    /// Why the clipboard watcher is down, while it is.
+    watcher: Option<String>,
+    config_problem: Option<String>,
+    record: bool,
+    indexing: bool,
+    files: usize,
+    indexed_at: Option<f64>,
+    subscribers: Vec<Sender<String>>,
+    last_sent: String,
+}
+
+type Shared = Arc<Mutex<Inner>>;
+
+fn state(i: &Inner, now: f64) -> State {
+    let recording = if !i.record {
+        Recording::Off
+    } else if i.paused_until.is_some_and(|t| t == 0.0 || t > now) {
+        Recording::Paused
+    } else if i.watcher.is_some() {
+        Recording::Broken
+    } else {
+        Recording::On
+    };
+    State {
+        version: concourse_core::VERSION.into(),
+        recording,
+        paused_until: i.paused_until.filter(|t| *t == 0.0 || *t > now),
+        share: i.shares.verdict(now),
+        clips: Store::new(paths::clip_dir()).list(now).len(),
+        files: i.files,
+        indexed_at: i.indexed_at,
+        indexing: i.indexing,
+        problem: i.watcher.clone().or_else(|| i.config_problem.clone()),
+    }
+}
+
+/// Sends the state to every subscriber when it changed.
+fn publish(d: &Shared) {
+    let mut i = d.lock().unwrap();
+    let s = state(&i, time::now());
+    let line = serde_json::to_string(&s).unwrap();
+    if line == i.last_sent {
+        return;
+    }
+    i.last_sent = line.clone();
+    i.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+}
+
+pub fn run() -> i32 {
+    let dir = paths::runtime_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("concourse: {}: {e}", dir.display());
+        return 1;
+    }
+    let lock = match OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths::daemon_lock())
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("concourse: {e}");
+            return 1;
+        }
+    };
+    if lock.try_lock().is_err() {
+        eprintln!("concourse: a daemon is already running");
+        return TAKEN;
+    }
+    let _ = std::fs::remove_file(paths::daemon_socket());
+    let listener = match UnixListener::bind(paths::daemon_socket()) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("concourse: {}: {e}", paths::daemon_socket().display());
+            return 1;
+        }
+    };
+    let (cfg, problem) = Config::load();
+    if let Some(p) = &problem {
+        eprintln!("concourse: {p}; using the defaults");
+    }
+    ensure_wayland_display();
+    let d: Shared = Arc::new(Mutex::new(Inner {
+        paused_until: read_pause(),
+        config_problem: problem,
+        record: cfg.clip.record,
+        indexed_at: index_time(),
+        files: count_lines(&paths::files_index()),
+        ..Inner::default()
+    }));
+    if cfg.clip.record {
+        for kind in ["text", "image"] {
+            let d = d.clone();
+            std::thread::spawn(move || watch_clipboard(d, kind));
+        }
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || watch_screencast(d));
+    }
+    let (index_tx, index_rx) = mpsc::channel::<u64>();
+    {
+        let d = d.clone();
+        let cfg = cfg.clone();
+        std::thread::spawn(move || indexer(d, cfg, index_rx));
+    }
+    if cfg.files.every > 0 {
+        let tx = index_tx.clone();
+        let every = Duration::from_secs(cfg.files.every * 60);
+        std::thread::spawn(move || {
+            // The first run waits a minute: login is busy enough.
+            std::thread::sleep(Duration::from_secs(60));
+            loop {
+                let _ = tx.send(cfg.files.every * 60 / 2);
+                std::thread::sleep(every);
+            }
+        });
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || ticker(d));
+    }
+    std::thread::spawn(watch_own_binary);
+    eprintln!("concourse {}: daemon up", concourse_core::VERSION);
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let d = d.clone();
+        let tx = index_tx.clone();
+        std::thread::spawn(move || serve(d, stream, tx));
+    }
+    0
+}
+
+fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let req: Request = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut s = &stream;
+            let _ = writeln!(s, "{}", serde_json::json!({ "error": e.to_string() }));
+            return;
+        }
+    };
+    let now = time::now();
+    match &req {
+        Request::State | Request::Subscribe | Request::Quit => {}
+        Request::Pause { secs } => {
+            let until = if *secs == 0 { 0.0 } else { now + *secs as f64 };
+            d.lock().unwrap().paused_until = Some(until);
+            write_pause(Some(until));
+        }
+        Request::Resume => {
+            d.lock().unwrap().paused_until = None;
+            write_pause(None);
+        }
+        Request::Reindex { fresh } => {
+            let _ = index.send(*fresh);
+        }
+    }
+    if matches!(req, Request::Pause { .. } | Request::Resume) {
+        publish(&d);
+    }
+    let reply = serde_json::to_string(&state(&d.lock().unwrap(), now)).unwrap();
+    let mut s = &stream;
+    if writeln!(s, "{reply}").is_err() {
+        return;
+    }
+    match req {
+        Request::Quit => std::process::exit(0),
+        Request::Subscribe => {
+            let (tx, rx) = mpsc::channel();
+            d.lock().unwrap().subscribers.push(tx);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            for line in rx {
+                if writeln!(s, "{line}").is_err() {
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_pause() -> Option<f64> {
+    let t: f64 = std::fs::read_to_string(paths::pause_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    (t == 0.0 || t > time::now()).then_some(t)
+}
+
+fn write_pause(until: Option<f64>) {
+    match until {
+        Some(t) => {
+            let _ = std::fs::write(paths::pause_file(), format!("{t}"));
+        }
+        None => {
+            let _ = std::fs::remove_file(paths::pause_file());
+        }
+    }
+}
+
+fn index_time() -> Option<f64> {
+    let now = time::now();
+    files::age(&paths::files_index(), now).map(|a| now - a)
+}
+
+fn count_lines(p: &std::path::Path) -> usize {
+    std::fs::read(p)
+        .map(|b| b.iter().filter(|c| **c == b'\n').count())
+        .unwrap_or(0)
+}
+
+/// Under systemd the session's WAYLAND_DISPLAY may not be imported yet;
+/// Hyprland's lock file names it.
+fn ensure_wayland_display() {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") else {
+        return;
+    };
+    let rt = std::path::PathBuf::from(rt);
+    if let Ok(rd) = std::fs::read_dir(&rt) {
+        let mut socks: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+            .collect();
+        socks.sort();
+        if let Some(s) = socks.first() {
+            // SAFETY: set before any thread starts.
+            unsafe { std::env::set_var("WAYLAND_DISPLAY", s) };
+        }
+    }
+}
+
+/// Keeps one `wl-paste --type KIND --watch concourse __store` running.
+fn watch_clipboard(d: Shared, kind: &'static str) {
+    let me = std::env::current_exe().unwrap_or_else(|_| "concourse".into());
+    let mut backoff = 1;
+    loop {
+        let start = std::time::Instant::now();
+        let mut c = Command::new(paths::program("wl-paste"));
+        c.args(["--type", kind, "--watch"])
+            .arg(&me)
+            .arg("__store")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        // Die with the daemon.
+        unsafe {
+            c.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let why = match c.spawn() {
+            Ok(mut child) => {
+                if d.lock().unwrap().watcher.take().is_some() {
+                    publish(&d);
+                }
+                match child.wait() {
+                    Ok(s) => format!("wl-paste ({kind}) exited ({s})"),
+                    Err(e) => format!("wl-paste ({kind}): {e}"),
+                }
+            }
+            Err(e) => format!("wl-paste: {e}"),
+        };
+        eprintln!("concourse: {why}");
+        d.lock().unwrap().watcher = Some(why);
+        publish(&d);
+        if start.elapsed() > Duration::from_secs(60) {
+            backoff = 1;
+        }
+        std::thread::sleep(Duration::from_secs(backoff));
+        backoff = (backoff * 2).min(30);
+    }
+}
+
+fn hypr_event_socket() -> Option<std::path::PathBuf> {
+    let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("hypr");
+    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") {
+        let p = base.join(sig).join(".socket2.sock");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut found: Vec<_> = std::fs::read_dir(&base)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path().join(".socket2.sock");
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((t, p))
+        })
+        .collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.into_iter().map(|f| f.1).next()
+}
+
+fn watch_screencast(d: Shared) {
+    let mut first = true;
+    loop {
+        if let Some(sock) = hypr_event_socket()
+            && let Ok(s) = UnixStream::connect(&sock)
+        {
+            if !first {
+                // What happened while we were away is unknown.
+                d.lock().unwrap().shares = Shares::unsure(time::now());
+                publish(&d);
+            }
+            first = false;
+            for line in BufReader::new(s).lines() {
+                let Ok(line) = line else { break };
+                if d.lock().unwrap().shares.feed(&line, time::now()) {
+                    publish(&d);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
+    while let Ok(fresh) = rx.recv() {
+        let now = time::now();
+        let age = files::age(&paths::files_index(), now);
+        if age.is_some_and(|a| a < fresh as f64) {
+            continue;
+        }
+        d.lock().unwrap().indexing = true;
+        publish(&d);
+        let started = std::time::Instant::now();
+        let result = build_index(&cfg);
+        {
+            let mut i = d.lock().unwrap();
+            i.indexing = false;
+            match result {
+                Ok(n) => {
+                    i.files = n;
+                    i.indexed_at = Some(time::now());
+                    eprintln!(
+                        "concourse: indexed {n} paths in {:.1} s",
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => eprintln!("concourse: file index: {e}"),
+            }
+        }
+        publish(&d);
+        // A burst of asks (several opens) needs one run.
+        while rx.try_recv().is_ok() {}
+    }
+}
+
+fn build_index(cfg: &Config) -> Result<usize, String> {
+    let mut args = files::fd_args(&cfg.files);
+    args.insert(0, "2".into());
+    args.insert(0, "--threads".into());
+    let mut c = Command::new(paths::program("fd"));
+    c.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    unsafe {
+        c.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+            Ok(())
+        });
+    }
+    let mut child = c.spawn().map_err(|e| format!("fd: {e}"))?;
+    let out = child.stdout.take().unwrap();
+    let lines = BufReader::new(out).lines().map_while(Result::ok);
+    let n = files::write_index(&paths::files_index(), lines).map_err(|e| e.to_string())?;
+    let _ = child.wait();
+    Ok(n)
+}
+
+/// Once a second: time moves the share verdict and ends pauses; once a
+/// minute, expired clipboard entries leave the disk.
+fn ticker(d: Shared) {
+    let store = Store::new(paths::clip_dir());
+    let mut n = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        publish(&d);
+        n += 1;
+        if n.is_multiple_of(60) {
+            let _ = store.expire(time::now());
+        }
+    }
+}
+
+/// Leaves when the binary is replaced (an upgrade), so the new one runs.
+fn watch_own_binary() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let first = stamp(&exe);
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        // A replaced binary shows up as "(deleted)" on the old path.
+        let gone = std::fs::read_link("/proc/self/exe")
+            .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+            .unwrap_or(false);
+        if gone || stamp(&exe) != first {
+            eprintln!("concourse: the binary changed; leaving for the new one");
+            std::process::exit(0);
+        }
+    }
+}
