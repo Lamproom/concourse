@@ -1,0 +1,1786 @@
+//! The box: a query line, the rows that answer it, and a footer that says
+//! what the keys do to the selected row.
+
+use crate::act;
+use crate::sources::{self, Here, Part};
+use bar_anchor::BarHint;
+use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
+use bar_anchor::widgets::{Again, Footer, Notice, Tone as NoticeTone, key_badge, label};
+use concourse_core::clip::{Kind, Store};
+use concourse_core::config::Config;
+use concourse_core::files::Indexed;
+use concourse_core::history::History;
+use concourse_core::item::{Action, Icon, Item, Key, Source, Tone};
+use concourse_core::lamps::{
+    self, Card, Day, Note, NoteQuery, Recording, Tablet, Tannoy, YardTask,
+};
+use concourse_core::protocol::{BoardCmd, Dmenu, Picked, Request, State};
+use concourse_core::query::{self, Mode};
+use concourse_core::repos::Repo;
+use concourse_core::rows::{self, Ctx, Verbs};
+use concourse_core::share::Verdict;
+use concourse_core::symbols::Symbol;
+use concourse_core::{calc, files, matcher, paths, power, time};
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub enum Msg {
+    /// Another app's drawer opened: close this one.
+    OtherDrawerOpened,
+    /// A command from `concourse`, with its connection (a dmenu answers on
+    /// it).
+    Cmd(BoardCmd, UnixStream),
+    Part(Part),
+    /// A `Run` row finished.
+    Ran(Result<(), String>),
+    /// The screen share check after an open.
+    ShareCheck(Option<State>),
+    ConfigChanged,
+}
+
+const APP_CSS: &str = include_str!("style.css");
+
+/// What hides a private row's title while the screen is shared.
+const HIDDEN: &str = "Hidden while the screen is shared";
+
+/// Rows a mixed search shows from the file index, under the rest.
+const MIXED_FILES: usize = 4;
+
+#[derive(Default)]
+struct Data {
+    apps: Vec<Item>,
+    binds: Vec<Item>,
+    yard: Vec<YardTask>,
+    running: Vec<String>,
+    cards: Vec<Card>,
+    repos: Vec<Repo>,
+    agenda: Vec<Day>,
+    tannoy: Option<Tannoy>,
+    tablet: Option<Tablet>,
+    layover: bool,
+    files: Option<Arc<Vec<Indexed>>>,
+    /// The index's build time when it was read.
+    files_built: Option<f64>,
+    symbols: Option<Arc<Vec<Symbol>>>,
+    symbol_rows: Option<Rc<Vec<Item>>>,
+    notes: Option<Result<Vec<Note>, String>>,
+    notes_since: String,
+    recordings: Option<Vec<Recording>>,
+    transcripts: HashMap<String, Rc<String>>,
+    state: Option<State>,
+    /// When each source was last asked for.
+    asked: HashMap<&'static str, Instant>,
+}
+
+/// One open's state, forgotten on close.
+#[derive(Default)]
+struct Open {
+    base: Mode,
+    alt_tab: bool,
+    dmenu: Option<(Dmenu, UnixStream)>,
+    /// Private rows are hidden: the screen is (or may be) shared.
+    hidden: bool,
+    /// The actions of this row are listed instead of the rows.
+    acts_of: Option<Item>,
+    busy: bool,
+    /// The focused window's working directory, for a new task's project.
+    cwd: Option<PathBuf>,
+}
+
+pub struct Board {
+    app: gtk::Application,
+    drawer: Rc<Drawer>,
+    tx: async_channel::Sender<Msg>,
+    cfg: RefCell<Config>,
+    data: RefCell<Data>,
+    here: RefCell<Here>,
+    history: RefCell<History>,
+    open: RefCell<Open>,
+    shown: RefCell<Vec<Item>>,
+    selected: Cell<usize>,
+    row_widgets: RefCell<Vec<gtk::Box>>,
+    again: RefCell<Again>,
+    linger: RefCell<Option<glib::SourceId>>,
+    thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
+    /// The mixed box's file rows and the text they answer.
+    mixed_files: RefCell<(String, Vec<Item>)>,
+    files_timer: RefCell<Option<glib::SourceId>>,
+
+    entry: gtk::Entry,
+    chip: gtk::Label,
+    notice: Notice,
+    banner: gtk::Label,
+    cards: gtk::Box,
+    list: gtk::Box,
+    scroller: gtk::ScrolledWindow,
+    footer: Footer,
+}
+
+fn ask<F>(tx: &async_channel::Sender<Msg>, f: F)
+where
+    F: FnOnce() -> Vec<Part> + Send + 'static,
+{
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        for p in f() {
+            let _ = tx.send_blocking(Msg::Part(p));
+        }
+    });
+}
+
+impl Board {
+    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, plain: bool) -> Rc<Board> {
+        let (cfg, problem) = Config::load();
+
+        let entry = gtk::Entry::new();
+        entry.add_css_class("search");
+        entry.set_hexpand(true);
+        let chip = label("", &["chip"]);
+        chip.set_valign(gtk::Align::Center);
+        chip.set_visible(false);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        top.add_css_class("query");
+        top.append(&chip);
+        top.append(&entry);
+
+        let notice = Notice::new();
+        if let Some(p) = &problem {
+            notice.set_standing(Some((&format!("{p}; the defaults run"), NoticeTone::Error)));
+        }
+        let banner = label("", &["strip", "caution", "banner"]);
+        banner.set_visible(false);
+        banner.set_wrap(true);
+
+        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        cards.add_css_class("cards");
+        cards.set_homogeneous(true);
+        cards.set_visible(false);
+
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        list.add_css_class("rows");
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_max_content_height(460);
+        scroller.set_child(Some(&list));
+        scroller.set_vexpand(true);
+
+        let footer = Footer::new();
+
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        panel.add_css_class("panel");
+        panel.append(&top);
+        panel.append(notice.widget());
+        panel.append(&banner);
+        panel.append(&cards);
+        panel.append(&scroller);
+        panel.append(footer.widget());
+
+        let drawer = Drawer::new(
+            app,
+            &panel,
+            Options {
+                width: cfg.board.width,
+                max_height: 0.7,
+                ..if plain {
+                    Options {
+                        layer: false,
+                        join_drawers: false,
+                        plain_size: (cfg.board.width as i32, 560),
+                        ..Options::new("concourse", "Concourse")
+                    }
+                } else {
+                    Options::new("concourse", "Concourse")
+                }
+            },
+        );
+        bar_anchor::look::install(
+            drawer.window(),
+            "concourse",
+            APP_CSS,
+            Some(paths::config_dir().join("style.css")),
+        );
+
+        let d = Rc::new(Board {
+            app: app.clone(),
+            drawer,
+            tx,
+            cfg: RefCell::new(cfg),
+            data: RefCell::new(Data::default()),
+            here: RefCell::new(Here::default()),
+            history: RefCell::new(History::load(&paths::history_file())),
+            open: RefCell::new(Open::default()),
+            shown: RefCell::new(vec![]),
+            selected: Cell::new(0),
+            row_widgets: RefCell::new(vec![]),
+            again: RefCell::new(Again::default()),
+            linger: RefCell::new(None),
+            thumbs: RefCell::new(HashMap::new()),
+            mixed_files: RefCell::new((String::new(), vec![])),
+            files_timer: RefCell::new(None),
+            entry,
+            chip,
+            notice,
+            banner,
+            cards,
+            list,
+            scroller,
+            footer,
+        });
+        d.connect();
+        d.refresh(true);
+        d
+    }
+
+    pub fn drawer(&self) -> &Rc<Drawer> {
+        &self.drawer
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        self.entry.connect_changed(move |_| {
+            if let Some(d) = w.upgrade() {
+                d.selected.set(0);
+                d.again.borrow_mut().reset();
+                d.render();
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, mods| match w.upgrade() {
+            Some(d) => d.key(key, mods),
+            None => glib::Propagation::Proceed,
+        });
+        let w = Rc::downgrade(self);
+        keys.connect_key_released(move |_, key, _, _| {
+            if let Some(d) = w.upgrade()
+                && matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R)
+                && d.open.borrow().alt_tab
+                && d.drawer.is_open()
+            {
+                d.activate(Key::Enter);
+            }
+        });
+        self.drawer.window().add_controller(keys);
+
+        let w = Rc::downgrade(self);
+        self.drawer.on_close(move |_| {
+            if let Some(d) = w.upgrade() {
+                d.closed();
+            }
+        });
+        let w = Rc::downgrade(self);
+        self.drawer.on_hidden(move || {
+            if let Some(d) = w.upgrade() {
+                d.start_linger();
+            }
+        });
+        self.start_linger();
+    }
+
+    // ------------------------------------------------------------ messages
+
+    pub fn handle(self: &Rc<Self>, msg: Msg) {
+        match msg {
+            Msg::OtherDrawerOpened => {
+                self.drawer.close(Close::OtherDrawer);
+            }
+            Msg::Cmd(cmd, stream) => self.command(cmd, stream),
+            Msg::Part(p) => self.part(p),
+            Msg::Ran(r) => {
+                self.open.borrow_mut().busy = false;
+                match r {
+                    Ok(()) => {
+                        self.drawer.close(Close::Asked);
+                    }
+                    Err(e) => {
+                        let e = if e.is_empty() {
+                            "it failed and said nothing".to_string()
+                        } else {
+                            e
+                        };
+                        self.notice
+                            .flash(&e, NoticeTone::Error, NoticeTone::Error.lasts());
+                        self.footer_hints();
+                    }
+                }
+            }
+            Msg::ShareCheck(s) => {
+                let sharing = s.as_ref().is_some_and(|s| s.share == Verdict::Sharing);
+                if let Some(s) = s {
+                    self.data.borrow_mut().state = Some(s);
+                }
+                if !sharing && self.open.borrow().hidden {
+                    self.open.borrow_mut().hidden = false;
+                    self.render();
+                }
+            }
+            Msg::ConfigChanged => {
+                let (cfg, problem) = Config::load();
+                match problem {
+                    Some(p) => self.notice.set_standing(Some((
+                        &format!("{p}; the last good config runs"),
+                        NoticeTone::Error,
+                    ))),
+                    None => {
+                        self.notice.set_standing(None);
+                        self.drawer.set_geometry(cfg.board.width, 0.7, 8.0);
+                        *self.cfg.borrow_mut() = cfg;
+                    }
+                }
+            }
+        }
+    }
+
+    fn part(self: &Rc<Self>, p: Part) {
+        {
+            let mut d = self.data.borrow_mut();
+            match p {
+                Part::Apps(v) => d.apps = v,
+                Part::Binds(v) => d.binds = v,
+                Part::Yard(v) => d.yard = v,
+                Part::Running(v) => d.running = v,
+                Part::Cards(v) => d.cards = v,
+                Part::Repos(v) => d.repos = v,
+                Part::Agenda(v) => d.agenda = v,
+                Part::Tannoy(v) => d.tannoy = v,
+                Part::Tablet(v) => d.tablet = v,
+                Part::Layover(v) => d.layover = v,
+                Part::Files(v) => {
+                    d.files_built = d.state.as_ref().and_then(|s| s.indexed_at);
+                    d.files = Some(v);
+                }
+                Part::Symbols(v) => {
+                    d.symbols = Some(v);
+                    d.symbol_rows = None;
+                }
+                Part::Notes(v) => d.notes = Some(v),
+                Part::Recordings(v) => d.recordings = Some(v),
+                Part::Daemon(s) => {
+                    let rebuilt =
+                        s.as_ref().and_then(|s| s.indexed_at) != d.files_built && d.files.is_some();
+                    d.state = s;
+                    if rebuilt {
+                        d.asked.remove("files");
+                    }
+                }
+            }
+        }
+        if self.drawer.is_open() {
+            self.render();
+        }
+    }
+
+    fn command(self: &Rc<Self>, cmd: BoardCmd, stream: UnixStream) {
+        match cmd {
+            BoardCmd::Toggle {
+                mode,
+                query,
+                alt_tab,
+            } => {
+                let same = self.open.borrow().base == mode && self.open.borrow().dmenu.is_none();
+                if alt_tab && self.drawer.is_open() && self.open.borrow().alt_tab {
+                    self.step(1, true);
+                    return;
+                }
+                match self.drawer.toggle(same) {
+                    ToggleAction::Hide => {
+                        self.drawer.close(Close::Asked);
+                    }
+                    ToggleAction::Open | ToggleAction::Switch => {
+                        self.show(mode, &query, alt_tab, None)
+                    }
+                    ToggleAction::Ignore => {}
+                }
+            }
+            BoardCmd::Open { mode, query } => self.show(mode, &query, false, None),
+            BoardCmd::Hide => {
+                self.drawer.close(Close::Asked);
+            }
+            BoardCmd::Dmenu(dm) => self.show(Mode::Dmenu, "", false, Some((dm, stream))),
+            BoardCmd::Quit => self.drawer.quit(&self.app),
+        }
+    }
+
+    // ------------------------------------------------------------ open, close
+
+    /// Screenshot mode: opens on `mode` with `text`, waits for the sources,
+    /// saves the panel and quits.
+    pub fn shoot(self: &Rc<Self>, out: PathBuf, mode: Mode, text: &str) {
+        self.show(mode, "", false, None);
+        let w = Rc::downgrade(self);
+        let text = text.to_string();
+        // The text goes in once the sources have answered, as if typed.
+        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+            if let Some(d) = w.upgrade() {
+                d.entry.set_text(&text);
+                d.entry.set_position(-1);
+            }
+        });
+        self.drawer
+            .shoot(out, Duration::from_millis(2200), self.app.clone());
+    }
+
+    fn show(
+        self: &Rc<Self>,
+        mode: Mode,
+        text: &str,
+        alt_tab: bool,
+        dmenu: Option<(Dmenu, UnixStream)>,
+    ) {
+        if let Some(id) = self.linger.borrow_mut().take() {
+            id.remove();
+        }
+        // A dmenu still waiting gets "nothing" before another takes its place.
+        self.answer(None);
+        let fresh = !self.drawer.is_open();
+        if fresh {
+            *self.here.borrow_mut() = sources::here();
+            let mut d = self.data.borrow_mut();
+            d.notes_since.clear();
+            d.asked.remove("recordings");
+        }
+        let share = self
+            .data
+            .borrow()
+            .state
+            .as_ref()
+            .map_or(Verdict::Clear, |s| s.share);
+        {
+            let mut o = self.open.borrow_mut();
+            let cwd = if fresh {
+                sources::leaf_cwd(self.here.borrow().pid)
+            } else {
+                o.cwd.take()
+            };
+            *o = Open {
+                base: mode,
+                alt_tab,
+                dmenu,
+                hidden: share != Verdict::Clear,
+                acts_of: None,
+                busy: false,
+                cwd,
+            };
+        }
+        let placeholder = match &self.open.borrow().dmenu {
+            Some((dm, _)) if !dm.placeholder.is_empty() => dm.placeholder.clone(),
+            _ => mode.placeholder().to_string(),
+        };
+        self.entry.set_placeholder_text(Some(&placeholder));
+        self.again.borrow_mut().reset();
+        // Setting the text renders (and selects the first row); the open
+        // renders again in case it did not change.
+        self.entry.set_text(text);
+        self.entry.set_position(-1);
+        // Alt+Tab starts on the window before this one.
+        self.selected.set(usize::from(alt_tab));
+        self.refresh(false);
+        let anchor = bar_anchor::anchor("waybar", BarHint::default(), true);
+        self.drawer.open(anchor, |_| self.render());
+        self.entry.grab_focus();
+        if share == Verdict::Probe {
+            // A share that started since the last look shows within this
+            // much; until then private rows stay hidden.
+            let tx = self.tx.clone();
+            glib::timeout_add_local_once(
+                Duration::from_secs_f64(concourse_core::share::PROBE_SECS),
+                move || {
+                    std::thread::spawn(move || {
+                        let s = sources::daemon_state(&Request::State);
+                        let _ = tx.send_blocking(Msg::ShareCheck(s));
+                    });
+                },
+            );
+        }
+        if alt_tab && fresh {
+            // A quick Alt+Tab (released before the box was up) switches at
+            // once.
+            let w = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                if let Some(d) = w.upgrade()
+                    && d.drawer.is_open()
+                    && d.open.borrow().alt_tab
+                    && !alt_held(d.drawer.window())
+                {
+                    d.activate(Key::Enter);
+                }
+            });
+        }
+    }
+
+    fn closed(&self) {
+        self.answer(None);
+        let mut o = self.open.borrow_mut();
+        o.alt_tab = false;
+        o.acts_of = None;
+    }
+
+    /// Answers a waiting dmenu: the picked line, or nothing.
+    fn answer(&self, pick: Option<usize>) {
+        let Some((dm, mut stream)) = self.open.borrow_mut().dmenu.take() else {
+            return;
+        };
+        let picked = Picked {
+            line: pick.and_then(|i| dm.lines.get(i).cloned()),
+            index: pick,
+        };
+        let _ = writeln!(stream, "{}", serde_json::to_string(&picked).unwrap());
+    }
+
+    fn start_linger(self: &Rc<Self>) {
+        let secs = self.cfg.borrow().board.linger;
+        if let Some(id) = self.linger.borrow_mut().take() {
+            id.remove();
+        }
+        if secs == 0 {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_secs(secs), move || {
+            if let Some(d) = w.upgrade() {
+                d.linger.borrow_mut().take();
+                if !d.drawer.is_open() {
+                    d.drawer.quit(&d.app);
+                }
+            }
+        });
+        *self.linger.borrow_mut() = Some(id);
+    }
+
+    /// Asks each source again when its last answer is old enough. `all`
+    /// also asks the ones only some modes need.
+    fn refresh(self: &Rc<Self>, startup: bool) {
+        let cfg = self.cfg.borrow().clone();
+        let due = |name: &'static str, secs: u64| -> bool {
+            let mut d = self.data.borrow_mut();
+            let due = d
+                .asked
+                .get(name)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(secs));
+            if due {
+                d.asked.insert(name, Instant::now());
+            }
+            due
+        };
+        if due("daemon", 0) {
+            ask(&self.tx, || vec![sources::daemon()]);
+        }
+        if due("apps", 300) {
+            ask(&self.tx, || vec![sources::apps()]);
+        }
+        if due("binds", 300) {
+            ask(&self.tx, || vec![sources::binds()]);
+        }
+        if due("repos", 120) {
+            let c = cfg.clone();
+            ask(&self.tx, move || vec![sources::repos(&c)]);
+        }
+        if startup {
+            return;
+        }
+        let l = &cfg.lamps;
+        if l.switchyard && due("yard", 2) {
+            ask(&self.tx, sources::yard);
+        }
+        if l.waybill && due("cards", 2) {
+            ask(&self.tx, || sources::cards().into_iter().collect());
+        }
+        if l.timetable && due("agenda", 120) {
+            ask(&self.tx, || sources::agenda().into_iter().collect());
+        }
+        if l.tannoy && due("tannoy", 2) {
+            ask(&self.tx, || vec![sources::tannoy()]);
+        }
+        if l.tablet && due("tablet", 5) {
+            ask(&self.tx, || vec![sources::tablet()]);
+        }
+        if l.layover && due("layover", 5) {
+            ask(&self.tx, || sources::layover().into_iter().collect());
+        }
+    }
+
+    /// The sources a mode needs that load only when asked.
+    fn load_for(self: &Rc<Self>, mode: Mode, text: &str) {
+        let cfg = self.cfg.borrow().clone();
+        match mode {
+            Mode::Files | Mode::All => {
+                let missing = self.data.borrow().files.is_none();
+                let stale = !self.data.borrow().asked.contains_key("files");
+                if mode == Mode::Files || text.chars().count() >= 3 {
+                    if missing || stale {
+                        self.data.borrow_mut().asked.insert("files", Instant::now());
+                        ask(&self.tx, || vec![sources::files()]);
+                    }
+                    if mode == Mode::Files && !self.data.borrow().asked.contains_key("reindex") {
+                        self.data
+                            .borrow_mut()
+                            .asked
+                            .insert("reindex", Instant::now());
+                        let fresh = cfg.files.fresh;
+                        std::thread::spawn(move || {
+                            let _ = sources::daemon_state(&Request::Reindex { fresh });
+                        });
+                    }
+                }
+            }
+            Mode::Symbols if self.first_ask("symbols") => {
+                let emoji = crate::emoji::load();
+                ask(&self.tx, move || vec![sources::symbols(emoji)]);
+            }
+            Mode::Notes => {
+                let since = NoteQuery::parse(text).since.unwrap_or_else(|| "1w".into());
+                if self.data.borrow().notes_since != since {
+                    self.data.borrow_mut().notes_since = since.clone();
+                    ask(&self.tx, move || vec![sources::notes(&since)]);
+                }
+            }
+            Mode::Transcripts if self.first_ask("recordings") => {
+                ask(&self.tx, || vec![sources::recordings()]);
+            }
+            _ => {}
+        }
+    }
+
+    /// True the first time `name` is asked for since it was last let go.
+    fn first_ask(&self, name: &'static str) -> bool {
+        let mut d = self.data.borrow_mut();
+        if d.asked.contains_key(name) {
+            return false;
+        }
+        d.asked.insert(name, Instant::now());
+        true
+    }
+
+    // ------------------------------------------------------------ rows
+
+    fn seen(&self, now: f64) -> impl Fn(&Item) -> f64 + '_ {
+        let h = self.history.borrow();
+        let hour = time::hour(now);
+        move |it: &Item| h.score(&it.id, now, hour, time::hour)
+    }
+
+    /// The rows for what is typed.
+    fn rows(self: &Rc<Self>) -> (Vec<Item>, Mode) {
+        if let Some(it) = self.open.borrow().acts_of.clone() {
+            let rows = it
+                .acts
+                .iter()
+                .map(|a| {
+                    Item::new(it.id.clone(), it.source, rows::capitalize(&a.label))
+                        .sub(a.key.label())
+                        .text_icon("›", Tone::Frost)
+                        .act(&a.label, Key::Enter, a.action.clone())
+                })
+                .collect();
+            return (rows, Mode::All);
+        }
+        let base = self.open.borrow().base;
+        let q = query::parse(&self.entry.text(), base);
+        self.load_for(q.mode, &q.text);
+        let cfg = self.cfg.borrow().clone();
+        let now = time::now();
+        let here = self.here.borrow().clone();
+        let ctx = Ctx {
+            now,
+            config: &cfg,
+            workspace: here.workspace,
+            paste: cfg.clip.paste,
+        };
+        let max = cfg.board.max_rows.max(5);
+        if q.mode == Mode::Symbols {
+            let syms = self.data.borrow().symbols.clone();
+            let out = match syms {
+                Some(syms) => {
+                    let all = self.symbol_rows(syms, &ctx);
+                    if q.text.is_empty() {
+                        all.iter().take(max).cloned().collect()
+                    } else {
+                        let order = matcher::rank(&all, &q.text, |_| 0.0);
+                        order
+                            .into_iter()
+                            .take(max)
+                            .map(|i| all[i].clone())
+                            .collect()
+                    }
+                }
+                None => vec![say("Loading symbols…", "")],
+            };
+            return (out, q.mode);
+        }
+        if q.mode == Mode::Transcripts {
+            let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
+            let recs = self.data.borrow().recordings.clone();
+            let out = match recs {
+                None => vec![say("Asking Logbook…", "")],
+                Some(_) if words.iter().all(|w| w.chars().count() < 3) => {
+                    vec![say(
+                        "Type a word or two",
+                        "Lines from Logbook's transcripts that have every word",
+                    )]
+                }
+                Some(recs) => {
+                    let mut hits = vec![];
+                    for r in recs.iter().rev() {
+                        let Some(p) = r.transcript_path.clone() else {
+                            continue;
+                        };
+                        let text = self.transcript(&p);
+                        for (n, line) in lamps::transcript_hits(&text, &words, 5) {
+                            hits.push((r.clone(), n, line));
+                        }
+                        if hits.len() >= max {
+                            break;
+                        }
+                    }
+                    if hits.is_empty() {
+                        vec![say("No transcript line has all of those words", "")]
+                    } else {
+                        rows::transcripts(&hits, &cfg)
+                    }
+                }
+            };
+            return (out, q.mode);
+        }
+        let d = self.data.borrow();
+        let ranked = |items: Vec<Item>, text: &str, seen: bool| -> Vec<Item> {
+            let s = self.seen(now);
+            let order = matcher::rank(&items, text, |it| if seen { s(it) } else { 0.0 });
+            let mut v: Vec<Option<Item>> = items.into_iter().map(Some).collect();
+            order
+                .into_iter()
+                .take(max)
+                .filter_map(|i| v[i].take())
+                .collect()
+        };
+        let out = match q.mode {
+            Mode::All => {
+                if let Some(at) = &q.at {
+                    ranked(rows::yard_tasks(&d.yard, Some(at), &ctx), &q.text, true)
+                } else {
+                    let mut pool = vec![];
+                    pool.extend(d.apps.iter().cloned());
+                    pool.extend(d.binds.iter().cloned());
+                    if cfg.lamps.switchyard {
+                        pool.extend(rows::yard_tasks(&d.yard, None, &ctx));
+                    }
+                    if cfg.lamps.waybill {
+                        let open: Vec<Card> =
+                            d.cards.iter().filter(|c| c.open()).cloned().collect();
+                        pool.extend(rows::cards(&open));
+                    }
+                    let open_cards: Vec<Card> =
+                        d.cards.iter().filter(|c| c.open()).cloned().collect();
+                    pool.extend(rows::repos(&d.repos, &d.yard, &open_cards, &cfg));
+                    pool.extend(rows::verbs(&self.verbs(&d, &cfg, now), &ctx));
+                    pool.extend(power::items(&power::Power {
+                        layover: d.layover,
+                        running: &d.running,
+                    }));
+                    if !q.text.is_empty() {
+                        pool.extend(rows::windows(&here.windows, &ctx).into_iter().map(|mut w| {
+                            w.section = None;
+                            w
+                        }));
+                    }
+                    if q.text.trim().is_empty() {
+                        // The empty box: what you pick at this time of day,
+                        // and what is red.
+                        let s = self.seen(now);
+                        let mut scored: Vec<(f64, Item)> = pool
+                            .into_iter()
+                            .map(|it| (s(&it) + it.boost, it))
+                            .filter(|(sc, _)| *sc > 0.05)
+                            .collect();
+                        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        scored
+                            .into_iter()
+                            .take(8)
+                            .map(|(_, it)| it.section("Recent"))
+                            .collect()
+                    } else {
+                        let mut out = vec![];
+                        if calc::looks_like_math(&q.text)
+                            && let Some(c) = rows::calc(&q.text)
+                        {
+                            out.push(c);
+                        }
+                        out.extend(ranked(pool, &q.text, true));
+                        if q.text.chars().count() >= 3 && d.files.is_some() {
+                            // A search of the whole index takes tens of ms:
+                            // it runs once typing pauses, not per key.
+                            let hits = self.mixed_files.borrow();
+                            if hits.0 == q.text {
+                                out.extend(hits.1.iter().cloned());
+                            } else {
+                                drop(hits);
+                                self.search_files_later(q.text.clone());
+                            }
+                        }
+                        out.push(rows::web(&q.text, &cfg));
+                        out
+                    }
+                }
+            }
+            Mode::Files => match &d.files {
+                Some(index) if !index.is_empty() => {
+                    let work =
+                        sources::work_roots(&d.repos, self.open.borrow().cwd.as_deref(), now);
+                    let order = files::search(index, &q.text, now, &work, max);
+                    rows::files(index, &order, &ctx)
+                }
+                Some(_) => vec![say(
+                    "The file index is empty",
+                    "concourse reindex builds it (the daemon also does every few minutes)",
+                )],
+                None => vec![say("Reading the file index…", "")],
+            },
+            Mode::Clip => {
+                let store = Store::new(paths::clip_dir());
+                let entries = store.list(now);
+                if entries.is_empty() {
+                    let why = match d.state.as_ref().map(|s| s.recording) {
+                        Some(concourse_core::protocol::Recording::Paused) => {
+                            "History is paused; concourse clip resume records again"
+                        }
+                        Some(concourse_core::protocol::Recording::Off) => {
+                            "History is off in the config"
+                        }
+                        _ => "What you copy shows up here",
+                    };
+                    vec![say("Nothing in clipboard history", why)]
+                } else {
+                    let items = rows::clips(&entries, store.dir(), &ctx);
+                    if q.text.is_empty() {
+                        let mut v = items;
+                        v.sort_by(|a, b| b.boost.total_cmp(&a.boost));
+                        v.truncate(max);
+                        v
+                    } else {
+                        // Search the whole text, not only the preview.
+                        let mut v = items;
+                        for (it, e) in v.iter_mut().zip(&entries) {
+                            if e.kind == Kind::Text
+                                && let Some(t) = store.text(e)
+                            {
+                                it.hay = format!("{} {}", it.hay, t);
+                            }
+                        }
+                        ranked(v, &q.text, false)
+                    }
+                }
+            }
+            Mode::Windows => {
+                if self.open.borrow().alt_tab || !q.text.is_empty() {
+                    let v: Vec<Item> = here
+                        .windows
+                        .iter()
+                        .flat_map(|c| rows::windows(std::slice::from_ref(c), &ctx))
+                        .map(|mut w| {
+                            w.section = None;
+                            w
+                        })
+                        .collect();
+                    if q.text.is_empty() {
+                        v
+                    } else {
+                        ranked(v, &q.text, false)
+                    }
+                } else {
+                    rows::windows(&here.windows, &ctx)
+                }
+            }
+            Mode::Power => ranked(
+                power::items(&power::Power {
+                    layover: d.layover,
+                    running: &d.running,
+                }),
+                &q.text,
+                false,
+            ),
+            Mode::Notes => match &d.notes {
+                Some(Ok(notes)) => {
+                    let nq = NoteQuery::parse(&q.text);
+                    let hits: Vec<Note> = notes
+                        .iter()
+                        .filter(|n| nq.matches(n))
+                        .take(max)
+                        .cloned()
+                        .collect();
+                    if hits.is_empty() {
+                        vec![say(
+                            "No notifications match",
+                            "!2d shows two days; words must all match",
+                        )]
+                    } else {
+                        rows::notes(&hits, &ctx)
+                    }
+                }
+                Some(Err(e)) => vec![say("Telegraph did not answer", e)],
+                None => vec![say("Asking Telegraph…", "")],
+            },
+            Mode::Add => {
+                let projects: Vec<String> = {
+                    let mut p: Vec<String> =
+                        d.cards.iter().filter_map(|c| c.project.clone()).collect();
+                    p.sort();
+                    p.dedup();
+                    p
+                };
+                let inferred = rows::project_for(self.open.borrow().cwd.as_deref(), &projects);
+                rows::new_task(&q.text, inferred.as_deref(), &d.cards)
+            }
+            Mode::Calc => match rows::calc(&q.text) {
+                Some(c) => vec![c],
+                None => vec![say("Type a sum", "2^10, 15% of 80, sqrt(2), 0xff + 1")],
+            },
+            Mode::Run => rows::run_line(&q.text),
+            Mode::Symbols | Mode::Transcripts => vec![],
+            Mode::Dmenu => {
+                let lines = self
+                    .open
+                    .borrow()
+                    .dmenu
+                    .as_ref()
+                    .map(|(dm, _)| dm.lines.clone())
+                    .unwrap_or_default();
+                let items = rows::lines(&lines);
+                if q.text.is_empty() {
+                    items
+                } else {
+                    let order = matcher::rank(&items, &q.text, |_| 0.0);
+                    order.into_iter().map(|i| items[i].clone()).collect()
+                }
+            }
+        };
+        (out, q.mode)
+    }
+
+    fn search_files_later(self: &Rc<Self>, text: String) {
+        if let Some(id) = self.files_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let w = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(Duration::from_millis(120), move || {
+            let Some(d) = w.upgrade() else { return };
+            d.files_timer.borrow_mut().take();
+            let now = time::now();
+            let cfg = d.cfg.borrow().clone();
+            let ctx = Ctx {
+                now,
+                config: &cfg,
+                workspace: d.here.borrow().workspace,
+                paste: cfg.clip.paste,
+            };
+            let rows = {
+                let data = d.data.borrow();
+                let Some(index) = data.files.clone() else {
+                    return;
+                };
+                let work = sources::work_roots(&data.repos, d.open.borrow().cwd.as_deref(), now);
+                let order = files::search(&index, &text, now, &work, MIXED_FILES);
+                rows::files(&index, &order, &ctx)
+            };
+            *d.mixed_files.borrow_mut() = (text, rows);
+            if d.drawer.is_open() {
+                d.render();
+            }
+        });
+        *self.files_timer.borrow_mut() = Some(id);
+    }
+
+    fn symbol_rows(&self, syms: Arc<Vec<Symbol>>, ctx: &Ctx) -> Rc<Vec<Item>> {
+        if let Some(r) = self.data.borrow().symbol_rows.clone() {
+            return r;
+        }
+        let order: Vec<usize> = (0..syms.len()).collect();
+        let r = Rc::new(rows::symbols(&syms, &order, ctx));
+        self.data.borrow_mut().symbol_rows = Some(r.clone());
+        r
+    }
+
+    fn transcript(&self, path: &str) -> Rc<String> {
+        if let Some(t) = self.data.borrow().transcripts.get(path) {
+            return t.clone();
+        }
+        let t = Rc::new(std::fs::read_to_string(path).unwrap_or_default());
+        self.data
+            .borrow_mut()
+            .transcripts
+            .insert(path.to_string(), t.clone());
+        t
+    }
+
+    fn verbs<'a>(&self, d: &'a Data, cfg: &Config, now: f64) -> Verbs<'a> {
+        let vpn = d.tablet.as_ref().and_then(|t| {
+            let p = t
+                .profiles
+                .iter()
+                .find(|p| p.default)
+                .or(t.profiles.first())?;
+            Some((
+                p.name.as_str(),
+                p.phase == "up" || p.phase == "held" || p.phase == "connected",
+            ))
+        });
+        let have = |n: &str| paths::have_program(n);
+        Verbs {
+            next_event: lamps::next_event(&d.agenda, now),
+            player: d.tannoy.as_ref().and_then(Tannoy::player),
+            vpn: if cfg.lamps.tablet { vpn } else { None },
+            timetable: cfg.lamps.timetable && have("timetable"),
+            telegraph: cfg.lamps.telegraph && have("telegraph"),
+            switchyard: cfg.lamps.switchyard && have("yard"),
+            paused: d
+                .state
+                .as_ref()
+                .is_some_and(|s| s.recording == concourse_core::protocol::Recording::Paused),
+        }
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn render(self: &Rc<Self>) {
+        let (mut items, mode) = self.rows();
+        let hidden = self.open.borrow().hidden;
+        if hidden {
+            for it in items.iter_mut().filter(|i| i.private) {
+                it.title = HIDDEN.into();
+                it.sub = rows::capitalize(it.source.tag());
+                it.icon = Icon::Text("··".into(), Tone::Dim);
+                it.keys.clear();
+            }
+        }
+        let n = items.len();
+        if self.selected.get() >= n {
+            self.selected.set(n.saturating_sub(1));
+        }
+        // The mode chip.
+        let base = self.open.borrow().base;
+        let in_acts = self.open.borrow().acts_of.is_some();
+        let chip = if in_acts {
+            Some("ACTIONS".to_string())
+        } else if mode != Mode::All && !(mode == Mode::Dmenu) {
+            Some(mode.name().to_uppercase())
+        } else {
+            None
+        };
+        self.chip.set_visible(chip.is_some());
+        self.chip.set_text(chip.as_deref().unwrap_or(""));
+        if mode != base && mode != Mode::All {
+            self.entry.set_placeholder_text(Some(mode.placeholder()));
+        }
+        // The share banner.
+        let share = self
+            .data
+            .borrow()
+            .state
+            .as_ref()
+            .map_or(Verdict::Clear, |s| s.share);
+        let banner = match (hidden, share) {
+            (true, Verdict::Sharing) => {
+                Some("The screen is shared: clipboard, windows and notifications are hidden")
+            }
+            (true, _) => Some("Checking for a screen share…"),
+            _ => None,
+        };
+        self.banner.set_visible(banner.is_some());
+        self.banner.set_text(banner.unwrap_or(""));
+        // The cards over the empty box.
+        let empty_all = mode == Mode::All
+            && !in_acts
+            && self.entry.text().trim().is_empty()
+            && base == Mode::All;
+        self.render_cards(empty_all);
+
+        bar_anchor::widgets::clear(&self.list);
+        let mut widgets = vec![];
+        let mut section: Option<String> = None;
+        for (i, it) in items.iter().enumerate() {
+            if it.section != section {
+                if let Some(s) = &it.section {
+                    let l = label(&s.to_uppercase(), &["section", "group"]);
+                    self.list.append(&l);
+                }
+                section = it.section.clone();
+            }
+            let row = self.row(it, i);
+            self.list.append(&row);
+            widgets.push(row);
+        }
+        if items.is_empty() {
+            let l = label(
+                if mode == Mode::All && self.entry.text().is_empty() {
+                    "Type to search apps, binds, tasks and files. : clipboard  / files  . symbols  $ windows"
+                } else {
+                    "Nothing matches"
+                },
+                &["empty", "dim"],
+            );
+            l.set_wrap(true);
+            self.list.append(&l);
+        }
+        *self.row_widgets.borrow_mut() = widgets;
+        *self.shown.borrow_mut() = items;
+        self.mark_selected();
+        self.footer_hints();
+    }
+
+    fn render_cards(self: &Rc<Self>, show: bool) {
+        bar_anchor::widgets::clear(&self.cards);
+        self.cards.set_visible(false);
+        if !show {
+            return;
+        }
+        let now = time::now();
+        let d = self.data.borrow();
+        let hidden = self.open.borrow().hidden;
+        let mut tiles: Vec<(String, String, String, &'static str)> = vec![];
+        if let Some(e) = lamps::next_event(&d.agenda, now).filter(|e| e.start - now < 4.0 * 3600.0)
+        {
+            let when = if e.start <= now {
+                "now".to_string()
+            } else {
+                time::until(e.start, now)
+            };
+            let title = if hidden {
+                "A meeting".to_string()
+            } else {
+                e.title.clone()
+            };
+            tiles.push((
+                "TIMETABLE".into(),
+                title,
+                format!("{when} · F1 joins"),
+                "violet",
+            ));
+        }
+        let failed: Vec<&YardTask> = d.yard.iter().filter(|t| t.failed()).collect();
+        if !failed.is_empty() {
+            let names: Vec<&str> = failed
+                .iter()
+                .take(2)
+                .map(|t| {
+                    if t.label.is_empty() {
+                        t.id.as_str()
+                    } else {
+                        t.label.as_str()
+                    }
+                })
+                .collect();
+            tiles.push((
+                "SWITCHYARD".into(),
+                format!("{} failed", failed.len()),
+                format!("{} · F2 board", names.join(", ")),
+                "stop",
+            ));
+        } else if !d.running.is_empty() {
+            tiles.push((
+                "SWITCHYARD".into(),
+                format!("{} running", d.running.len()),
+                "F2 board".into(),
+                "frost",
+            ));
+        }
+        if let Some(p) = d.tannoy.as_ref().and_then(Tannoy::player) {
+            let t = if hidden || d.tannoy.as_ref().is_some_and(|t| t.hidden) {
+                p.name.clone()
+            } else {
+                p.track.title.clone()
+            };
+            let verb = if p.status == "playing" {
+                "F3 pauses"
+            } else {
+                "F3 plays"
+            };
+            tiles.push((
+                "TANNOY".into(),
+                t,
+                format!("{} · {verb}", p.name),
+                if p.status == "playing" { "go" } else { "dim" },
+            ));
+        }
+        drop(d);
+        for (i, (head, title, sub, tone)) in tiles.iter().enumerate() {
+            let tile = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            tile.add_css_class("tile");
+            tile.add_css_class(tone);
+            tile.append(&label(head, &["section"]));
+            let t = label(title, &["name"]);
+            t.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            tile.append(&t);
+            let s = label(sub, &["sub"]);
+            s.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            tile.append(&s);
+            let click = gtk::GestureClick::new();
+            let w = Rc::downgrade(self);
+            let which = head.clone();
+            click.connect_released(move |_, _, _, _| {
+                if let Some(d) = w.upgrade() {
+                    d.card(&which);
+                }
+            });
+            tile.add_controller(click);
+            tile.set_tooltip_text(Some(&format!("F{}", i + 1)));
+            self.cards.append(&tile);
+        }
+        self.cards.set_visible(!tiles.is_empty());
+    }
+
+    fn card(self: &Rc<Self>, which: &str) {
+        let prog = |n: &str| paths::program(n).display().to_string();
+        let action = match which {
+            "TIMETABLE" => Action::Run {
+                argv: vec![prog("timetable"), "join".into()],
+                dir: None,
+            },
+            "SWITCHYARD" => Action::spawn(&[prog("yard"), "toggle".into(), "--center".into()]),
+            "TANNOY" => Action::spawn(&[prog("tannoy"), "play-pause".into()]),
+            _ => return,
+        };
+        let it = Item::new(format!("card:{which}"), Source::Verb, which);
+        self.run(&it, action);
+    }
+
+    fn function_key(self: &Rc<Self>, n: usize) {
+        let heads: Vec<String> = {
+            let mut v = vec![];
+            let mut c = self.cards.first_child();
+            while let Some(w) = c {
+                if let Some(first) = w
+                    .first_child()
+                    .and_then(|f| f.downcast::<gtk::Label>().ok())
+                {
+                    v.push(first.text().to_string());
+                }
+                c = w.next_sibling();
+            }
+            v
+        };
+        // F1 is the meeting, F2 Switchyard and F3 Tannoy, wherever they sit.
+        let want = ["TIMETABLE", "SWITCHYARD", "TANNOY"][n];
+        if self.cards.is_visible() && heads.iter().any(|h| h == want) {
+            self.card(want);
+        }
+    }
+
+    fn row(self: &Rc<Self>, it: &Item, i: usize) -> gtk::Box {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        row.add_css_class("row");
+        row.add_css_class("item");
+        row.append(&self.icon(&it.icon));
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        text.set_hexpand(true);
+        text.set_valign(gtk::Align::Center);
+        let title = label(&concourse_core::text::one_line(&it.title, 200), &["name"]);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&title);
+        if !it.sub.is_empty() {
+            let sub = label(&concourse_core::text::one_line(&it.sub, 200), &["sub"]);
+            sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            text.append(&sub);
+        }
+        row.append(&text);
+        if !it.keys.is_empty() {
+            let keys = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            keys.set_valign(gtk::Align::Center);
+            for k in &it.keys {
+                keys.append(&key_badge(k));
+            }
+            row.append(&keys);
+        }
+        if let Some(t) = it.lamp {
+            let l = label("●", &["lamp", t.class()]);
+            l.set_valign(gtk::Align::Center);
+            row.append(&l);
+        }
+        if it.source != Source::Line {
+            let tag = label(&it.source.tag().to_uppercase(), &["tag"]);
+            tag.set_valign(gtk::Align::Center);
+            row.append(&tag);
+        }
+        let click = gtk::GestureClick::new();
+        let w = Rc::downgrade(self);
+        click.connect_released(move |g, _, _, _| {
+            if let Some(d) = w.upgrade() {
+                d.selected.set(i);
+                d.mark_selected();
+                let ctrl = g
+                    .current_event_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK);
+                d.activate(if ctrl { Key::CtrlEnter } else { Key::Enter });
+            }
+        });
+        row.add_controller(click);
+        row
+    }
+
+    fn icon(&self, icon: &Icon) -> gtk::Widget {
+        let wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        wrap.add_css_class("icon");
+        wrap.set_valign(gtk::Align::Center);
+        wrap.set_size_request(32, 32);
+        wrap.set_hexpand(false);
+        wrap.set_halign(gtk::Align::Start);
+        let text = |t: &str, tone: Tone| {
+            let l = label(t, &["glyph", tone.class()]);
+            l.set_hexpand(false);
+            l.set_xalign(0.5);
+            l.upcast::<gtk::Widget>()
+        };
+        let child: gtk::Widget = match icon {
+            Icon::Named(name) if name.starts_with('/') => {
+                let img = gtk::Image::from_file(name);
+                img.set_pixel_size(26);
+                img.upcast()
+            }
+            Icon::Named(name) => {
+                let theme = gtk::IconTheme::for_display(&WidgetExt::display(self.drawer.window()));
+                if theme.has_icon(name) {
+                    let img = gtk::Image::from_icon_name(name);
+                    img.set_pixel_size(26);
+                    img.upcast()
+                } else {
+                    wrap.add_css_class("plain");
+                    text(&concourse_core::item::initials(name), Tone::Fg)
+                }
+            }
+            Icon::Text(t, tone) => {
+                wrap.add_css_class("plain");
+                if t.chars().count() <= 2 && t.chars().any(|c| c as u32 > 0x2000) {
+                    wrap.add_css_class("big");
+                }
+                text(t, *tone)
+            }
+            Icon::Image(path) => match self.thumb(path) {
+                Some(tex) => {
+                    let p = gtk::Picture::for_paintable(&tex);
+                    p.set_content_fit(gtk::ContentFit::Cover);
+                    p.set_size_request(32, 32);
+                    p.upcast()
+                }
+                None => text("Im", Tone::Dim),
+            },
+        };
+        child.set_halign(gtk::Align::Center);
+        child.set_hexpand(false);
+        child.set_valign(gtk::Align::Center);
+        wrap.append(&child);
+        wrap.upcast()
+    }
+
+    fn thumb(&self, path: &PathBuf) -> Option<gdk::Texture> {
+        if let Some(t) = self.thumbs.borrow().get(path) {
+            return t.clone();
+        }
+        #[allow(deprecated)]
+        let t = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 64, 64, true)
+            .ok()
+            .map(|p| gdk::Texture::for_pixbuf(&p));
+        self.thumbs.borrow_mut().insert(path.clone(), t.clone());
+        t
+    }
+
+    fn mark_selected(&self) {
+        let sel = self.selected.get();
+        for (i, w) in self.row_widgets.borrow().iter().enumerate() {
+            if i == sel {
+                w.add_css_class("selected");
+            } else {
+                w.remove_css_class("selected");
+            }
+        }
+        // Keep the selected row in view.
+        if let Some(w) = self.row_widgets.borrow().get(sel)
+            && let Some(b) = w.compute_bounds(&self.list)
+        {
+            let adj = self.scroller.vadjustment();
+            let (top, bottom) = (b.y() as f64, (b.y() + b.height()) as f64);
+            if top < adj.value() {
+                adj.set_value(top);
+            } else if bottom > adj.value() + adj.page_size() {
+                adj.set_value(bottom - adj.page_size());
+            }
+        }
+    }
+
+    fn footer_hints(&self) {
+        if self.open.borrow().busy {
+            self.footer.set_text("Running…");
+            return;
+        }
+        let shown = self.shown.borrow();
+        let Some(it) = shown.get(self.selected.get()) else {
+            self.footer.set_hints(&[("Esc", "close")]);
+            return;
+        };
+        let labels: Vec<(String, String)> = it
+            .acts
+            .iter()
+            .filter(|a| !a.label.is_empty())
+            .take(3)
+            .map(|a| (a.key.label(), a.label.clone()))
+            .collect();
+        let mut hints: Vec<(&str, &str)> = labels
+            .iter()
+            .map(|(k, l)| (k.as_str(), l.as_str()))
+            .collect();
+        if it.acts.len() > 1 && self.open.borrow().acts_of.is_none() {
+            hints.push(("Tab", "actions"));
+        }
+        hints.push((
+            "Esc",
+            if self.open.borrow().acts_of.is_some() {
+                "back"
+            } else {
+                "close"
+            },
+        ));
+        self.footer.set_hints(&hints);
+    }
+
+    // ------------------------------------------------------------ keys
+
+    fn step(&self, by: i64, wrap: bool) {
+        let n = self.shown.borrow().len() as i64;
+        if n == 0 {
+            return;
+        }
+        let mut s = self.selected.get() as i64 + by;
+        s = if wrap {
+            s.rem_euclid(n)
+        } else {
+            s.clamp(0, n - 1)
+        };
+        self.selected.set(s as usize);
+        self.again.borrow_mut().reset();
+        self.mark_selected();
+        self.footer_hints();
+    }
+
+    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        use gdk::Key as K;
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+        let stop = glib::Propagation::Stop;
+        match key {
+            K::Escape => {
+                if self.open.borrow().acts_of.is_some() {
+                    self.open.borrow_mut().acts_of = None;
+                    self.selected.set(0);
+                    self.render();
+                } else {
+                    self.drawer.close(Close::Escape);
+                }
+                stop
+            }
+            K::Down | K::KP_Down => {
+                self.step(1, false);
+                stop
+            }
+            K::Up | K::KP_Up => {
+                self.step(-1, false);
+                stop
+            }
+            K::Page_Down | K::KP_Page_Down => {
+                self.step(8, false);
+                stop
+            }
+            K::Page_Up | K::KP_Page_Up => {
+                self.step(-8, false);
+                stop
+            }
+            K::Tab | K::ISO_Left_Tab if !self.open.borrow().alt_tab => {
+                self.toggle_acts();
+                stop
+            }
+            K::Tab | K::ISO_Left_Tab => {
+                self.step(
+                    if shift || key == K::ISO_Left_Tab {
+                        -1
+                    } else {
+                        1
+                    },
+                    true,
+                );
+                stop
+            }
+            K::Return | K::KP_Enter | K::ISO_Enter => {
+                let k = if ctrl {
+                    Key::CtrlEnter
+                } else if shift {
+                    Key::ShiftEnter
+                } else if alt {
+                    Key::AltEnter
+                } else {
+                    Key::Enter
+                };
+                self.activate(k);
+                stop
+            }
+            K::F1 | K::F2 | K::F3 => {
+                self.function_key(match key {
+                    K::F1 => 0,
+                    K::F2 => 1,
+                    _ => 2,
+                });
+                stop
+            }
+            K::BackSpace if self.entry.text().is_empty() && self.open.borrow().dmenu.is_none() => {
+                // Backspace on an empty mode steps out to the mixed box.
+                if self.open.borrow().base != Mode::All {
+                    self.open.borrow_mut().base = Mode::All;
+                    self.entry
+                        .set_placeholder_text(Some(Mode::All.placeholder()));
+                    self.render();
+                }
+                stop
+            }
+            _ if alt && !ctrl && key.to_lower() == K::j => {
+                self.toggle_acts();
+                stop
+            }
+            _ if ctrl && !alt => {
+                let Some(c) = key.to_lower().to_unicode() else {
+                    return glib::Propagation::Proceed;
+                };
+                match c {
+                    'n' | 'j' => {
+                        self.step(1, false);
+                        stop
+                    }
+                    'p' | 'k' => {
+                        self.step(-1, false);
+                        stop
+                    }
+                    c => {
+                        let has = self
+                            .shown
+                            .borrow()
+                            .get(self.selected.get())
+                            .is_some_and(|it| it.action_for(Key::Ctrl(c)).is_some());
+                        if has {
+                            self.activate(Key::Ctrl(c));
+                            stop
+                        } else {
+                            glib::Propagation::Proceed
+                        }
+                    }
+                }
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    }
+
+    fn toggle_acts(self: &Rc<Self>) {
+        let cur = self.shown.borrow().get(self.selected.get()).cloned();
+        let leaving = self.open.borrow().acts_of.is_some();
+        if leaving {
+            self.open.borrow_mut().acts_of = None;
+        } else if let Some(it) = cur.filter(|it| it.acts.len() > 1) {
+            self.open.borrow_mut().acts_of = Some(it);
+        } else {
+            return;
+        }
+        self.selected.set(0);
+        self.render();
+    }
+
+    // ------------------------------------------------------------ doing
+
+    fn activate(self: &Rc<Self>, key: Key) {
+        if self.open.borrow().busy {
+            return;
+        }
+        let Some(it) = self.shown.borrow().get(self.selected.get()).cloned() else {
+            return;
+        };
+        let Some(act) = it.action_for(key).cloned() else {
+            if key != Key::Enter {
+                self.notice.flash(
+                    &format!("{} does nothing here", key.label()),
+                    NoticeTone::Info,
+                    NoticeTone::Info.lasts(),
+                );
+            }
+            return;
+        };
+        // A hidden private row still works: the title is hidden, not the row.
+        let what = format!("{}#{}", it.id, act.label);
+        match act.action {
+            Action::Again { warn, then } => {
+                if self.again.borrow_mut().press(&what, Instant::now()) {
+                    self.run(&it, *then);
+                } else {
+                    self.notice
+                        .flash(&warn, NoticeTone::Error, bar_anchor::widgets::AGAIN);
+                }
+            }
+            a => {
+                self.again.borrow_mut().reset();
+                self.run(&it, a);
+            }
+        }
+    }
+
+    fn run(self: &Rc<Self>, it: &Item, action: Action) {
+        let cfg = self.cfg.borrow().clone();
+        let remember = !matches!(
+            it.source,
+            Source::Line | Source::Calc | Source::Web | Source::Run
+        ) && !it.id.ends_with(":empty")
+            && !matches!(
+                action,
+                Action::Say(_) | Action::Query(_) | Action::ClipForget(_) | Action::ClipPin(_)
+            );
+        if remember {
+            let mut h = self.history.borrow_mut();
+            h.pick(&it.id, time::now());
+            let _ = h.save(&paths::history_file());
+        }
+        let closes = action.closes();
+        let mut paste = false;
+        let result: Result<(), String> = match action {
+            Action::Spawn { argv, dir } => concourse_core::proc::detach(&argv, dir.as_deref())
+                .map_err(|e| format!("{}: {e}", argv.first().cloned().unwrap_or_default())),
+            Action::Run { argv, dir } => {
+                self.open.borrow_mut().busy = true;
+                self.footer_hints();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let mut c = std::process::Command::new(&argv[0]);
+                    c.args(&argv[1..]);
+                    if let Some(d) = dir {
+                        c.current_dir(d);
+                    }
+                    let r = match c.stdin(std::process::Stdio::null()).output() {
+                        Ok(o) if o.status.success() => Ok(()),
+                        Ok(o) => {
+                            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                            let e = if e.is_empty() {
+                                String::from_utf8_lossy(&o.stdout).trim().to_string()
+                            } else {
+                                e
+                            };
+                            Err(concourse_core::text::one_line(&e, 300))
+                        }
+                        Err(e) => Err(format!("{}: {e}", argv[0])),
+                    };
+                    let _ = tx.send_blocking(Msg::Ran(r));
+                });
+                Ok(())
+            }
+            Action::Launch { argv, terminal, .. } => act::launch(&cfg, &argv, terminal, None),
+            Action::Terminal { line, dir } => act::terminal(&cfg, &line, dir.as_deref()),
+            Action::Dispatch(expr) => act::dispatch(&expr),
+            Action::Copy { text, paste: p } => {
+                paste = p;
+                act::copy(text.as_bytes(), None)
+            }
+            Action::Clip { hash, paste: p } => {
+                paste = p;
+                let store = Store::new(paths::clip_dir());
+                match store.list(time::now()).into_iter().find(|e| e.hash == hash) {
+                    Some(e) => match std::fs::read(store.blob(&e)) {
+                        Ok(bytes) => {
+                            act::copy(&bytes, (e.kind == Kind::Image).then_some("image/png"))
+                        }
+                        Err(err) => Err(format!("clipboard history: {err}")),
+                    },
+                    None => Err("that entry is gone".into()),
+                }
+            }
+            Action::ClipPin(hash) => {
+                let r = Store::new(paths::clip_dir())
+                    .set_pinned(&hash, None, time::now())
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                self.render();
+                r
+            }
+            Action::ClipForget(hash) => {
+                let r = Store::new(paths::clip_dir())
+                    .forget(&hash, time::now())
+                    .map_err(|e| e.to_string());
+                self.render();
+                r
+            }
+            Action::Focus(addr) => act::dispatch(&concourse_core::hypr::focus_expr(&addr)),
+            Action::CloseWindow(addr) => {
+                let r = act::dispatch(&concourse_core::hypr::close_expr(&addr));
+                // The list catches up once the window is gone.
+                let w = Rc::downgrade(self);
+                glib::timeout_add_local_once(Duration::from_millis(250), move || {
+                    if let Some(d) = w.upgrade() {
+                        d.here.borrow_mut().windows = sources::here().windows;
+                        d.render();
+                    }
+                });
+                r
+            }
+            Action::Bring(addr) => {
+                let ws = self.here.borrow().workspace;
+                act::dispatch(&concourse_core::hypr::bring_expr(&addr, ws))
+            }
+            Action::Pick(i) => {
+                self.answer(Some(i));
+                Ok(())
+            }
+            Action::Say(s) => {
+                self.notice
+                    .flash(&s, NoticeTone::Info, NoticeTone::Info.lasts());
+                Ok(())
+            }
+            Action::Query(q) => {
+                self.entry.set_text(&q);
+                self.entry.set_position(-1);
+                Ok(())
+            }
+            Action::Again { then, .. } => {
+                self.run(it, *then);
+                return;
+            }
+        };
+        match result {
+            Err(e) => self
+                .notice
+                .flash(&e, NoticeTone::Error, NoticeTone::Error.lasts()),
+            Ok(()) if closes => {
+                self.drawer.close(Close::Asked);
+                if paste {
+                    let class = self.here.borrow().class.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(140), move || {
+                        if let Err(e) = act::paste(&cfg, &class) {
+                            eprintln!("concourse-board: {e}");
+                        }
+                    });
+                }
+            }
+            Ok(()) => {}
+        }
+    }
+}
+
+fn say(title: &str, sub: &str) -> Item {
+    Item::new("say:empty", Source::Verb, title)
+        .sub(sub)
+        .text_icon("·", Tone::Dim)
+}
+
+/// Whether Alt is down now, as the seat's keyboard reports it.
+fn alt_held(w: &gtk::ApplicationWindow) -> bool {
+    WidgetExt::display(w)
+        .default_seat()
+        .and_then(|s| s.keyboard())
+        .is_some_and(|k| k.modifier_state().contains(gdk::ModifierType::ALT_MASK))
+}

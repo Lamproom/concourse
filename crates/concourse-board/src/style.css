@@ -1,0 +1,56 @@
+/* Concourse's own widgets, over bar-anchor's look (the @ba_ tokens). */
+
+.concourse .panel { padding: 14px; }
+
+.query entry.search, .query entry {
+  font-size: 16px;
+  min-height: 38px;
+  padding: 0 12px;
+}
+.query .chip {
+  color: @ba_ink;
+  background: @ba_accent;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 1.5px;
+}
+
+.banner { font-size: 11.5px; }
+
+.cards .tile { padding: 8px 10px; }
+.cards .tile .name { font-size: 13px; }
+
+.rows .section.group { margin: 8px 8px 2px 8px; }
+.rows .row.item { padding: 5px 8px; min-height: 36px; }
+.rows .row .name { color: @ba_fg; font-size: 13.5px; }
+.rows .row.selected .name { color: @ba_bright; }
+.rows .row .sub { color: @ba_dim; font-size: 11px; }
+.rows .row .tag {
+  color: @ba_dim;
+  font-size: 9.5px;
+  letter-spacing: 1.2px;
+  min-width: 52px;
+}
+.rows .row .lamp { font-size: 9px; margin-right: 2px; }
+.rows .row.selected { box-shadow: inset 2px 0 0 @ba_accent; }
+
+.icon {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+}
+.icon.plain { background: @ba_tile; border: 1px solid @ba_border; }
+.icon .glyph { font-size: 11px; font-weight: bold; }
+.icon.big .glyph { font-size: 18px; font-weight: normal; }
+.glyph.frost { color: @ba_frost; }
+.glyph.go { color: @ba_go; }
+.glyph.caution { color: @ba_caution; }
+.glyph.burn { color: #d08770; }
+.glyph.stop { color: @ba_stop; }
+.glyph.violet { color: @ba_violet; }
+.glyph.dim { color: @ba_dim; }
+.glyph.fg { color: @ba_fg; }
+.lamp.burn { color: #d08770; }
+.lamp.dim { color: @ba_dim; }
