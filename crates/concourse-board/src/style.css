@@ -41,9 +41,14 @@
   min-height: 32px;
   border-radius: 8px;
 }
-.icon.plain { background: @ba_tile; border: 1px solid @ba_border; }
-.icon .glyph { font-size: 11px; font-weight: bold; }
-.icon.big .glyph { font-size: 18px; font-weight: normal; }
+.icon.plain {
+  min-width: 30px;
+  min-height: 30px;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+}
+.icon .glyph { font-size: 12px; font-weight: bold; }
+.icon.big .glyph { font-size: 19px; font-weight: normal; }
 .glyph.frost { color: @ba_frost; }
 .glyph.go { color: @ba_go; }
 .glyph.caution { color: @ba_caution; }

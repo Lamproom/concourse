@@ -1331,10 +1331,13 @@ impl Board {
         wrap.set_size_request(32, 32);
         wrap.set_hexpand(false);
         wrap.set_halign(gtk::Align::Start);
+        // The label fills the tile and centers its text, so a glyph sits in
+        // the middle whatever its natural size.
         let text = |t: &str, tone: Tone| {
             let l = label(t, &["glyph", tone.class()]);
-            l.set_hexpand(false);
             l.set_xalign(0.5);
+            l.set_yalign(0.5);
+            l.set_justify(gtk::Justification::Center);
             l.upcast::<gtk::Widget>()
         };
         let child: gtk::Widget = match icon {
@@ -1371,8 +1374,11 @@ impl Board {
                 None => text("Im", Tone::Dim),
             },
         };
+        // Expanding inside the tile lets Center mean the tile's middle; the
+        // tile itself stays 32px because its own hexpand is set explicitly.
+        child.set_hexpand(true);
+        child.set_vexpand(true);
         child.set_halign(gtk::Align::Center);
-        child.set_hexpand(false);
         child.set_valign(gtk::Align::Center);
         wrap.append(&child);
         wrap.upcast()
