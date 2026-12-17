@@ -1,0 +1,239 @@
+//! `~/.config/concourse/config.toml`. Every key is optional; a file that
+//! does not parse is reported and the defaults run.
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub board: Board,
+    pub launch: Launch,
+    pub files: Files,
+    pub repos: Repos,
+    pub clip: Clip,
+    pub web: Web,
+    pub lamps: Lamps,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Board {
+    /// The box's width in pixels.
+    pub width: f64,
+    /// Seconds the box stays in memory after it closes, so the next open is
+    /// instant. 0 exits at once.
+    pub linger: u64,
+    /// Rows shown at most.
+    pub max_rows: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Launch {
+    /// Start apps in a systemd user scope of their own.
+    pub scope: bool,
+    /// The terminal, for apps with Terminal=true, `>` lines and logs.
+    pub terminal: Vec<String>,
+    /// Window classes that paste with Ctrl+Shift+V.
+    pub terminal_classes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Files {
+    /// Folders to index (`~` works).
+    pub roots: Vec<String>,
+    /// Paths to leave out: fd --exclude globs, matched anywhere below a root.
+    pub exclude: Vec<String>,
+    /// Rebuild the index when file search opens and it is older than this
+    /// many seconds.
+    pub fresh: u64,
+    /// Rebuild it this often in the background, in minutes (0: never).
+    pub every: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Repos {
+    /// Folders whose git repos (up to two levels down) are rows.
+    pub roots: Vec<String>,
+    /// The editor a repo opens in with Ctrl+Enter, run in the terminal.
+    pub editor: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Clip {
+    /// Record clipboard history.
+    pub record: bool,
+    /// Entries kept, pinned ones not counted.
+    pub max_items: usize,
+    /// Minutes an entry that looks like a token or key is kept.
+    pub secret_minutes: u64,
+    /// Enter pastes into the window the box opened over (Ctrl+Enter only
+    /// copies). Off: Enter only copies.
+    pub paste: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    /// `{}` is replaced by the query.
+    pub search: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Lamps {
+    pub switchyard: bool,
+    pub waybill: bool,
+    pub telegraph: bool,
+    pub timetable: bool,
+    pub tannoy: bool,
+    pub logbook: bool,
+    pub tablet: bool,
+    pub layover: bool,
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Board {
+            width: 640.0,
+            linger: 90,
+            max_rows: 40,
+        }
+    }
+}
+
+impl Default for Launch {
+    fn default() -> Self {
+        Launch {
+            scope: true,
+            terminal: vec!["kitty".into()],
+            terminal_classes: [
+                "kitty",
+                "float-term",
+                "foot",
+                "Alacritty",
+                "org.wezfurlong.wezterm",
+                "com.mitchellh.ghostty",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Files {
+            roots: vec!["~".into()],
+            exclude: [
+                "go/pkg",
+                "Android/Sdk",
+                "Rime/backups",
+                "node_modules",
+                "target",
+                ".godot",
+                "__pycache__",
+                ".venv",
+                "venv",
+            ]
+            .map(String::from)
+            .to_vec(),
+            fresh: 60,
+            every: 10,
+        }
+    }
+}
+
+impl Default for Repos {
+    fn default() -> Self {
+        Repos {
+            roots: vec!["~/Sites".into()],
+            editor: "nvim".into(),
+        }
+    }
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Clip {
+            record: true,
+            max_items: 200,
+            secret_minutes: 10,
+            paste: true,
+        }
+    }
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Web {
+            search: "https://www.google.com/search?q={}".into(),
+        }
+    }
+}
+
+impl Default for Lamps {
+    fn default() -> Self {
+        Lamps {
+            switchyard: true,
+            waybill: true,
+            telegraph: true,
+            timetable: true,
+            tannoy: true,
+            logbook: true,
+            tablet: true,
+            layover: true,
+        }
+    }
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// The config file, or the defaults and why they run.
+    pub fn load() -> (Config, Option<String>) {
+        let path = crate::paths::config_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Config::parse(&text) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_is_default() {
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_partial_table_keeps_the_rest() {
+        let c = Config::parse("[clip]\nmax_items = 50\n").unwrap();
+        assert_eq!(c.clip.max_items, 50);
+        assert!(c.clip.paste);
+        assert_eq!(c.board.linger, 90);
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(Config::parse("[clip]\nmax = 5\n").is_err());
+    }
+
+    #[test]
+    fn the_example_parses() {
+        let text = include_str!("../../../packaging/examples/config.toml");
+        assert_eq!(Config::parse(text).unwrap(), Config::default());
+    }
+}

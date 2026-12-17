@@ -1,0 +1,153 @@
+//! Clock time for people: "4 min ago", "9:30", the local hour.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Local broken-down time: (hour, minute, weekday 0 = Sunday, yday, year).
+pub fn local(t: f64) -> (u32, u32, u32, u32, i32) {
+    let secs = t as libc::time_t;
+    // SAFETY: localtime_r writes into the zeroed struct we own.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    (
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_wday as u32,
+        tm.tm_yday as u32,
+        tm.tm_year + 1900,
+    )
+}
+
+pub fn hour(t: f64) -> u32 {
+    local(t).0
+}
+
+/// "9:30", "14:05".
+pub fn clock(t: f64) -> String {
+    let (h, m, ..) = local(t);
+    format!("{h}:{m:02}")
+}
+
+const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// "9:30" today, "yesterday 22:40", "Mon 9:30" within a week, else
+/// "Dec 4".
+pub fn when(t: f64, now: f64) -> String {
+    let (h, m, wd, yd, y) = local(t);
+    let (_, _, _, nyd, ny) = local(now);
+    let days = if y == ny {
+        nyd as i64 - yd as i64
+    } else {
+        ((now - t) / 86400.0).round() as i64
+    };
+    match days {
+        0 => format!("{h}:{m:02}"),
+        1 => format!("yesterday at {h}:{m:02}"),
+        -1 => format!("tomorrow at {h}:{m:02}"),
+        2..=6 => format!("{} {h}:{m:02}", DAYS[wd as usize]),
+        _ => date(t),
+    }
+}
+
+/// "Dec 4".
+pub fn date(t: f64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = t as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday)
+}
+
+/// "just now", "4 min ago", "2 h ago", "3 days ago".
+pub fn ago(t: f64, now: f64) -> String {
+    let s = (now - t).max(0.0);
+    if s < 45.0 {
+        "just now".into()
+    } else if s < 3600.0 {
+        format!("{} min ago", (s / 60.0).round().max(1.0))
+    } else if s < 86400.0 {
+        let h = (s / 3600.0).floor();
+        let m = ((s - h * 3600.0) / 60.0).round();
+        if h < 3.0 && m >= 5.0 {
+            format!("{h} h {m} min ago")
+        } else {
+            format!("{h} h ago")
+        }
+    } else {
+        let d = (s / 86400.0).round();
+        if d == 1.0 {
+            "1 day ago".into()
+        } else {
+            format!("{d} days ago")
+        }
+    }
+}
+
+/// "in 12 min", "in 2 h", "now".
+pub fn until(t: f64, now: f64) -> String {
+    let s = t - now;
+    if s <= 30.0 {
+        "now".into()
+    } else if s < 3600.0 {
+        format!("in {} min", (s / 60.0).round().max(1.0))
+    } else {
+        let h = (s / 3600.0).floor();
+        let m = ((s - h * 3600.0) / 60.0).round();
+        if m >= 1.0 && h < 3.0 {
+            format!("in {h} h {m} min")
+        } else {
+            format!("in {h} h")
+        }
+    }
+}
+
+/// A span such as `45s`, `30m`, `2h`, `1d`, `2w`, in seconds.
+pub fn span(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
+    let n: f64 = num.parse().ok()?;
+    let mult = match unit {
+        "s" => 1.0,
+        "m" | "min" => 60.0,
+        "h" => 3600.0,
+        "d" => 86400.0,
+        "w" => 7.0 * 86400.0,
+        _ => return None,
+    };
+    Some(n * mult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_times() {
+        assert_eq!(ago(1000.0, 1010.0), "just now");
+        assert_eq!(ago(0.0, 14.0 * 60.0), "14 min ago");
+        assert_eq!(ago(0.0, 6720.0), "1 h 52 min ago");
+        assert_eq!(ago(0.0, 5.0 * 3600.0), "5 h ago");
+        assert_eq!(until(720.0, 0.0), "in 12 min");
+    }
+
+    #[test]
+    fn spans() {
+        assert_eq!(span("2h"), Some(7200.0));
+        assert_eq!(span("30m"), Some(1800.0));
+        assert_eq!(span("2w"), Some(1_209_600.0));
+        assert_eq!(span("discord"), None);
+        assert_eq!(span("12"), None);
+    }
+}

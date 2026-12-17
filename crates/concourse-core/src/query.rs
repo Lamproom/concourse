@@ -1,0 +1,174 @@
+//! What the typed text asks for. In the mixed box a leading character picks
+//! a source; a box opened on one source (`concourse clip`) takes the text as
+//! it is.
+
+use serde::{Deserialize, Serialize};
+
+/// What the box searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Apps, binds, tasks, repos, lamps, power, calc and the web, together.
+    #[default]
+    All,
+    Files,
+    Clip,
+    Windows,
+    Symbols,
+    Power,
+    /// Telegraph's notification history.
+    Notes,
+    /// Logbook's transcripts.
+    Transcripts,
+    /// A new Waybill task.
+    Add,
+    Calc,
+    /// A shell line.
+    Run,
+    /// Lines from stdin (`--dmenu`).
+    Dmenu,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::All => "all",
+            Mode::Files => "files",
+            Mode::Clip => "clipboard",
+            Mode::Windows => "windows",
+            Mode::Symbols => "symbols",
+            Mode::Power => "power",
+            Mode::Notes => "telegraph",
+            Mode::Transcripts => "logbook",
+            Mode::Add => "waybill",
+            Mode::Calc => "calc",
+            Mode::Run => "run",
+            Mode::Dmenu => "dmenu",
+        }
+    }
+
+    /// The mode a command-line word names: `concourse files`.
+    pub fn from_word(w: &str) -> Option<Mode> {
+        Some(match w {
+            "all" | "apps" => Mode::All,
+            "files" | "file" => Mode::Files,
+            "clip" | "clipboard" => Mode::Clip,
+            "windows" | "window" | "alt-tab" => Mode::Windows,
+            "symbols" | "emoji" => Mode::Symbols,
+            "power" => Mode::Power,
+            "notes" | "telegraph" | "notifications" => Mode::Notes,
+            "transcripts" | "logbook" => Mode::Transcripts,
+            "add" | "task" => Mode::Add,
+            "calc" => Mode::Calc,
+            "run" => Mode::Run,
+            _ => return None,
+        })
+    }
+
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Mode::All => "Apps, tasks, binds, repos, = math, : clipboard, / files",
+            Mode::Files => "Files and folders",
+            Mode::Clip => "Clipboard history",
+            Mode::Windows => "Windows",
+            Mode::Symbols => "Symbols and emoji",
+            Mode::Power => "Lock, screens off, suspend, reboot",
+            Mode::Notes => "Notifications: an app, a span such as 2h, words",
+            Mode::Transcripts => "Words said in a meeting",
+            Mode::Add => "A new Waybill task: title, project:name, +tag",
+            Mode::Calc => "An expression",
+            Mode::Run => "A shell line",
+            Mode::Dmenu => "",
+        }
+    }
+}
+
+/// The prefixes the mixed box reads.
+pub const PREFIXES: &[(char, Mode)] = &[
+    (':', Mode::Clip),
+    ('/', Mode::Files),
+    ('.', Mode::Symbols),
+    ('$', Mode::Windows),
+    ('!', Mode::Notes),
+    ('?', Mode::Transcripts),
+    ('+', Mode::Add),
+    ('=', Mode::Calc),
+    ('>', Mode::Run),
+];
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Query {
+    pub mode: Mode,
+    /// The words to match, without the prefix and the `@` time.
+    pub text: String,
+    /// `@18:00`, `@fri 17:30`: when to run a Switchyard task.
+    pub at: Option<String>,
+}
+
+/// Reads `input` typed into a box opened on `base`.
+pub fn parse(input: &str, base: Mode) -> Query {
+    let mut mode = base;
+    let mut text = input.trim_start();
+    if base == Mode::All
+        && let Some(c) = text.chars().next()
+        && let Some((_, m)) = PREFIXES.iter().find(|(p, _)| *p == c)
+    {
+        mode = *m;
+        text = text[c.len_utf8()..].trim_start();
+    }
+    let mut at = None;
+    if mode == Mode::All
+        && let Some(i) = text
+            .find(" @")
+            .or_else(|| text.starts_with('@').then_some(0))
+    {
+        let when = text[i..].trim_start().trim_start_matches('@').trim();
+        if !when.is_empty() {
+            at = Some(when.to_string());
+        }
+        text = &text[..i];
+    }
+    Query {
+        mode,
+        text: text.trim().to_string(),
+        at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_pick_a_source() {
+        let q = parse(":itch", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Clip, "itch"));
+        let q = parse("!discord 2h", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Notes, "discord 2h"));
+        let q = parse("+ trim elephant", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Add, "trim elephant"));
+    }
+
+    #[test]
+    fn a_fixed_mode_takes_text_as_is() {
+        let q = parse(":x", Mode::Clip);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Clip, ":x"));
+    }
+
+    #[test]
+    fn at_is_a_time() {
+        let q = parse("deploy @fri 17:30", Mode::All);
+        assert_eq!(q.text, "deploy");
+        assert_eq!(q.at.as_deref(), Some("fri 17:30"));
+        let q = parse("deploy @", Mode::All);
+        assert_eq!((q.text.as_str(), q.at), ("deploy", None));
+        let q = parse("me@home", Mode::All);
+        assert_eq!(q.text, "me@home");
+    }
+
+    #[test]
+    fn words_name_modes() {
+        assert_eq!(Mode::from_word("clip"), Some(Mode::Clip));
+        assert_eq!(Mode::from_word("nope"), None);
+    }
+}

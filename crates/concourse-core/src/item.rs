@@ -1,0 +1,373 @@
+//! A row in the box: what it says, where it came from, and what its keys do.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Where a row came from. The tag at a row's right says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    App,
+    Bind,
+    Task,
+    Card,
+    Repo,
+    File,
+    Clip,
+    Window,
+    Symbol,
+    Power,
+    Calc,
+    Web,
+    Run,
+    Note,
+    Transcript,
+    Event,
+    Verb,
+    Line,
+}
+
+impl Source {
+    /// The word at the row's right.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Source::App => "app",
+            Source::Bind => "bind",
+            Source::Task => "yard",
+            Source::Card => "task",
+            Source::Repo => "repo",
+            Source::File => "file",
+            Source::Clip => "clip",
+            Source::Window => "window",
+            Source::Symbol => "symbol",
+            Source::Power => "power",
+            Source::Calc => "calc",
+            Source::Web => "web",
+            Source::Run => "run",
+            Source::Note => "telegraph",
+            Source::Transcript => "logbook",
+            Source::Event => "timetable",
+            Source::Verb => "lamp",
+            Source::Line => "",
+        }
+    }
+
+    /// How much a match from this source counts against others in the
+    /// mixed box: apps and binds first, a web search last.
+    pub fn weight(self) -> f64 {
+        match self {
+            Source::App => 1.0,
+            Source::Bind => 0.9,
+            Source::Repo => 0.9,
+            Source::Task => 0.85,
+            Source::Power | Source::Verb | Source::Event => 0.85,
+            Source::Card => 0.7,
+            Source::Window => 0.8,
+            Source::Calc => 1.2,
+            Source::Web => 0.0,
+            _ => 1.0,
+        }
+    }
+}
+
+/// A signal color, the brand's palette by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tone {
+    Frost,
+    Go,
+    Caution,
+    Burn,
+    Stop,
+    Violet,
+    Dim,
+    Fg,
+}
+
+impl Tone {
+    pub fn class(self) -> &'static str {
+        match self {
+            Tone::Frost => "frost",
+            Tone::Go => "go",
+            Tone::Caution => "caution",
+            Tone::Burn => "burn",
+            Tone::Stop => "stop",
+            Tone::Violet => "violet",
+            Tone::Dim => "dim",
+            Tone::Fg => "fg",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Icon {
+    /// An icon theme name (an app's, a window's class).
+    Named(String),
+    /// A short text tile: initials or a glyph.
+    Text(String, Tone),
+    /// An image file (a clipboard picture).
+    Image(PathBuf),
+}
+
+/// The key that runs an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Enter,
+    CtrlEnter,
+    ShiftEnter,
+    AltEnter,
+    /// Ctrl and a letter.
+    Ctrl(char),
+}
+
+impl Key {
+    pub fn label(self) -> String {
+        match self {
+            Key::Enter => "⏎".into(),
+            Key::CtrlEnter => "Ctrl ⏎".into(),
+            Key::ShiftEnter => "Shift ⏎".into(),
+            Key::AltEnter => "Alt ⏎".into(),
+            Key::Ctrl(c) => format!("Ctrl {}", c.to_ascii_uppercase()),
+        }
+    }
+}
+
+/// What a row does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Run a program, detached from the box (a lamp's CLI, xdg-open).
+    Spawn {
+        argv: Vec<String>,
+        dir: Option<PathBuf>,
+    },
+    /// Run a program and wait for it: the box closes when it succeeds and
+    /// shows what it said when it fails (`waybill add`, `yard run`).
+    Run {
+        argv: Vec<String>,
+        dir: Option<PathBuf>,
+    },
+    /// Start an app in its own systemd scope, so it outlives the box and
+    /// the OOM killer sees it alone. `terminal` wraps it in the terminal.
+    Launch {
+        argv: Vec<String>,
+        terminal: bool,
+        name: String,
+    },
+    /// A shell line in the terminal (`>`), held open after it ends; an
+    /// empty line opens a shell there.
+    Terminal { line: String, dir: Option<PathBuf> },
+    /// A Hyprland dispatch: a Lua expression for 0.55's Lua config.
+    Dispatch(String),
+    /// Put text on the clipboard, then paste it into the window the box
+    /// opened over when `paste` is set.
+    Copy { text: String, paste: bool },
+    /// A clipboard history entry back onto the clipboard.
+    Clip { hash: String, paste: bool },
+    /// Pin or unpin a clipboard entry.
+    ClipPin(String),
+    /// Forget a clipboard entry.
+    ClipForget(String),
+    /// Focus a window by address.
+    Focus(String),
+    /// Close a window by address, without focusing it.
+    CloseWindow(String),
+    /// Move a window to the current workspace and focus it.
+    Bring(String),
+    /// Answer a dmenu: the line at this index.
+    Pick(usize),
+    /// Needs a second press within a few seconds; `warn` says why.
+    Again { warn: String, then: Box<Action> },
+    /// Nothing runs: the box says this.
+    Say(String),
+    /// Replace the query (a row that leads somewhere: `+` for a new task).
+    Query(String),
+}
+
+impl Action {
+    pub fn spawn<S: AsRef<str>>(argv: &[S]) -> Action {
+        Action::Spawn {
+            argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
+            dir: None,
+        }
+    }
+
+    pub fn run<S: AsRef<str>>(argv: &[S]) -> Action {
+        Action::Run {
+            argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
+            dir: None,
+        }
+    }
+
+    /// Whether the box closes after this runs (a `Run` closes once it
+    /// succeeds).
+    pub fn closes(&self) -> bool {
+        !matches!(
+            self,
+            Action::Again { .. }
+                | Action::Run { .. }
+                | Action::Say(_)
+                | Action::Query(_)
+                | Action::ClipPin(_)
+                | Action::ClipForget(_)
+                | Action::CloseWindow(_)
+        )
+    }
+}
+
+/// One of a row's actions and its key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Act {
+    pub label: String,
+    pub key: Key,
+    pub action: Action,
+}
+
+impl Act {
+    pub fn new(label: &str, key: Key, action: Action) -> Act {
+        Act {
+            label: label.into(),
+            key,
+            action,
+        }
+    }
+}
+
+/// A row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// Stable across opens: what launch history counts.
+    pub id: String,
+    pub source: Source,
+    pub title: String,
+    pub sub: String,
+    pub icon: Icon,
+    /// A lamp on the icon (a task's state).
+    pub lamp: Option<Tone>,
+    /// Keycaps shown at the right (a bind's keys).
+    pub keys: Vec<String>,
+    /// More words that match, besides the title.
+    pub hay: String,
+    pub acts: Vec<Act>,
+    /// Added to the ranking score (a failing task, a recent file).
+    pub boost: f64,
+    /// Its text must not show while the screen is shared.
+    pub private: bool,
+    /// A section header to group it under, in fixed order.
+    pub section: Option<String>,
+}
+
+impl Item {
+    pub fn new(id: impl Into<String>, source: Source, title: impl Into<String>) -> Item {
+        let title = title.into();
+        let letters = initials(&title);
+        Item {
+            id: id.into(),
+            source,
+            title,
+            sub: String::new(),
+            icon: Icon::Text(letters, Tone::Fg),
+            lamp: None,
+            keys: vec![],
+            hay: String::new(),
+            acts: vec![],
+            boost: 0.0,
+            private: false,
+            section: None,
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub(mut self, s: impl Into<String>) -> Item {
+        self.sub = s.into();
+        self
+    }
+
+    pub fn icon(mut self, i: Icon) -> Item {
+        self.icon = i;
+        self
+    }
+
+    pub fn text_icon(mut self, t: &str, tone: Tone) -> Item {
+        self.icon = Icon::Text(t.into(), tone);
+        self
+    }
+
+    pub fn lamp(mut self, t: Option<Tone>) -> Item {
+        self.lamp = t;
+        self
+    }
+
+    pub fn hay(mut self, h: impl Into<String>) -> Item {
+        self.hay = h.into();
+        self
+    }
+
+    pub fn act(mut self, label: &str, key: Key, action: Action) -> Item {
+        self.acts.push(Act::new(label, key, action));
+        self
+    }
+
+    pub fn boost(mut self, b: f64) -> Item {
+        self.boost = b;
+        self
+    }
+
+    pub fn private(mut self) -> Item {
+        self.private = true;
+        self
+    }
+
+    pub fn section(mut self, s: impl Into<String>) -> Item {
+        self.section = Some(s.into());
+        self
+    }
+
+    /// The action a key runs on this row.
+    pub fn action_for(&self, key: Key) -> Option<&Act> {
+        self.acts.iter().find(|a| a.key == key)
+    }
+}
+
+/// Up to two letters for a text tile: "Chrome (work)" is "Cw", "kitty" "k".
+pub fn initials(s: &str) -> String {
+    let words: Vec<&str> = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    match words.as_slice() {
+        [] => "·".into(),
+        [one] => one.chars().take(2).collect::<String>(),
+        [a, b, ..] => {
+            let mut out = String::new();
+            out.extend(a.chars().next());
+            out.extend(b.chars().next());
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initials_of_names() {
+        assert_eq!(initials("Chrome (work)"), "Cw");
+        assert_eq!(initials("kitty"), "ki");
+        assert_eq!(initials("T3 Code"), "TC");
+        assert_eq!(initials("  "), "·");
+    }
+
+    #[test]
+    fn only_some_actions_keep_the_box_open() {
+        assert!(Action::Focus("0x1".into()).closes());
+        assert!(!Action::Say("no".into()).closes());
+        assert!(
+            !Action::Again {
+                warn: "w".into(),
+                then: Box::new(Action::Focus("x".into()))
+            }
+            .closes()
+        );
+    }
+}
