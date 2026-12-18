@@ -12,14 +12,17 @@ the clipboard daemon and the waybar lamp.
   source (`rows.rs` decides what a row shows and does; `item.rs` is the
   model), query parsing (`query.rs`), ranking (`matcher.rs`, nucleo),
   history (`history.rs`), the clipboard store (`clip.rs`), the file index
-  (`files.rs`), Hyprland binds and windows (`hypr.rs`), the lamps' JSON
+  (`files.rs`), Hyprland binds and windows (`hypr.rs`), the power screen
+  (`power.rs`), tile rows and arrow keys (`tiles.rs`), the drawn icons'
+  paths (`art.rs`), the lamps' JSON
   (`lamps.rs`), the share verdict (`share.rs`), the socket protocol and the
   bar line. No UI. `proc.rs` is the one place that starts processes.
 - `concourse`: the CLI, the daemon (`daemon.rs`: wl-paste watchers, the
   Hyprland event socket, the fd indexer) and the waybar module. `__store` is
   what wl-paste runs for each copy.
 - `concourse-board`: the GTK4 box. `sources.rs` reads each source on a
-  thread; `board.rs` draws rows and handles keys; `act.rs` runs actions.
+  thread; `board.rs` draws rows and handles keys; `tiles.rs` draws the tile
+  view; `act.rs` runs actions.
 
 A new kind of row belongs in `rows.rs` with a test; the box only gathers
 data and draws what `rows.rs` returns.
@@ -53,4 +56,6 @@ screen:
 
 `--shoot` opens a plain window, waits for the sources, saves the panel as a
 PNG and quits. The CLI talks to a broadway box the same way
-(`concourse open`, `concourse hide`, `concourse --dmenu`).
+(`concourse open`, `concourse hide`, `concourse --dmenu`). Before pressing
+anything on the power screen of a dev box, put stubs of `systemctl`,
+`loginctl`, `hyprctl` and `layover` first in its `PATH`: they are real.

@@ -1,5 +1,6 @@
 //! A row in the box: what it says, where it came from, and what its keys do.
 
+use crate::art::Art;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -105,6 +106,8 @@ pub enum Icon {
     Named(String),
     /// A short text tile: initials or a glyph.
     Text(String, Tone),
+    /// One of Concourse's own drawings.
+    Drawn(Art, Tone),
     /// An image file (a clipboard picture).
     Image(PathBuf),
 }
@@ -257,6 +260,15 @@ pub struct Item {
     pub private: bool,
     /// A section header to group it under, in fixed order.
     pub section: Option<String>,
+    /// What it says on a tile, where the title and sub are too long.
+    pub tile: Option<Tile>,
+}
+
+/// A tile's words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tile {
+    pub name: String,
+    pub hint: String,
 }
 
 impl Item {
@@ -276,6 +288,7 @@ impl Item {
             boost: 0.0,
             private: false,
             section: None,
+            tile: None,
         }
     }
 
@@ -322,6 +335,19 @@ impl Item {
 
     pub fn section(mut self, s: impl Into<String>) -> Item {
         self.section = Some(s.into());
+        self
+    }
+
+    pub fn drawn(mut self, art: Art, tone: Tone) -> Item {
+        self.icon = Icon::Drawn(art, tone);
+        self
+    }
+
+    pub fn tile(mut self, name: &str, hint: &str) -> Item {
+        self.tile = Some(Tile {
+            name: name.into(),
+            hint: hint.into(),
+        });
         self
     }
 

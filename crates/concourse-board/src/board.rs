@@ -3,11 +3,12 @@
 
 use crate::act;
 use crate::sources::{self, Here, Part};
+use crate::tiles::{Said, TileView, drawing};
 use bar_anchor::BarHint;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
 use bar_anchor::widgets::{Again, Footer, Notice, Tone as NoticeTone, key_badge, label};
 use concourse_core::clip::{Kind, Store};
-use concourse_core::config::Config;
+use concourse_core::config::{Config, View};
 use concourse_core::files::Indexed;
 use concourse_core::history::History;
 use concourse_core::item::{Action, Icon, Item, Key, Source, Tone};
@@ -20,6 +21,7 @@ use concourse_core::repos::Repo;
 use concourse_core::rows::{self, Ctx, Verbs};
 use concourse_core::share::Verdict;
 use concourse_core::symbols::Symbol;
+use concourse_core::tiles::{self, Dir};
 use concourse_core::{calc, files, matcher, paths, power, time};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -70,7 +72,8 @@ struct Data {
     agenda: Vec<Day>,
     tannoy: Option<Tannoy>,
     tablet: Option<Tablet>,
-    layover: bool,
+    /// Unset until `layover status` has answered once.
+    layover: Option<power::Layover>,
     files: Option<Arc<Vec<Indexed>>>,
     /// The index's build time when it was read.
     files_built: Option<f64>,
@@ -112,6 +115,14 @@ pub struct Board {
     shown: RefCell<Vec<Item>>,
     selected: Cell<usize>,
     row_widgets: RefCell<Vec<gtk::Box>>,
+    /// The tiles on show, when the rows are drawn as tiles.
+    tiles: RefCell<Option<TileView>>,
+    /// Tiles the typed text does not match.
+    off: RefCell<Vec<bool>>,
+    /// Text was typed since the tiles were last drawn.
+    typed: Cell<bool>,
+    /// Enter is down: a press now is the key repeating.
+    enter_down: Cell<bool>,
     again: RefCell<Again>,
     linger: RefCell<Option<glib::SourceId>>,
     thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
@@ -119,6 +130,7 @@ pub struct Board {
     mixed_files: RefCell<(String, Vec<Item>)>,
     files_timer: RefCell<Option<glib::SourceId>>,
 
+    top: gtk::Box,
     entry: gtk::Entry,
     chip: gtk::Label,
     notice: Notice,
@@ -226,11 +238,16 @@ impl Board {
             shown: RefCell::new(vec![]),
             selected: Cell::new(0),
             row_widgets: RefCell::new(vec![]),
+            tiles: RefCell::new(None),
+            off: RefCell::new(vec![]),
+            typed: Cell::new(false),
+            enter_down: Cell::new(false),
             again: RefCell::new(Again::default()),
             linger: RefCell::new(None),
             thumbs: RefCell::new(HashMap::new()),
             mixed_files: RefCell::new((String::new(), vec![])),
             files_timer: RefCell::new(None),
+            top,
             entry,
             chip,
             notice,
@@ -253,7 +270,10 @@ impl Board {
         let w = Rc::downgrade(self);
         self.entry.connect_changed(move |_| {
             if let Some(d) = w.upgrade() {
-                d.selected.set(0);
+                if d.view() == View::List {
+                    d.selected.set(0);
+                }
+                d.typed.set(true);
                 d.again.borrow_mut().reset();
                 d.render();
             }
@@ -283,11 +303,19 @@ impl Board {
         let w = Rc::downgrade(self);
         keys.connect_key_released(move |_, key, _, _| {
             if let Some(d) = w.upgrade()
+                && matches!(
+                    key,
+                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter
+                )
+            {
+                d.enter_down.set(false);
+            }
+            if let Some(d) = w.upgrade()
                 && matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R)
                 && d.open.borrow().alt_tab
                 && d.drawer.is_open()
             {
-                d.activate(Key::Enter);
+                d.activate(Key::Enter, false);
             }
         });
         self.drawer.window().add_controller(keys);
@@ -375,7 +403,7 @@ impl Board {
                 Part::Agenda(v) => d.agenda = v,
                 Part::Tannoy(v) => d.tannoy = v,
                 Part::Tablet(v) => d.tablet = v,
-                Part::Layover(v) => d.layover = v,
+                Part::Layover(v) => d.layover = Some(v),
                 Part::Files(v) => {
                     d.files_built = d.state.as_ref().and_then(|s| s.indexed_at);
                     d.files = Some(v);
@@ -504,6 +532,7 @@ impl Board {
         };
         self.entry.set_placeholder_text(Some(&placeholder));
         self.again.borrow_mut().reset();
+        self.enter_down.set(false);
         // Setting the text renders (and selects the first row); the open
         // renders again in case it did not change.
         self.entry.set_text(text);
@@ -538,7 +567,7 @@ impl Board {
                     && d.open.borrow().alt_tab
                     && !alt_held(d.drawer.window())
                 {
-                    d.activate(Key::Enter);
+                    d.activate(Key::Enter, false);
                 }
             });
         }
@@ -808,10 +837,7 @@ impl Board {
                         d.cards.iter().filter(|c| c.open()).cloned().collect();
                     pool.extend(rows::repos(&d.repos, &d.yard, &open_cards, &cfg));
                     pool.extend(rows::verbs(&self.verbs(&d, &cfg, now), &ctx));
-                    pool.extend(power::items(&power::Power {
-                        layover: d.layover,
-                        running: &d.running,
-                    }));
+                    pool.extend(power::items(&self.power(&d, &cfg)));
                     if !q.text.is_empty() {
                         pool.extend(rows::windows(&here.windows, &ctx).into_iter().map(|mut w| {
                             w.section = None;
@@ -932,14 +958,19 @@ impl Board {
                     rows::windows(&here.windows, &ctx)
                 }
             }
-            Mode::Power => ranked(
-                power::items(&power::Power {
-                    layover: d.layover,
-                    running: &d.running,
-                }),
-                &q.text,
-                false,
-            ),
+            Mode::Power => {
+                let items = power::screen(&self.power(&d, &cfg));
+                // Tiles keep their places; the ones that don't match dim.
+                if q.text.is_empty() || self.view() == View::Tiles {
+                    items
+                } else {
+                    let items = items.into_iter().map(|it| Item {
+                        section: None,
+                        ..it
+                    });
+                    ranked(items.collect(), &q.text, false)
+                }
+            }
             Mode::Notes => match &d.notes {
                 Some(Ok(notes)) => {
                     let nq = NoteQuery::parse(&q.text);
@@ -1053,6 +1084,28 @@ impl Board {
         t
     }
 
+    /// How the rows on show are drawn.
+    fn view(&self) -> View {
+        let o = self.open.borrow();
+        match o.base {
+            Mode::Power if o.acts_of.is_none() => self.cfg.borrow().screens.power.view,
+            _ => View::List,
+        }
+    }
+
+    fn power<'a>(&self, d: &'a Data, cfg: &Config) -> power::Power<'a> {
+        power::Power {
+            layover: d.layover.unwrap_or_else(|| {
+                if cfg.lamps.layover && paths::have_program("layover") {
+                    power::Layover::Asked
+                } else {
+                    power::Layover::Away
+                }
+            }),
+            running: &d.running,
+        }
+    }
+
     fn verbs<'a>(&self, d: &'a Data, cfg: &Config, now: f64) -> Verbs<'a> {
         let vpn = d.tablet.as_ref().and_then(|t| {
             let p = t
@@ -1142,6 +1195,17 @@ impl Board {
             && base == Mode::All;
         self.render_cards(empty_all);
 
+        let tiled = self.view() == View::Tiles;
+        // Tiles need no box to type in: what is typed shows over them.
+        self.top.set_visible(!tiled);
+        if tiled {
+            // Nor is anything on them private, so nothing is blurred.
+            self.banner.set_visible(false);
+            self.render_tiles(items);
+            return;
+        }
+        *self.tiles.borrow_mut() = None;
+
         bar_anchor::widgets::clear(&self.list);
         let mut widgets = vec![];
         let mut section: Option<String> = None;
@@ -1173,6 +1237,86 @@ impl Board {
         *self.shown.borrow_mut() = items;
         self.mark_selected();
         self.footer_hints();
+    }
+
+    fn render_tiles(self: &Rc<Self>, items: Vec<Item>) {
+        let built = self.tiles.borrow().is_some();
+        if !built || *self.shown.borrow() != items {
+            if built {
+                // Hold on to the tile that was selected, wherever it is now.
+                let was = self
+                    .shown
+                    .borrow()
+                    .get(self.selected.get())
+                    .map(|it| it.id.clone());
+                let at = items.iter().position(|it| Some(&it.id) == was.as_ref());
+                self.selected.set(at.unwrap_or(0));
+                // What a second press was asked about has changed: ask anew.
+                self.again.borrow_mut().reset();
+            }
+            bar_anchor::widgets::clear(&self.list);
+            let w = Rc::downgrade(self);
+            let view = TileView::new(&items, &self.list, move |i, presses| {
+                if let Some(d) = w.upgrade() {
+                    d.click(i, Key::Enter, presses);
+                }
+            });
+            *self.row_widgets.borrow_mut() = view.tiles.clone();
+            *self.tiles.borrow_mut() = Some(view);
+            *self.shown.borrow_mut() = items;
+        }
+        let order = matcher::rank(&self.shown.borrow(), &self.entry.text(), |_| 0.0);
+        let mut off = vec![true; self.shown.borrow().len()];
+        for i in &order {
+            off[*i] = false;
+        }
+        let typed = self.typed.replace(false) && !self.entry.text().is_empty();
+        if let Some(best) = order.first()
+            && (typed || off.get(self.selected.get()).copied().unwrap_or(true))
+        {
+            self.selected.set(*best);
+        }
+        *self.off.borrow_mut() = off;
+        self.mark_selected();
+        self.say_tiles();
+        self.footer_hints();
+    }
+
+    /// The words around the tiles, and the tile that waits for its second
+    /// press.
+    fn say_tiles(&self) {
+        let tiles = self.tiles.borrow();
+        let Some(tiles) = tiles.as_ref() else {
+            return;
+        };
+        let shown = self.shown.borrow();
+        let waiting = self
+            .again
+            .borrow()
+            .armed(Instant::now())
+            .map(String::from)
+            .and_then(|what| {
+                shown.iter().enumerate().find_map(|(i, it)| {
+                    it.acts.iter().find_map(|a| match &a.action {
+                        Action::Again { warn, .. } if press_id(it, &a.label) == what => {
+                            Some((i, warn.clone()))
+                        }
+                        _ => None,
+                    })
+                })
+            });
+        let (note, note_tone) = match (&waiting, power::busy(&self.data.borrow().running)) {
+            (Some((_, warn)), _) => (warn.clone(), Tone::Stop),
+            (None, Some(busy)) => (busy, Tone::Caution),
+            (None, None) => ("asks twice".to_string(), Tone::Dim),
+        };
+        tiles.say(&Said {
+            typed: &self.entry.text(),
+            note: &note,
+            note_tone,
+            off: &self.off.borrow(),
+            armed: waiting.map(|(i, _)| i),
+        });
     }
 
     fn render_cards(self: &Rc<Self>, show: bool) {
@@ -1358,14 +1502,12 @@ impl Board {
         }
         let click = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
-        click.connect_released(move |g, _, _, _| {
+        click.connect_released(move |g, presses, _, _| {
             if let Some(d) = w.upgrade() {
-                d.selected.set(i);
-                d.mark_selected();
                 let ctrl = g
                     .current_event_state()
                     .contains(gdk::ModifierType::CONTROL_MASK);
-                d.activate(if ctrl { Key::CtrlEnter } else { Key::Enter });
+                d.click(i, if ctrl { Key::CtrlEnter } else { Key::Enter }, presses);
             }
         });
         row.add_controller(click);
@@ -1411,6 +1553,10 @@ impl Board {
                     wrap.add_css_class("big");
                 }
                 text(t, *tone)
+            }
+            Icon::Drawn(art, tone) => {
+                wrap.add_css_class("plain");
+                drawing(*art, *tone, 20).upcast()
             }
             Icon::Image(path) => match self.thumb(path) {
                 Some(tex) => {
@@ -1491,10 +1637,18 @@ impl Board {
         if it.acts.len() > 1 && self.open.borrow().acts_of.is_none() {
             hints.push(("Tab", "actions"));
         }
+        let tiled = self.view() == View::Tiles;
+        if tiled && self.off.borrow().get(self.selected.get()) == Some(&true) {
+            self.footer
+                .set_hints(&[("Nothing matches", ""), ("Esc", "clear")]);
+            return;
+        }
         hints.push((
             "Esc",
             if self.open.borrow().acts_of.is_some() {
                 "back"
+            } else if tiled && !self.entry.text().is_empty() {
+                "clear"
             } else {
                 "close"
             },
@@ -1515,10 +1669,52 @@ impl Board {
         } else {
             s.clamp(0, n - 1)
         };
-        self.selected.set(s as usize);
+        self.select(s as usize);
+    }
+
+    fn select(&self, i: usize) {
+        self.selected.set(i);
         self.again.borrow_mut().reset();
         self.mark_selected();
+        self.say_tiles();
         self.footer_hints();
+    }
+
+    /// An arrow key on the tiles. It starts from all of them again.
+    fn step_tiles(&self, dir: Dir) {
+        self.entry.set_text("");
+        let to = match &*self.tiles.borrow() {
+            Some(t) => tiles::step(&t.rows, self.selected.get(), dir),
+            None => return,
+        };
+        self.select(to);
+    }
+
+    /// The keys that differ on tiles: the arrows go four ways, and letters
+    /// come here because there is no box to type in.
+    fn key_on_tiles(&self, key: gdk::Key) -> bool {
+        use gdk::Key as K;
+        let text = self.entry.text().to_string();
+        match key {
+            K::Left | K::KP_Left => self.step_tiles(Dir::Left),
+            K::Right | K::KP_Right => self.step_tiles(Dir::Right),
+            K::Up | K::KP_Up => self.step_tiles(Dir::Up),
+            K::Down | K::KP_Down => self.step_tiles(Dir::Down),
+            K::Escape | K::BackSpace if text.is_empty() => return false,
+            K::Escape => self.entry.set_text(""),
+            K::BackSpace => {
+                let mut t = text;
+                t.pop();
+                self.entry.set_text(&t);
+            }
+            _ => match key.to_unicode() {
+                Some(c) if !c.is_control() && !(c == ' ' && text.is_empty()) => {
+                    self.entry.set_text(&format!("{text}{c}"));
+                }
+                _ => return false,
+            },
+        }
+        true
     }
 
     fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
@@ -1527,6 +1723,9 @@ impl Board {
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let stop = glib::Propagation::Stop;
+        if self.view() == View::Tiles && !ctrl && !alt && self.key_on_tiles(key) {
+            return stop;
+        }
         match key {
             K::Escape => {
                 if self.open.borrow().acts_of.is_some() {
@@ -1579,7 +1778,8 @@ impl Board {
                 } else {
                     Key::Enter
                 };
-                self.activate(k);
+                let repeat = self.enter_down.replace(true);
+                self.activate(k, repeat);
                 stop
             }
             K::F1 | K::F2 | K::F3 => {
@@ -1621,7 +1821,7 @@ impl Board {
                             .get(self.selected.get())
                             .is_some_and(|it| it.action_for(Key::Ctrl(c)).is_some());
                         if has {
-                            self.activate(Key::Ctrl(c));
+                            self.activate(Key::Ctrl(c), false);
                             stop
                         } else {
                             glib::Propagation::Proceed
@@ -1661,8 +1861,26 @@ impl Board {
 
     // ------------------------------------------------------------ doing
 
-    fn activate(self: &Rc<Self>, key: Key) {
+    /// A click on a row or tile. The second click of a double click is not
+    /// an answer to what the first one asked.
+    fn click(self: &Rc<Self>, i: usize, key: Key, presses: i32) {
+        if self.view() == View::Tiles {
+            // A click is plain enough: what was typed no longer matters.
+            self.entry.set_text("");
+        }
+        self.selected.set(i);
+        self.mark_selected();
+        self.activate(key, presses > 1);
+    }
+
+    /// Runs what `key` does on the selected row. `repeat`: the key is held
+    /// down or the click is part of a double click, so it can't confirm.
+    fn activate(self: &Rc<Self>, key: Key, repeat: bool) {
         if self.open.borrow().busy {
+            return;
+        }
+        // Nothing typed finds this tile, so Enter is not about it.
+        if self.view() == View::Tiles && self.off.borrow().get(self.selected.get()) == Some(&true) {
             return;
         }
         let Some(it) = self.shown.borrow().get(self.selected.get()).cloned() else {
@@ -1679,11 +1897,28 @@ impl Board {
             return;
         };
         // A hidden private row still works: the title is hidden, not the row.
-        let what = format!("{}#{}", it.id, act.label);
+        let what = press_id(&it, &act.label);
         match act.action {
             Action::Again { warn, then } => {
-                if self.again.borrow_mut().press(&what, Instant::now()) {
+                let now = Instant::now();
+                if repeat && self.again.borrow().armed(now) == Some(&what) {
+                    return;
+                }
+                let confirmed = self.again.borrow_mut().press(&what, now);
+                if confirmed {
                     self.run(&it, *then);
+                } else if self.view() == View::Tiles {
+                    self.say_tiles();
+                    // The tile stops asking when a second press stops counting.
+                    let w = Rc::downgrade(self);
+                    glib::timeout_add_local_once(
+                        bar_anchor::widgets::AGAIN + Duration::from_millis(20),
+                        move || {
+                            if let Some(d) = w.upgrade() {
+                                d.say_tiles();
+                            }
+                        },
+                    );
                 } else {
                     self.notice
                         .flash(&warn, NoticeTone::Error, bar_anchor::widgets::AGAIN);
@@ -1840,6 +2075,11 @@ impl Board {
             Ok(()) => {}
         }
     }
+}
+
+/// What a first press is remembered by.
+fn press_id(it: &Item, label: &str) -> String {
+    format!("{}#{label}", it.id)
 }
 
 fn say(title: &str, sub: &str) -> Item {

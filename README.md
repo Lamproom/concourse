@@ -79,6 +79,24 @@ a window comes here (Shift+Enter) or closes (Ctrl+W). Tab lists them all.
 The footer always says what the keys do to the selected row. Reboot and
 shut down ask for a second Enter, and say which builds are still running.
 
+### The power screen
+
+`concourse power` is tiles instead of rows: eight things that never change,
+each with its own drawing and its own place. The top four keep the session
+(lock, screens off, hold the idle line, screensaver) and take one Enter. The
+bottom four leave it (suspend, log out, reboot, shut down) and take two
+within 4 seconds. Over them it says what Switchyard is still running, before
+you press anything. Holding Enter down or double-clicking does not count as
+the second press.
+
+The arrows go between tiles. Letters pick the best match and dim the rest,
+and no tile moves. Hold and the screensaver are there while
+[Layover](https://github.com/Lamproom/layover) runs; Lock goes through it
+then, and through `hyprlock` otherwise.
+
+Put it on a key or a bar button with `concourse toggle power`. For rows
+instead, set `view = "list"` under `[screens.power]` in the config.
+
 Apps start in their own systemd scope, so they are not the box's children
 and the OOM killer sees each one alone.
 
@@ -107,7 +125,7 @@ started. Apps, binds, tasks, repos and files are never blurred.
 exactly as it was sent (leading spaces and all), or its number with
 `--index`. Closing the box exits 1.
 
-    printf 'Lock\nSuspend\nReboot\n' | concourse --dmenu --placeholder Power
+    git branch --format='%(refname:short)' | concourse --dmenu --placeholder Branch
 
 ## Install
 
@@ -125,14 +143,14 @@ and `systemctl --user enable --now concourse`. With the unit enabled,
 
 `packaging/examples/` has the Hyprland binds (Super+D, Super+V for files,
 Super+Alt+V for the clipboard, Super+O for symbols, Alt+Tab), the waybar
-lamp, a launcher button for the start of the bar, their colors, and `config.toml` with every default.
+lamp, a launcher button for the start of the bar, a power button, their colors, and `config.toml` with every default.
 
 ## Configuration
 
 `~/.config/concourse/config.toml`; every key is optional and
 `packaging/examples/config.toml` explains each one. The ones people change:
 `files.roots` and `files.exclude` (what the index covers), `repos.roots`,
-`launch.terminal`, `clip.paste` and `board.linger`. A config that does not
+`launch.terminal`, `clip.paste`, `screens.power.view` and `board.linger`. A config that does not
 parse is reported in the box, and the defaults run.
 
 The box takes the suite's look from bar-anchor. Restyle every drawer in

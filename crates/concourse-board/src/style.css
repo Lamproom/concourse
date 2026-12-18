@@ -64,3 +64,31 @@
 .veiled label {
   filter: blur(5px);
 }
+
+/* ---- tiles ---- */
+.heading { padding: 4px 2px; }
+.heading .typed { color: @ba_bright; font-size: 13px; }
+.heading .note { color: @ba_dim; font-size: 11px; }
+.heading .note.caution { color: @ba_caution; }
+.heading .note.stop { color: @ba_stop; }
+.tiles { margin-bottom: 8px; }
+.tiles .tile { padding: 15px 8px 12px 8px; transition: background-color 150ms, opacity 150ms; }
+.tiles .tile .glyph { margin-bottom: 6px; }
+.tiles .tile .name { font-size: 13.5px; }
+.tiles .tile.selected { background-color: @ba_tile_hover; }
+.tiles .tile.selected .name { color: @ba_bright; }
+.tiles .tile.off { opacity: 0.35; }
+/* It asks for a second press; the line runs out when that stops counting
+   (bar-anchor's AGAIN, 4 s). */
+@keyframes runs-out { from { background-size: 100% 3px; } to { background-size: 0% 3px; } }
+.tiles .tile.armed {
+  border-color: @ba_stop;
+  box-shadow: 0 0 0 1px @ba_stop;
+  background-color: mix(@ba_tile, @ba_stop, 0.16);
+  background-image: linear-gradient(@ba_stop, @ba_stop);
+  background-repeat: no-repeat;
+  background-position: left bottom;
+  background-size: 0% 3px;
+  animation: runs-out 4s linear;
+}
+.tiles .tile.armed .sub { color: @ba_bright; }

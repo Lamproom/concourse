@@ -13,4 +13,11 @@
   "format": "\uf002",
   "tooltip-format": "Apps, tasks, files, windows: Super+D",
   "on-click": "concourse toggle"
+},
+// The power screen: lock, screens off, suspend, reboot and the rest as
+// tiles. Add "custom/power" to a modules list.
+"custom/power": {
+  "format": "⏻",
+  "tooltip-format": "Power",
+  "on-click": "concourse toggle power"
 }

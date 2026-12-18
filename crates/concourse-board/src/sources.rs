@@ -9,6 +9,7 @@ use concourse_core::item::Item;
 use concourse_core::lamps::{
     Card, Day, Note, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
 };
+use concourse_core::power;
 use concourse_core::protocol::{Request, State};
 use concourse_core::repos::Repo;
 use concourse_core::symbols::Symbol;
@@ -30,7 +31,7 @@ pub enum Part {
     Agenda(Vec<Day>),
     Tannoy(Option<Tannoy>),
     Tablet(Option<Tablet>),
-    Layover(bool),
+    Layover(power::Layover),
     Files(Arc<Vec<Indexed>>),
     Symbols(Arc<Vec<Symbol>>),
     Notes(Result<Vec<Note>, String>),
@@ -161,7 +162,10 @@ pub fn tablet() -> Part {
 /// Whether Layover holds the saver now.
 /// `layover status` fails when its daemon is not running.
 pub fn layover() -> Part {
-    Part::Layover(cli("layover", &["status"]).is_some())
+    Part::Layover(match cli("layover", &["status"]) {
+        Some(_) => power::Layover::Running,
+        None => power::Layover::Away,
+    })
 }
 
 pub fn files() -> Part {

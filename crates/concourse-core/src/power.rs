@@ -2,23 +2,46 @@
 //! as rows. Leaving the session asks for a second Enter, and says what is
 //! still running on Switchyard's line first.
 
+use crate::art::Art;
 use crate::item::{Action, Item, Key, Source, Tone};
 
+/// The sections of [`screen`]: what keeps the session, and what ends or
+/// suspends it and so asks twice.
+pub const STAY: &str = "Stay";
+pub const LEAVE: &str = "Leave";
+
+/// What is known of Layover's daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layover {
+    /// Not installed, not running, or off in the config.
+    #[default]
+    Away,
+    /// Installed, and not heard from yet. Its rows show, so nothing moves
+    /// when it answers.
+    Asked,
+    /// It answered: it holds the idle line and locks when logind asks.
+    Running,
+}
+
 pub struct Power<'a> {
-    /// Layover's daemon is running: lock through the idle line, hold it.
-    pub layover: bool,
+    pub layover: Layover,
     /// What Switchyard runs now ("det33 export on hoarfrost").
     pub running: &'a [String],
 }
 
+/// "det33 export is running", or nothing.
+pub fn busy(running: &[String]) -> Option<String> {
+    match running {
+        [] => None,
+        [one] => Some(format!("{one} is running")),
+        [one, rest @ ..] => Some(format!("{one} and {} more are running", rest.len())),
+    }
+}
+
 fn again(what: &str, running: &[String], then: Action) -> Action {
-    let warn = match running {
-        [] => format!("Enter again to {what}"),
-        [one] => format!("{one} is running. Enter again to {what} anyway"),
-        [one, rest @ ..] => format!(
-            "{one} and {} more are running. Enter again to {what} anyway",
-            rest.len()
-        ),
+    let warn = match busy(running) {
+        None => format!("Enter again to {what}"),
+        Some(b) => format!("{b}. Enter again to {what} anyway"),
     };
     Action::Again {
         warn,
@@ -29,7 +52,8 @@ fn again(what: &str, running: &[String], then: Action) -> Action {
 pub fn items(p: &Power) -> Vec<Item> {
     let sh = |line: &str| Action::spawn(&["sh", "-c", line]);
     let mut v = vec![];
-    let lock = if p.layover {
+    // Only a running Layover answers logind; without it nothing would lock.
+    let lock = if p.layover == Layover::Running {
         Action::spawn(&["loginctl", "lock-session"])
     } else {
         Action::spawn(&["hyprlock"])
@@ -37,7 +61,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:lock", Source::Power, "Lock")
             .sub("Lock the session now")
-            .text_icon("⏻", Tone::Frost)
+            .drawn(Art::Lock, Tone::Frost)
+            .tile("Lock", "now")
             .hay("hyprlock away")
             .act("Lock", Key::Enter, lock),
     );
@@ -46,7 +71,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:screens-off", Source::Power, "Screens off")
             .sub("Turn the monitors off until a key or the mouse moves")
-            .text_icon("☾", Tone::Frost)
+            .drawn(Art::ScreensOff, Tone::Frost)
+            .tile("Screens off", "until you move")
             .hay("idle dpms monitors display blank")
             .act(
                 "Turn off",
@@ -54,7 +80,7 @@ pub fn items(p: &Power) -> Vec<Item> {
                 sh("sleep 0.6; hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })'"),
             ),
     );
-    if p.layover {
+    if p.layover != Layover::Away {
         v.push(
             Item::new(
                 "power:hold",
@@ -62,7 +88,8 @@ pub fn items(p: &Power) -> Vec<Item> {
                 "Hold the idle line for an hour",
             )
             .sub("Layover: no saver, lock or screens off for 1 h")
-            .text_icon("☾", Tone::Caution)
+            .drawn(Art::Hold, Tone::Caution)
+            .tile("Hold", "awake for 1 h")
             .hay("layover caffeine awake stay on presentation")
             .act(
                 "Hold 1 h",
@@ -78,7 +105,8 @@ pub fn items(p: &Power) -> Vec<Item> {
         v.push(
             Item::new("power:saver", Source::Power, "Start the screensaver")
                 .sub("Layover runs a hack now")
-                .text_icon("☾", Tone::Violet)
+                .drawn(Art::Saver, Tone::Violet)
+                .tile("Screensaver", "start now")
                 .hay("layover saver hack")
                 .act("Start", Key::Enter, Action::spawn(&["layover", "now"])),
         );
@@ -86,7 +114,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:suspend", Source::Power, "Suspend")
             .sub("Sleep; the session locks first")
-            .text_icon("⏾", Tone::Frost)
+            .drawn(Art::Suspend, Tone::Frost)
+            .tile("Suspend", "locks first")
             .hay("sleep")
             .act(
                 "Suspend",
@@ -101,7 +130,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:logout", Source::Power, "Log out")
             .sub("End the Hyprland session")
-            .text_icon("⏻", Tone::Caution)
+            .drawn(Art::LogOut, Tone::Caution)
+            .tile("Log out", "ends Hyprland")
             .hay("exit quit session logout")
             .act(
                 "Log out",
@@ -116,7 +146,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:reboot", Source::Power, "Reboot")
             .sub("Restart the machine")
-            .text_icon("⟳", Tone::Burn)
+            .drawn(Art::Reboot, Tone::Burn)
+            .tile("Reboot", "restarts")
             .hay("restart")
             .act(
                 "Reboot",
@@ -127,7 +158,8 @@ pub fn items(p: &Power) -> Vec<Item> {
     v.push(
         Item::new("power:shutdown", Source::Power, "Shut down")
             .sub("Power off the machine")
-            .text_icon("⏻", Tone::Stop)
+            .drawn(Art::ShutDown, Tone::Stop)
+            .tile("Shut down", "powers off")
             .hay("poweroff halt off")
             .act(
                 "Shut down",
@@ -142,15 +174,30 @@ pub fn items(p: &Power) -> Vec<Item> {
     v
 }
 
+/// The power screen: the same rows in their two sections, [`STAY`] first.
+pub fn screen(p: &Power) -> Vec<Item> {
+    items(p)
+        .into_iter()
+        .map(|it| {
+            let leaves = matches!(
+                it.action_for(Key::Enter).map(|a| &a.action),
+                Some(Action::Again { .. })
+            );
+            it.section(if leaves { LEAVE } else { STAY })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::Icon;
 
     #[test]
     fn leaving_warns_about_running_jobs() {
         let running = vec!["det33 export on hoarfrost".to_string()];
         let rows = items(&Power {
-            layover: true,
+            layover: Layover::Running,
             running: &running,
         });
         let reboot = rows.iter().find(|r| r.id == "power:reboot").unwrap();
@@ -168,9 +215,104 @@ mod tests {
     #[test]
     fn without_layover_no_hold() {
         let rows = items(&Power {
-            layover: false,
+            layover: Layover::Away,
             running: &[],
         });
         assert!(rows.iter().all(|r| r.id != "power:hold"));
+    }
+
+    fn lock_of(layover: Layover) -> Action {
+        items(&Power {
+            layover,
+            running: &[],
+        })[0]
+            .acts[0]
+            .action
+            .clone()
+    }
+
+    /// Nothing but a running Layover answers `loginctl lock-session`.
+    #[test]
+    fn lock_goes_through_layover_only_when_it_runs() {
+        let hyprlock = Action::spawn(&["hyprlock"]);
+        assert_eq!(lock_of(Layover::Away), hyprlock);
+        assert_eq!(lock_of(Layover::Asked), hyprlock);
+        assert_eq!(
+            lock_of(Layover::Running),
+            Action::spawn(&["loginctl", "lock-session"])
+        );
+    }
+
+    #[test]
+    fn the_screen_keeps_its_places_while_layover_answers() {
+        let ids = |layover| -> Vec<(String, Option<String>)> {
+            screen(&Power {
+                layover,
+                running: &[],
+            })
+            .into_iter()
+            .map(|i| (i.id, i.section))
+            .collect()
+        };
+        assert_eq!(ids(Layover::Asked), ids(Layover::Running));
+        let all = ids(Layover::Running);
+        let stay: Vec<&str> = all[..4].iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            stay,
+            [
+                "power:lock",
+                "power:screens-off",
+                "power:hold",
+                "power:saver"
+            ]
+        );
+        assert!(all[..4].iter().all(|(_, s)| s.as_deref() == Some(STAY)));
+        assert!(all[4..].iter().all(|(_, s)| s.as_deref() == Some(LEAVE)));
+        assert_eq!(all.len(), 8);
+    }
+
+    #[test]
+    fn every_row_has_a_tile_and_its_own_drawing() {
+        let rows = screen(&Power {
+            layover: Layover::Running,
+            running: &[],
+        });
+        let mut seen = vec![];
+        for r in &rows {
+            assert!(r.tile.is_some(), "{}", r.id);
+            let Icon::Drawn(art, _) = r.icon else {
+                panic!("{} has no drawing", r.id)
+            };
+            assert!(!seen.contains(&art), "{art:?} twice");
+            seen.push(art);
+        }
+    }
+
+    #[test]
+    fn a_few_letters_find_the_tile() {
+        let rows = screen(&Power {
+            layover: Layover::Running,
+            running: &[],
+        });
+        for (typed, id) in [
+            ("l", "power:lock"),
+            ("log", "power:logout"),
+            ("re", "power:reboot"),
+            ("sh", "power:shutdown"),
+            ("sus", "power:suspend"),
+            ("sleep", "power:suspend"),
+            ("hold", "power:hold"),
+        ] {
+            let first = crate::matcher::rank(&rows, typed, |_| 0.0)[0];
+            assert_eq!(rows[first].id, id, "{typed}");
+        }
+    }
+
+    #[test]
+    fn busy_names_one_and_counts_the_rest() {
+        let s = |v: &[&str]| busy(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(s(&[]), None);
+        assert_eq!(s(&["a"]).unwrap(), "a is running");
+        assert_eq!(s(&["a", "b", "c"]).unwrap(), "a and 2 more are running");
     }
 }

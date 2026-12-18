@@ -13,6 +13,7 @@ pub struct Config {
     pub clip: Clip,
     pub web: Web,
     pub lamps: Lamps,
+    pub screens: Screens,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -93,6 +94,29 @@ pub struct Lamps {
     pub logbook: bool,
     pub tablet: bool,
     pub layover: bool,
+}
+
+/// How the modes that have a screen of their own are drawn.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Screens {
+    pub power: PowerScreen,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct PowerScreen {
+    pub view: View,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    /// Rows, best match first.
+    List,
+    /// Tiles that keep their places.
+    #[default]
+    Tiles,
 }
 
 impl Default for Board {
@@ -229,6 +253,14 @@ mod tests {
     #[test]
     fn unknown_keys_are_errors() {
         assert!(Config::parse("[clip]\nmax = 5\n").is_err());
+    }
+
+    #[test]
+    fn power_is_tiles_unless_asked() {
+        assert_eq!(Config::default().screens.power.view, View::Tiles);
+        let c = Config::parse("[screens.power]\nview = \"list\"\n").unwrap();
+        assert_eq!(c.screens.power.view, View::List);
+        assert!(Config::parse("[screens.power]\nview = \"grid\"\n").is_err());
     }
 
     #[test]

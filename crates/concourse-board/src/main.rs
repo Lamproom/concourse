@@ -20,6 +20,8 @@ mod emoji;
 mod linux;
 #[cfg(target_os = "linux")]
 mod sources;
+#[cfg(target_os = "linux")]
+mod tiles;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

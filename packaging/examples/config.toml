@@ -54,3 +54,8 @@ tannoy = true
 logbook = true
 tablet = true
 layover = true
+
+# How a mode with a screen of its own is drawn: "tiles", which keep their
+# places, or "list", the rows every other mode has.
+[screens.power]
+view = "tiles"
