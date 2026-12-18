@@ -1,6 +1,6 @@
 //! The waybar lamp: one question, is the clipboard being recorded right
-//! now? Green while it is, amber while the screen is shared (previews are
-//! hidden), dim while you paused it, red when the watcher is down.
+//! now? Dim while it is, amber while the screen is shared (previews are
+//! hidden) or you paused it, red when the watcher is down.
 
 use crate::protocol::{Recording, State};
 use crate::share::Verdict;

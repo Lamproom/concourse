@@ -228,6 +228,7 @@ KEY_1, KEY_2, KEY_3 = 2.7, 2.95, 3.2
 ENTER = 5.4  # runs ledger: tests again
 PAN = 5.6  # the camera drops to the bar
 PASSED = 7.6
+HOVER = 7.8  # the arrow slides the desk drawer out, where a quiet clipboard waits
 CLICK_LAMP, CLIPS_OPEN = 8.6, 8.68
 CLICK_CLIP = 11.0
 PASTED = 11.25
@@ -240,8 +241,8 @@ ALT = (
     "card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger "
     "repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged "
     "at the right, with a footer that says Enter runs it and Ctrl+Enter shows its log. Enter closes the box and runs "
-    "the tests again: Switchyard's lamp turns amber, then green. A click on the green clipboard lamp opens the "
-    "clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a "
+    "the tests again: Switchyard's lamp turns amber, then green. The arrow in the bar slides out the quiet "
+    "lamps, and a click on the clipboard among them opens the clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a "
     "line from Slack and a pinned color. A click on the command pastes it into kitty."
 )
 
@@ -250,6 +251,7 @@ hero = kit.Hero(T, STILL, ALT, changes={
     # falls on bare desk.
     "custom/tannoy": [(0.0, "stopped")],
     "custom/switchyard": [(0.0, "failed"), (ENTER + 0.4, "building"), (PASSED, "ok"), (RESET, "failed")],
+    "group/desk-drawer": [(HOVER, "open"), (CLICK_CLIP, "closed")],
 })
 W, H = 1920, 1080
 svg: Svg = hero.svg
@@ -321,6 +323,7 @@ empty, first, typed = level([panel(EMPTY), panel(FIRST), panel(TYPED)])
 box = hero.panel(None, [(0.0, empty), (KEY_1, first), (KEY_3, typed)], OPEN, ENTER + 0.05)
 clips = panel(CLIPS)
 drawer = hero.panel("custom/concourse", [(0.0, clips)], CLIPS_OPEN, CLICK_CLIP + 0.12)
+hero.hover(HOVER, "custom/desk-handle")
 hero.click(CLICK_LAMP, "custom/concourse")
 hero.click(CLICK_CLIP, drawer.point("row:0", CLICK_CLIP))
 hero.press(drawer, "row:0", CLICK_CLIP)

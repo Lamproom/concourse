@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp red. Super+D opens Concourse in the middle of the screen: a search box, a card for Standup in 28 minutes, a red card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged at the right, with a footer that says Enter runs it and Ctrl+Enter shows its log. Enter closes the box and runs the tests again: Switchyard's lamp turns amber, then green. A click on the green clipboard lamp opens the clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a line from Slack and a pinned color. A click on the command pastes it into kitty.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp red. Super+D opens Concourse in the middle of the screen: a search box, a card for Standup in 28 minutes, a red card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged at the right, with a footer that says Enter runs it and Ctrl+Enter shows its log. Enter closes the box and runs the tests again: Switchyard's lamp turns amber, then green. The arrow in the bar slides out the quiet lamps, and a click on the clipboard among them opens the clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a line from Slack and a pinned color. A click on the command pastes it into kitty.">
 </p>
 
 <p align="center">
@@ -90,9 +90,9 @@ for 10 minutes only, and keeps 200 entries (pinned ones never go). Enter
 on a clip pastes it into the window you came from (Ctrl+Shift+V in a
 terminal); Ctrl+Enter only copies.
 
-The waybar lamp says whether it is recording: green while it is, amber
-while a screen share hides previews, dim while paused, red when the
-watcher is down. A click opens the history; a right click pauses it for 30
+The waybar lamp says whether it is recording: dim while it is, amber
+while a screen share hides previews or you paused it, red when the watcher
+is down. A click opens the history; a right click pauses it for 30
 minutes or resumes it. Its tooltip also says which keys open the launcher.
 
 While Hyprland reports a screen capture, clipboard, window and notification

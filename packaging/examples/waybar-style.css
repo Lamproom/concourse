@@ -1,8 +1,8 @@
-/* The clipboard lamp: green while recording, amber while a screen share
-   hides previews, dim while paused or off, red when the watcher is down. */
-#custom-concourse { color: #a3be8c; }
-#custom-concourse.hidden { color: #ebcb8b; }
-#custom-concourse.paused, #custom-concourse.off { color: #6c7380; }
+/* The clipboard lamp: dim while recording (or off in the config), amber
+   while a screen share hides previews or it is paused, red when the watcher
+   is down. */
+#custom-concourse { color: #6c7380; }
+#custom-concourse.hidden, #custom-concourse.paused { color: #ebcb8b; }
 #custom-concourse.broken { color: #ea858e; }
 /* The launcher button: dim, since it has no state to show. */
 #custom-launcher { color: #6c7380; }
