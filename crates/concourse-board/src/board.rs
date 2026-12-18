@@ -51,6 +51,10 @@ const APP_CSS: &str = include_str!("style.css");
 /// What hides a private row's title while the screen is shared.
 const HIDDEN: &str = "Hidden while the screen is shared";
 
+/// How long an open waits for the daemon to say whether the screen is
+/// shared. It answers in well under a millisecond.
+const SHARE_WAIT_MS: u64 = 150;
+
 /// Rows a mixed search shows from the file index, under the rest.
 const MIXED_FILES: usize = 4;
 
@@ -319,8 +323,9 @@ impl Board {
                 if let Some(s) = s {
                     self.data.borrow_mut().state = Some(s);
                 }
-                if !sharing && self.open.borrow().hidden {
-                    self.open.borrow_mut().hidden = false;
+                // Still sharing: the banner stops saying it is checking.
+                self.open.borrow_mut().hidden = sharing;
+                if self.drawer.is_open() {
                     self.render();
                 }
             }
@@ -368,6 +373,9 @@ impl Board {
                 Part::Daemon(s) => {
                     let rebuilt =
                         s.as_ref().and_then(|s| s.indexed_at) != d.files_built && d.files.is_some();
+                    if s.as_ref().is_some_and(|s| s.share == Verdict::Sharing) {
+                        self.open.borrow_mut().hidden = true;
+                    }
                     d.state = s;
                     if rebuilt {
                         d.asked.remove("files");
@@ -449,12 +457,14 @@ impl Board {
             d.notes_since.clear();
             d.asked.remove("recordings");
         }
-        let share = self
-            .data
-            .borrow()
-            .state
-            .as_ref()
-            .map_or(Verdict::Clear, |s| s.share);
+        // Asked now, before anything is drawn: the last open's answer may be
+        // old, and a box that just started has none. No answer is a "maybe".
+        let state =
+            sources::daemon_state_within(&Request::State, Duration::from_millis(SHARE_WAIT_MS));
+        let share = state.as_ref().map_or(Verdict::Probe, |s| s.share);
+        if state.is_some() {
+            self.data.borrow_mut().state = state;
+        }
         {
             let mut o = self.open.borrow_mut();
             let cwd = if fresh {

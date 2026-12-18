@@ -209,9 +209,14 @@ pub fn daemon() -> Part {
 }
 
 pub fn daemon_state(req: &Request) -> Option<State> {
+    daemon_state_within(req, Duration::from_secs(2))
+}
+
+/// The daemon's answer, or nothing when it takes longer than `wait`.
+pub fn daemon_state_within(req: &Request, wait: Duration) -> Option<State> {
     use std::io::{BufRead, BufReader, Write};
     let mut s = std::os::unix::net::UnixStream::connect(paths::daemon_socket()).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(wait));
     writeln!(s, "{}", serde_json::to_string(req).ok()?).ok()?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).ok()?;
