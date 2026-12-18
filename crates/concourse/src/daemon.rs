@@ -54,10 +54,38 @@ pub fn request(req: &Request, start: bool) -> Result<State, String> {
     Err("the daemon did not start; run concourse daemon to see why".into())
 }
 
-/// Starts a daemon in the background.
+/// Starts a daemon in the background: through its systemd unit when one is
+/// installed, so it is systemd's to keep. One started beside the unit takes
+/// the lock, the unit exits 75 and stands down for good, and the daemon then
+/// dies with whatever terminal or bar happened to start it.
 pub fn spawn() -> Result<(), String> {
+    if unit("start") {
+        return Ok(());
+    }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     proc::detach(&[me.display().to_string(), "daemon".into()], None).map_err(|e| e.to_string())
+}
+
+const UNIT: &str = "concourse.service";
+
+/// Runs `systemctl --user VERB` on the unit; false when there is none (or it
+/// failed), or when this is a test instance with its own runtime dir.
+pub fn unit(verb: &str) -> bool {
+    if std::env::var_os("CONCOURSE_RUNTIME_DIR").is_some() {
+        return false;
+    }
+    let limit = Duration::from_secs(5);
+    let load = [
+        "systemctl",
+        "--user",
+        "show",
+        "-p",
+        "LoadState",
+        "--value",
+        UNIT,
+    ];
+    proc::output(&load, limit).is_ok_and(|s| s.trim() == "loaded")
+        && proc::output(&["systemctl", "--user", verb, UNIT], limit).is_ok()
 }
 
 #[derive(Default)]

@@ -255,6 +255,7 @@ pub fn restart() -> i32 {
     board::quit();
     let _ = daemon::request(&Request::Quit, false);
     std::thread::sleep(std::time::Duration::from_millis(300));
+    daemon::unit("restart");
     match daemon::request(&Request::State, true) {
         Ok(_) => {
             println!("restarted the daemon; the box starts again on the next open");
