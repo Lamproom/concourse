@@ -6,4 +6,11 @@
   "tooltip": true,
   "on-click": "concourse toggle clip",
   "on-click-right": "concourse clip toggle"
+},
+// A button that opens the launcher, for a mouse or for when the keys slip
+// your mind. Add "custom/launcher" at the start of modules-left.
+"custom/launcher": {
+  "format": "\uf002",
+  "tooltip-format": "Apps, tasks, files, windows: Super+D",
+  "on-click": "concourse toggle"
 }

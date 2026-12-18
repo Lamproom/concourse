@@ -4,3 +4,6 @@
 #custom-concourse.hidden { color: #ebcb8b; }
 #custom-concourse.paused, #custom-concourse.off { color: #6c7380; }
 #custom-concourse.broken { color: #ea858e; }
+/* The launcher button: dim, since it has no state to show. */
+#custom-launcher { color: #6c7380; }
+#custom-launcher:hover { color: #d8dee9; }

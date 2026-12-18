@@ -51,6 +51,10 @@ top few files. With nothing typed it shows what you usually pick at this
 hour, and cards for the next meeting, red Switchyard tasks and what is
 playing (F1 to F3).
 
+The last row, All apps, lists every app A to Z, so you can get to one with
+only a mouse, or without its name (`concourse apps` opens it directly). A
+click on the mode's chip, or Backspace, goes back.
+
 A prefix narrows it to one source:
 
 | Prefix | Mode | |
@@ -89,7 +93,7 @@ terminal); Ctrl+Enter only copies.
 The waybar lamp says whether it is recording: green while it is, amber
 while a screen share hides previews, dim while paused, red when the
 watcher is down. A click opens the history; a right click pauses it for 30
-minutes or resumes it.
+minutes or resumes it. Its tooltip also says which keys open the launcher.
 
 While Hyprland reports a screen capture, clipboard, window and notification
 rows are blurred, and what is blurred is stand-in text, so a recording has
@@ -121,7 +125,7 @@ and `systemctl --user enable --now concourse`. With the unit enabled,
 
 `packaging/examples/` has the Hyprland binds (Super+D, Super+V for files,
 Super+Alt+V for the clipboard, Super+O for symbols, Alt+Tab), the waybar
-module and its colors, and `config.toml` with every default.
+lamp, a launcher button for the start of the bar, their colors, and `config.toml` with every default.
 
 ## Configuration
 

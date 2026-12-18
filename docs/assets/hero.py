@@ -143,7 +143,7 @@ EDITOR = Row("~/Sites/ledger", "neovide \u00b7 here", "\ue62b", "#a3be8c", "wind
 TOML = Row("ledger.toml", "~/Sites/ledger \u00b7 edited 2 h ago", "tom", "dim", "file", FILE)
 WEB = Row("Search the web for \"led\"", "duckduckgo.com", "\u2315", "frost", "web", ((RETURN, "search"),))
 SLACK = Row("Slack", "Slack Client for Linux", "\uf198", "#e01e5a", "app", APPS)
-CHROME = Row("Google Chrome", "Access the Internet", "\uf268", "#88c0d0", "app", APPS)
+ALL = Row("All apps", "51 apps, A to Z", "\U000f003b", "frost", "app", ((RETURN, "browse"),))
 LOCK = Row("Lock", "Lock the session now", "\u23fb", "frost", "power", ((RETURN, "Lock"),))
 
 
@@ -162,7 +162,7 @@ class Desk:
     selected: int = 0
 
 
-EMPTY = Desk(recent(TESTS, SLACK, LEDGER, CHROME), cards=(
+EMPTY = Desk((*recent(TESTS, SLACK, LEDGER), ALL), cards=(
     ("TIMETABLE", "Standup", "in 28 min \u00b7 F1 joins", "violet"),
     ("SWITCHYARD", "1 failed", "ledger: tests \u00b7 F2 board", "stop")))
 FIRST = Desk((LEDGER, TESTS, LOCK, SLACK, EXPORT, replace(WEB, title="Search the web for \"l\"")), typed="l")
