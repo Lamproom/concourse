@@ -9,14 +9,16 @@ use serde_json::json;
 /// The lamp's glyph (a clipboard, Nerd Font).
 pub const GLYPH: &str = "\u{f0147}";
 
-/// One waybar line for `state`, or for no daemon at all.
-pub fn line(state: Option<&State>, now: f64) -> String {
+/// One waybar line for `state`, or for no daemon at all. `launcher` is the
+/// keys that open the launcher, said last so the lamp reminds you of them.
+pub fn line(state: Option<&State>, now: f64, launcher: Option<&str>) -> String {
+    let keys = launcher.map_or(String::new(), |k| format!("\n{k} opens the launcher"));
     let Some(s) = state else {
         return json!({
             "text": GLYPH,
             "class": ["broken"],
             "alt": "broken",
-            "tooltip": "Concourse: the daemon is not running\nconcourse doctor says why",
+            "tooltip": format!("Concourse: the daemon is not running\nconcourse doctor says why{keys}"),
         })
         .to_string();
     };
@@ -75,7 +77,7 @@ pub fn line(state: Option<&State>, now: f64) -> String {
         "text": text,
         "class": [class],
         "alt": class,
-        "tooltip": format!("{tip}\nClick opens clipboard history"),
+        "tooltip": format!("{tip}\nClick opens clipboard history{keys}"),
     })
     .to_string()
 }
@@ -110,16 +112,25 @@ mod tests {
     #[test]
     fn classes() {
         let class = |s: &State| -> String {
-            let v: serde_json::Value = serde_json::from_str(&line(Some(s), 0.0)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line(Some(s), 0.0, None)).unwrap();
             v["class"][0].as_str().unwrap().to_string()
         };
         assert_eq!(class(&state(Recording::On, Verdict::Clear)), "recording");
         assert_eq!(class(&state(Recording::On, Verdict::Sharing)), "hidden");
         assert_eq!(class(&state(Recording::Paused, Verdict::Clear)), "paused");
-        let v: serde_json::Value =
-            serde_json::from_str(&line(Some(&state(Recording::Paused, Verdict::Clear)), 0.0))
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line(
+            Some(&state(Recording::Paused, Verdict::Clear)),
+            0.0,
+            Some("Super+D"),
+        ))
+        .unwrap();
         assert!(v["tooltip"].as_str().unwrap().contains("paused for 30 min"));
-        assert!(line(None, 0.0).contains("broken"));
+        assert!(
+            v["tooltip"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nSuper+D opens the launcher")
+        );
+        assert!(line(None, 0.0, None).contains("broken"));
     }
 }

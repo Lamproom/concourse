@@ -117,21 +117,7 @@ pub fn binds() -> Part {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let mut lua = std::collections::BTreeMap::new();
-    let dir = paths::expand("~/.config/hypr");
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "lua"))
-            .collect();
-        files.sort();
-        for f in files {
-            if let Ok(src) = std::fs::read_to_string(&f) {
-                lua.extend(hypr::lua_binds(&src));
-            }
-        }
-    }
+    let lua = hypr::read_lua_binds(&paths::expand("~/.config/hypr"));
     Part::Binds(rows::binds(&hypr::binds(&raw, &lua)))
 }
 

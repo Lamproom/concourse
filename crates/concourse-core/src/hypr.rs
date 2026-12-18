@@ -141,6 +141,45 @@ pub fn lua_binds(source: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// [`lua_binds`] over every Lua file in `dir` (`~/.config/hypr`).
+pub fn read_lua_binds(dir: &std::path::Path) -> BTreeMap<String, String> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lua"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .flat_map(|src| lua_binds(&src))
+        .collect()
+}
+
+/// The keys that open the mixed box: "Super+D".
+pub fn launcher_keys(binds: &[Bind]) -> Option<String> {
+    binds
+        .iter()
+        .find(|b| {
+            let Some(line) = b
+                .dispatch
+                .as_deref()
+                .and_then(|d| d.strip_prefix("hl.dsp.exec_cmd("))
+                .and_then(|d| d.strip_suffix(')'))
+                .and_then(lua_string)
+            else {
+                return false;
+            };
+            let mut words = line.split_whitespace();
+            let prog = words.next().unwrap_or_default();
+            prog.rsplit('/').next() == Some("concourse")
+                && words.all(|w| matches!(w, "toggle" | "open" | "all"))
+        })
+        .map(|b| b.keys.join("+"))
+}
+
 /// The top-level arguments of a call, from just after its `(`; and how
 /// many bytes that took, through the `)`.
 fn call_args(s: &str) -> Option<(Vec<String>, usize)> {
@@ -384,6 +423,23 @@ hl.bind(mod .. " + X", hl.dsp.exec_cmd("a" .. b), { description = "Joined" })
         assert!(!m.contains_key("Old"));
         assert!(!m.contains_key("Joined"));
         assert_eq!(m.len(), 4);
+    }
+
+    #[test]
+    fn finds_the_launcher_keys() {
+        let bind = |keys: &[&str], cmd: &str| Bind {
+            title: String::new(),
+            tags: String::new(),
+            description: String::new(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            dispatch: Some(format!("hl.dsp.exec_cmd(\"{cmd}\")")),
+        };
+        let clip = bind(&["Super", "Alt", "V"], "~/.local/bin/concourse clip");
+        let all = bind(&["Super", "D"], "~/.local/bin/concourse");
+        assert_eq!(launcher_keys(std::slice::from_ref(&clip)), None);
+        assert_eq!(launcher_keys(&[clip, all]).as_deref(), Some("Super+D"));
+        let other = bind(&["Super", "D"], "walker");
+        assert_eq!(launcher_keys(&[other]), None);
     }
 
     #[test]
