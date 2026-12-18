@@ -88,6 +88,35 @@ impl Shares {
     }
 }
 
+/// Text to blur in place of a private row's own, by the row's place in the
+/// list. It says nothing about the row, its length included: blurred text
+/// can be worked out again from a recording.
+pub fn decoy(row: usize) -> (&'static str, &'static str) {
+    const ROWS: [(&str, &str); 5] = [
+        (
+            "The quick brown fox jumps over",
+            "From somewhere · a while ago",
+        ),
+        (
+            "Pack my box with five dozen jugs",
+            "From a window · earlier",
+        ),
+        (
+            "Sphinx of black quartz, judge",
+            "From somewhere else · today",
+        ),
+        (
+            "How vexingly quick daft zebras jump",
+            "From a window · before that",
+        ),
+        (
+            "Bright vixens jump, dozy fowl",
+            "From somewhere · some time ago",
+        ),
+    ];
+    ROWS[row % ROWS.len()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

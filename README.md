@@ -92,8 +92,10 @@ watcher is down. A click opens the history; a right click pauses it for 30
 minutes or resumes it.
 
 While Hyprland reports a screen capture, clipboard, window and notification
-rows show only what kind of row they are. After a share earlier in the day,
-each open hides them for a moment until the daemon says no share started.
+rows are blurred, and what is blurred is stand-in text, so a recording has
+nothing to recover. Their keys still work. After a share in the last four
+hours, each open blurs them for a moment until the daemon says no share
+started. Apps, binds, tasks, repos and files are never blurred.
 
 ## Scripts
 

@@ -48,7 +48,8 @@ pub enum Msg {
 
 const APP_CSS: &str = include_str!("style.css");
 
-/// What hides a private row's title while the screen is shared.
+/// A private row's title while the screen is shared. The row draws blurred
+/// decoy text in its place (see `share::decoy`).
 const HIDDEN: &str = "Hidden while the screen is shared";
 
 /// How long an open waits for the daemon to say whether the screen is
@@ -1066,7 +1067,12 @@ impl Board {
             for it in items.iter_mut().filter(|i| i.private) {
                 it.title = HIDDEN.into();
                 it.sub = rows::capitalize(it.source.tag());
-                it.icon = Icon::Text("··".into(), Tone::Dim);
+                let glyph = match (it.source, &it.icon) {
+                    (Source::Clip, Icon::Image(_)) => "Im",
+                    (Source::Clip, _) => "Tx",
+                    _ => "··",
+                };
+                it.icon = Icon::Text(glyph.into(), Tone::Dim);
                 it.keys.clear();
             }
         }
@@ -1098,9 +1104,11 @@ impl Board {
             .map_or(Verdict::Clear, |s| s.share);
         let banner = match (hidden, share) {
             (true, Verdict::Sharing) => {
-                Some("The screen is shared: clipboard, windows and notifications are hidden")
+                Some("The screen is shared: clipboard, windows and notifications are blurred")
             }
-            (true, _) => Some("Checking for a screen share…"),
+            (true, _) => Some(
+                "Checking for a screen share: clipboard, windows and notifications are blurred",
+            ),
             _ => None,
         };
         self.banner.set_visible(banner.is_some());
@@ -1291,11 +1299,19 @@ impl Board {
         let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
-        let title = label(&concourse_core::text::one_line(&it.title, 200), &["name"]);
+        // Blurred text can be read back, so what is blurred is a decoy.
+        let (title, sub) = if it.private && self.open.borrow().hidden {
+            text.add_css_class("veiled");
+            let (title, sub) = concourse_core::share::decoy(i);
+            (title.to_string(), sub.to_string())
+        } else {
+            (it.title.clone(), it.sub.clone())
+        };
+        let title = label(&concourse_core::text::one_line(&title, 200), &["name"]);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.append(&title);
-        if !it.sub.is_empty() {
-            let sub = label(&concourse_core::text::one_line(&it.sub, 200), &["sub"]);
+        if !sub.is_empty() {
+            let sub = label(&concourse_core::text::one_line(&sub, 200), &["sub"]);
             sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
             text.append(&sub);
         }

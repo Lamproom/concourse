@@ -59,3 +59,8 @@
 .glyph.fg { color: @ba_fg; }
 .lamp.burn { color: #d08770; }
 .lamp.dim { color: @ba_dim; }
+
+/* A private row while the screen is shared: decoy text, blurred. */
+.veiled label {
+  filter: blur(5px);
+}
