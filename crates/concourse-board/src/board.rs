@@ -174,7 +174,7 @@ impl Board {
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_propagate_natural_height(true);
-        scroller.set_max_content_height(460);
+        scroller.set_max_content_height(480);
         scroller.set_child(Some(&list));
         scroller.set_vexpand(true);
 
@@ -258,6 +258,21 @@ impl Board {
                 d.render();
             }
         });
+        // The chip steps out of a mode, as Backspace does, for a mouse.
+        let click = gtk::GestureClick::new();
+        let w = Rc::downgrade(self);
+        click.connect_released(move |_, _, _, _| {
+            if let Some(d) = w.upgrade() {
+                if d.open.borrow().acts_of.is_some() {
+                    d.toggle_acts();
+                } else {
+                    d.enter(Mode::All);
+                }
+            }
+        });
+        self.chip.add_controller(click);
+        self.chip.set_cursor_from_name(Some("pointer"));
+        self.chip.set_tooltip_text(Some("Back"));
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(self);
@@ -813,11 +828,15 @@ impl Board {
                             .filter(|(sc, _)| *sc > 0.05)
                             .collect();
                         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-                        scored
+                        let mut out: Vec<Item> = scored
                             .into_iter()
                             .take(8)
                             .map(|(_, it)| it.section("Recent"))
-                            .collect()
+                            .collect();
+                        if !d.apps.is_empty() {
+                            out.push(rows::all_apps_row(d.apps.len()));
+                        }
+                        out
                     } else {
                         let mut out = vec![];
                         if calc::looks_like_math(&q.text)
@@ -842,6 +861,9 @@ impl Board {
                     }
                 }
             }
+            // All of them, past max_rows: the point is to browse.
+            Mode::Apps if q.text.is_empty() => rows::all_apps(&d.apps),
+            Mode::Apps => ranked(d.apps.clone(), &q.text, true),
             Mode::Files => match &d.files {
                 Some(index) if !index.is_empty() => {
                     let work =
@@ -1571,10 +1593,7 @@ impl Board {
             K::BackSpace if self.entry.text().is_empty() && self.open.borrow().dmenu.is_none() => {
                 // Backspace on an empty mode steps out to the mixed box.
                 if self.open.borrow().base != Mode::All {
-                    self.open.borrow_mut().base = Mode::All;
-                    self.entry
-                        .set_placeholder_text(Some(Mode::All.placeholder()));
-                    self.render();
+                    self.enter(Mode::All);
                 }
                 stop
             }
@@ -1612,6 +1631,18 @@ impl Board {
             }
             _ => glib::Propagation::Proceed,
         }
+    }
+
+    /// Switches the open box to `mode`, from its first row.
+    fn enter(self: &Rc<Self>, mode: Mode) {
+        self.open.borrow_mut().base = mode;
+        self.entry.set_placeholder_text(Some(mode.placeholder()));
+        self.selected.set(0);
+        self.entry.set_text("");
+        self.render();
+        self.scroller.vadjustment().set_value(0.0);
+        // After a click on a row, typing still searches.
+        self.entry.grab_focus_without_selecting();
     }
 
     fn toggle_acts(self: &Rc<Self>) {
@@ -1673,7 +1704,11 @@ impl Board {
         ) && !it.id.ends_with(":empty")
             && !matches!(
                 action,
-                Action::Say(_) | Action::Query(_) | Action::ClipForget(_) | Action::ClipPin(_)
+                Action::Say(_)
+                    | Action::Query(_)
+                    | Action::Mode(_)
+                    | Action::ClipForget(_)
+                    | Action::ClipPin(_)
             );
         if remember {
             let mut h = self.history.borrow_mut();
@@ -1776,6 +1811,10 @@ impl Board {
             Action::Query(q) => {
                 self.entry.set_text(&q);
                 self.entry.set_position(-1);
+                Ok(())
+            }
+            Action::Mode(m) => {
+                self.enter(m);
                 Ok(())
             }
             Action::Again { then, .. } => {

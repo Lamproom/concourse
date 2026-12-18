@@ -181,6 +181,8 @@ pub enum Action {
     Say(String),
     /// Replace the query (a row that leads somewhere: `+` for a new task).
     Query(String),
+    /// Switch the box to another mode (the "All apps" row).
+    Mode(crate::query::Mode),
 }
 
 impl Action {
@@ -207,6 +209,7 @@ impl Action {
                 | Action::Run { .. }
                 | Action::Say(_)
                 | Action::Query(_)
+                | Action::Mode(_)
                 | Action::ClipPin(_)
                 | Action::ClipForget(_)
                 | Action::CloseWindow(_)

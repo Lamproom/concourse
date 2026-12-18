@@ -11,6 +11,8 @@ pub enum Mode {
     /// Apps, binds, tasks, repos, lamps, power, calc and the web, together.
     #[default]
     All,
+    /// Every app, A to Z.
+    Apps,
     Files,
     Clip,
     Windows,
@@ -33,6 +35,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::All => "all",
+            Mode::Apps => "apps",
             Mode::Files => "files",
             Mode::Clip => "clipboard",
             Mode::Windows => "windows",
@@ -50,7 +53,8 @@ impl Mode {
     /// The mode a command-line word names: `concourse files`.
     pub fn from_word(w: &str) -> Option<Mode> {
         Some(match w {
-            "all" | "apps" => Mode::All,
+            "all" => Mode::All,
+            "apps" => Mode::Apps,
             "files" | "file" => Mode::Files,
             "clip" | "clipboard" => Mode::Clip,
             "windows" | "window" | "alt-tab" => Mode::Windows,
@@ -68,6 +72,7 @@ impl Mode {
     pub fn placeholder(self) -> &'static str {
         match self {
             Mode::All => "Apps, tasks, binds, repos, = math, : clipboard, / files",
+            Mode::Apps => "Apps",
             Mode::Files => "Files and folders",
             Mode::Clip => "Clipboard history",
             Mode::Windows => "Windows",
@@ -169,6 +174,7 @@ mod tests {
     #[test]
     fn words_name_modes() {
         assert_eq!(Mode::from_word("clip"), Some(Mode::Clip));
+        assert_eq!(Mode::from_word("apps"), Some(Mode::Apps));
         assert_eq!(Mode::from_word("nope"), None);
     }
 }

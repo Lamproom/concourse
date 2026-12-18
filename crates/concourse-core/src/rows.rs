@@ -9,6 +9,7 @@ use crate::hypr::{Bind, Client};
 use crate::item::{Action, Icon, Item, Key, Source, Tone};
 use crate::lamps::{Card, Event, NewTask, Note, Player, Recording, YardTask};
 use crate::paths;
+use crate::query::Mode;
 use crate::repos::Repo;
 use crate::symbols::Symbol;
 use crate::text::one_line;
@@ -87,6 +88,28 @@ pub fn apps(entries: &[desktop::Entry]) -> Vec<Item> {
                 )
         })
         .collect()
+}
+
+/// Every app A to Z under its first letter, to browse without typing.
+pub fn all_apps(apps: &[Item]) -> Vec<Item> {
+    let mut v = apps.to_vec();
+    v.sort_by_cached_key(|a| (a.title.to_lowercase(), a.id.clone()));
+    v.into_iter()
+        .map(|a| {
+            let letter = a.title.chars().next().filter(|c| c.is_alphabetic());
+            let section = letter.map_or("#".into(), |c| c.to_uppercase().to_string());
+            a.section(section)
+        })
+        .collect()
+}
+
+/// The empty box's last row: the way to [`all_apps`] for a mouse, or for
+/// someone who forgot an app's name.
+pub fn all_apps_row(count: usize) -> Item {
+    Item::new("apps", Source::App, "All apps")
+        .sub(format!("{count} apps, A to Z"))
+        .text_icon("\u{f003b}", Tone::Frost)
+        .act("browse", Key::Enter, Action::Mode(Mode::Apps))
 }
 
 pub fn binds(binds: &[Bind]) -> Vec<Item> {
@@ -995,6 +1018,18 @@ mod tests {
             workspace: 1,
             paste: true,
         }
+    }
+
+    #[test]
+    fn all_apps_go_a_to_z() {
+        let app = |id: &str, name: &str| Item::new(id, Source::App, name);
+        let v = all_apps(&[app("3", "zathura"), app("2", "Blender"), app("1", "7-Zip")]);
+        let got: Vec<_> = v
+            .iter()
+            .map(|a| (a.section.as_deref().unwrap(), a.title.as_str()))
+            .collect();
+        assert_eq!(got, [("#", "7-Zip"), ("B", "Blender"), ("Z", "zathura")]);
+        assert!(!all_apps_row(3).acts[0].action.closes());
     }
 
     #[test]
