@@ -133,6 +133,13 @@ exactly as it was sent (leading spaces and all), or its number with
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-concourse-bin
+systemctl --user enable --now concourse.service
+```
+
     sudo pacman -S --needed gtk4 gtk4-layer-shell wl-clipboard wtype fd
     git clone https://github.com/Lamproom/concourse.git ~/Sites/concourse
     cd ~/Sites/concourse && cargo build --release

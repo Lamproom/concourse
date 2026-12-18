@@ -59,3 +59,17 @@ PNG and quits. The CLI talks to a broadway box the same way
 (`concourse open`, `concourse hide`, `concourse --dmenu`). Before pressing
 anything on the power screen of a dev box, put stubs of `systemctl`,
 `loginctl`, `hyprctl` and `layover` first in its `PATH`: they are real.
+
+## The installed copy
+
+This desk runs the released package, `lamproom-concourse-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
+
+```sh
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-concourse-bin
+```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.
