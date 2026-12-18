@@ -88,6 +88,29 @@ impl Mode {
     }
 }
 
+/// The screens Tab goes through, from the mixed box and back to it. Power is
+/// next to the mixed box, so Super+D, Tab opens it.
+pub const SCREENS: &[Mode] = &[
+    Mode::All,
+    Mode::Power,
+    Mode::Clip,
+    Mode::Files,
+    Mode::Windows,
+    Mode::Symbols,
+];
+
+impl Mode {
+    /// The screen Tab (or with `back`, Shift+Tab) goes to from this one. A
+    /// mode that is not among them leads to the mixed box.
+    pub fn neighbor(self, back: bool) -> Mode {
+        let n = SCREENS.len();
+        match SCREENS.iter().position(|m| *m == self) {
+            Some(i) => SCREENS[(i + if back { n - 1 } else { 1 }) % n],
+            None => Mode::All,
+        }
+    }
+}
+
 /// The prefixes the mixed box reads.
 pub const PREFIXES: &[(char, Mode)] = &[
     (':', Mode::Clip),
@@ -158,6 +181,18 @@ mod tests {
     fn a_fixed_mode_takes_text_as_is() {
         let q = parse(":x", Mode::Clip);
         assert_eq!((q.mode, q.text.as_str()), (Mode::Clip, ":x"));
+    }
+
+    #[test]
+    fn tab_goes_round_the_screens_power_first() {
+        assert_eq!(Mode::All.neighbor(false), Mode::Power);
+        assert_eq!(Mode::Power.neighbor(true), Mode::All);
+        assert_eq!(Mode::All.neighbor(true), Mode::Symbols);
+        assert_eq!(Mode::Symbols.neighbor(false), Mode::All);
+        assert_eq!(Mode::Calc.neighbor(false), Mode::All);
+        for m in SCREENS {
+            assert_eq!(m.neighbor(false).neighbor(true), *m);
+        }
     }
 
     #[test]

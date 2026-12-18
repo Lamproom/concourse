@@ -1619,8 +1619,15 @@ impl Board {
             return;
         }
         let shown = self.shown.borrow();
+        let next = self.tab_to(false).map(|m| match m {
+            Mode::All => "search",
+            m => m.name(),
+        });
         let Some(it) = shown.get(self.selected.get()) else {
-            self.footer.set_hints(&[("Esc", "close")]);
+            let mut hints = vec![];
+            hints.extend(next.map(|n| ("Tab", n)));
+            hints.push(("Esc", "close"));
+            self.footer.set_hints(&hints);
             return;
         };
         let labels: Vec<(String, String)> = it
@@ -1635,8 +1642,9 @@ impl Board {
             .map(|(k, l)| (k.as_str(), l.as_str()))
             .collect();
         if it.acts.len() > 1 && self.open.borrow().acts_of.is_none() {
-            hints.push(("Tab", "actions"));
+            hints.push(("Alt ⏎", "actions"));
         }
+        hints.extend(next.map(|n| ("Tab", n)));
         let tiled = self.view() == View::Tiles;
         if tiled && self.off.borrow().get(self.selected.get()) == Some(&true) {
             self.footer
@@ -1754,7 +1762,9 @@ impl Board {
                 stop
             }
             K::Tab | K::ISO_Left_Tab if !self.open.borrow().alt_tab => {
-                self.toggle_acts();
+                if let Some(m) = self.tab_to(shift || key == K::ISO_Left_Tab) {
+                    self.enter(m);
+                }
                 stop
             }
             K::Tab | K::ISO_Left_Tab => {
@@ -1769,16 +1779,19 @@ impl Board {
                 stop
             }
             K::Return | K::KP_Enter | K::ISO_Enter => {
+                let repeat = self.enter_down.replace(true);
                 let k = if ctrl {
                     Key::CtrlEnter
                 } else if shift {
                     Key::ShiftEnter
                 } else if alt {
-                    Key::AltEnter
+                    if !repeat {
+                        self.toggle_acts();
+                    }
+                    return stop;
                 } else {
                     Key::Enter
                 };
-                let repeat = self.enter_down.replace(true);
                 self.activate(k, repeat);
                 stop
             }
@@ -1833,9 +1846,24 @@ impl Board {
         }
     }
 
+    /// The screen Tab goes to from what is on show. None in a dmenu, which
+    /// is a question to answer, and in Alt+Tab, where Tab steps windows.
+    fn tab_to(&self, back: bool) -> Option<Mode> {
+        let o = self.open.borrow();
+        if o.dmenu.is_some() || o.alt_tab {
+            return None;
+        }
+        Some(query::parse(&self.entry.text(), o.base).mode.neighbor(back))
+    }
+
     /// Switches the open box to `mode`, from its first row.
     fn enter(self: &Rc<Self>, mode: Mode) {
-        self.open.borrow_mut().base = mode;
+        {
+            let mut o = self.open.borrow_mut();
+            o.base = mode;
+            o.acts_of = None;
+        }
+        self.again.borrow_mut().reset();
         self.entry.set_placeholder_text(Some(mode.placeholder()));
         self.selected.set(0);
         self.entry.set_text("");

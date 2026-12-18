@@ -55,6 +55,10 @@ The last row, All apps, lists every app A to Z, so you can get to one with
 only a mouse, or without its name (`concourse apps` opens it directly). A
 click on the mode's chip, or Backspace, goes back.
 
+Tab goes from search to the power screen, then the clipboard, files, windows
+and symbols, and back to search; Shift+Tab goes the other way. So Super+D,
+Tab is the power screen. The footer names the next one.
+
 A prefix narrows it to one source:
 
 | Prefix | Mode | |
@@ -75,7 +79,7 @@ Every row has more than one thing to do. Enter is the main one, and
 Ctrl+Enter, Shift+Enter and Ctrl+letter do the rest: a repo opens a
 terminal there, the editor or the folder; a task shows its log in the terminal (Ctrl+Enter),
 acks (Ctrl+A) or stops (Ctrl+S); a clip pins (Ctrl+P) or forgets (Ctrl+D);
-a window comes here (Shift+Enter) or closes (Ctrl+W). Tab lists them all.
+a window comes here (Shift+Enter) or closes (Ctrl+W). Alt+Enter lists them all.
 The footer always says what the keys do to the selected row. Reboot and
 shut down ask for a second Enter, and say which builds are still running.
 

@@ -118,7 +118,6 @@ pub enum Key {
     Enter,
     CtrlEnter,
     ShiftEnter,
-    AltEnter,
     /// Ctrl and a letter.
     Ctrl(char),
 }
@@ -129,7 +128,6 @@ impl Key {
             Key::Enter => "⏎".into(),
             Key::CtrlEnter => "Ctrl ⏎".into(),
             Key::ShiftEnter => "Shift ⏎".into(),
-            Key::AltEnter => "Alt ⏎".into(),
             Key::Ctrl(c) => format!("Ctrl {}", c.to_ascii_uppercase()),
         }
     }

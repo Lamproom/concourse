@@ -191,7 +191,8 @@ def panel(d: Desk) -> kit.Drawn:
         rows.append(row(r, k, k == d.selected))
     body.append(kit.VBox(rows, 2, "rows"))
     hints = d.rows[d.selected].hints
-    body.append(kit.footer([*hints, *([("Tab", "actions")] if len(hints) > 1 else []), ("Esc", "close")]))
+    tab = "files" if d.mode == "CLIPBOARD" else "power"
+    body.append(kit.footer([*hints, *([("Alt ⏎", "actions")] if len(hints) > 1 else []), ("Tab", tab), ("Esc", "close")]))
     return kit.Panel(LOOK, "concourse", DRAWER_W, body, spacing=10).draw()
 
 
