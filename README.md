@@ -1,15 +1,27 @@
-# Concourse
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/concourse-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/concourse-light.svg">
+    <img alt="Concourse" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/concourse-dark.svg" height="64">
+  </picture>
+</p>
 
-<p>
+<p align="center">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating waybar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp red. Super+D opens Concourse in the middle of the screen: a search box, a card for Standup in 28 minutes, a red card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged at the right, with a footer that says Enter runs it and Ctrl+Enter shows its log. Enter closes the box and runs the tests again: Switchyard's lamp turns amber, then green. A click on the green clipboard lamp opens the clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a line from Slack and a pinned color. A click on the command pastes it into kitty.">
+</p>
+
+<p align="center">
+  <b>One box for apps, binds, tasks, repos, files, windows and the clipboard.</b><br>
+  Super+D, a few letters, Enter.
+</p>
+
+<p align="center">
   <a href="https://github.com/Lamproom/concourse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/concourse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/concourse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/concourse?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
-
-**One box for apps, binds, tasks, repos, files, windows and the clipboard.**
-Super+D, a few letters, Enter.
 
 A concourse is the station hall every platform opens onto. In Lamproom it is
 the launcher: [Switchyard](https://github.com/Lamproom/switchyard) tasks,
@@ -102,7 +114,8 @@ exactly as it was sent (leading spaces and all), or its number with
 The daemon starts the first time waybar runs `concourse bar`. To start it
 with the session instead, copy `packaging/systemd/concourse.service` to
 `~/.config/systemd/user/`, set `ExecStart=%h/.local/bin/concourse daemon`
-and `systemctl --user enable --now concourse`.
+and `systemctl --user enable --now concourse`. With the unit enabled,
+`concourse restart` goes through systemd.
 
 `packaging/examples/` has the Hyprland binds (Super+D, Super+V for files,
 Super+Alt+V for the clipboard, Super+O for symbols, Alt+Tab), the waybar
