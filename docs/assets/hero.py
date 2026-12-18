@@ -263,6 +263,7 @@ VX = sum(hero.module("custom/timetable")) + 4.8 - 1200
 LEFT, TOP = (W - 1200) / 2, 170
 hero.view(kit.View(LEFT, TOP, 1200))
 hero.view(kit.View(VX, H - 675, 1200), PAN)
+hero.view(kit.View(LEFT, TOP, 1200), T - 0.7)  # back where the loop starts
 
 
 def words(x, y, s, size=14, fill=FG, bold=False, anchor="start") -> str:
