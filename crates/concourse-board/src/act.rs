@@ -27,7 +27,11 @@ pub fn launch(
     detach_scoped(cfg, full, dir)
 }
 
-fn detach_scoped(cfg: &Config, argv: Vec<String>, dir: Option<&Path>) -> Result<(), String> {
+fn detach_scoped(cfg: &Config, mut argv: Vec<String>, dir: Option<&Path>) -> Result<(), String> {
+    // systemd-run only looks on PATH, and nobody sees it fail.
+    if let Some(prog) = argv.first_mut() {
+        *prog = paths::program(prog).display().to_string();
+    }
     let argv = if cfg.launch.scope && paths::have_program("systemd-run") {
         let mut s: Vec<String> = [
             "systemd-run",

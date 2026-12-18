@@ -1,18 +1,25 @@
 //! Starting other programs: detached (their own session, no stdio), or to
 //! read what they print, with a time limit.
 
+use crate::paths;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// `prog` ready to start, found where [`paths::program`] looks: a session's
+/// PATH often has no ~/.local/bin.
+pub fn command(prog: &str) -> Command {
+    Command::new(paths::program(prog))
+}
+
 /// Starts `argv` in its own session with no stdio, so it outlives us.
 pub fn detach(argv: &[String], dir: Option<&Path>) -> std::io::Result<()> {
     let (prog, rest) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("nothing to run"))?;
-    let mut c = Command::new(prog);
+    let mut c = command(prog);
     c.args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -39,7 +46,7 @@ pub fn detach(argv: &[String], dir: Option<&Path>) -> std::io::Result<()> {
 /// up after `limit`.
 pub fn output(argv: &[&str], limit: Duration) -> Result<String, String> {
     let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-    let mut child = Command::new(prog)
+    let mut child = command(prog)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

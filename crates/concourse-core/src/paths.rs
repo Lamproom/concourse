@@ -3,6 +3,7 @@
 //! alone: `CONCOURSE_RUNTIME_DIR`, `CONCOURSE_STATE_DIR`,
 //! `CONCOURSE_CACHE_DIR` and `CONCOURSE_CONFIG_DIR`.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 fn env_dir(var: &str) -> Option<PathBuf> {
@@ -120,19 +121,19 @@ pub fn sibling(name: &str) -> PathBuf {
 /// A program of another app (yard, waybill): on PATH, else in ~/.local/bin,
 /// where the suite installs by hand.
 pub fn program(name: &str) -> PathBuf {
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let p = dir.join(name);
-            if p.is_file() {
-                return p;
-            }
-        }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    find_program(name, &path, &home())
+}
+
+fn find_program(name: &str, path: &OsStr, home: &Path) -> PathBuf {
+    if name.contains('/') {
+        return PathBuf::from(name);
     }
-    let local = home().join(".local/bin").join(name);
-    if local.is_file() {
-        return local;
-    }
-    PathBuf::from(name)
+    std::env::split_paths(path)
+        .chain([home.join(".local/bin")])
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 pub fn have_program(name: &str) -> bool {
@@ -142,6 +143,23 @@ pub fn have_program(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session's PATH has no ~/.local/bin, where the suite installs.
+    #[test]
+    fn programs_are_found_in_local_bin_too() {
+        let home = std::env::temp_dir().join(format!("concourse-paths-{}", std::process::id()));
+        let (bin, local) = (home.join("bin"), home.join(".local/bin"));
+        for (dir, name) in [(&bin, "both"), (&local, "both"), (&local, "layover")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let find = |name| find_program(name, bin.as_os_str(), &home);
+        assert_eq!(find("layover"), local.join("layover"));
+        assert_eq!(find("both"), bin.join("both"));
+        assert_eq!(find("nowhere"), PathBuf::from("nowhere"));
+        assert_eq!(find("/usr/bin/env"), PathBuf::from("/usr/bin/env"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn tilde_round_trips() {

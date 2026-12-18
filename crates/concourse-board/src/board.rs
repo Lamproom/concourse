@@ -1960,7 +1960,7 @@ impl Board {
                 self.footer_hints();
                 let tx = self.tx.clone();
                 std::thread::spawn(move || {
-                    let mut c = std::process::Command::new(&argv[0]);
+                    let mut c = concourse_core::proc::command(&argv[0]);
                     c.args(&argv[1..]);
                     if let Some(d) = dir {
                         c.current_dir(d);
