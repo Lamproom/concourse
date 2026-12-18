@@ -5,7 +5,7 @@
 use crate::item::{Action, Item, Key, Source, Tone};
 
 pub struct Power<'a> {
-    /// Layover is installed: lock through the idle line, hold it.
+    /// Layover's daemon is running: lock through the idle line, hold it.
     pub layover: bool,
     /// What Switchyard runs now ("det33 export on hoarfrost").
     pub running: &'a [String],

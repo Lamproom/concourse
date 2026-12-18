@@ -159,12 +159,9 @@ pub fn tablet() -> Part {
 }
 
 /// Whether Layover holds the saver now.
-pub fn layover() -> Option<Part> {
-    let s = cli("layover", &["status"])?;
-    let first = s.lines().next().unwrap_or_default().to_lowercase();
-    Some(Part::Layover(
-        first.contains("held") || first.contains("holding"),
-    ))
+/// `layover status` fails when its daemon is not running.
+pub fn layover() -> Part {
+    Part::Layover(cli("layover", &["status"]).is_some())
 }
 
 pub fn files() -> Part {

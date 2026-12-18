@@ -631,7 +631,7 @@ impl Board {
             ask(&self.tx, || vec![sources::tablet()]);
         }
         if l.layover && due("layover", 5) {
-            ask(&self.tx, || sources::layover().into_iter().collect());
+            ask(&self.tx, || vec![sources::layover()]);
         }
     }
 
