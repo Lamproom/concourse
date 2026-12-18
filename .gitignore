@@ -1,8 +1,1 @@
 /target
-
-# makepkg output in packaging/aur
-/packaging/aur/*/src/
-/packaging/aur/*/pkg/
-/packaging/aur/*/concourse/
-/packaging/aur/*/*.pkg.tar.*
-/packaging/aur/*/*.tar.gz
