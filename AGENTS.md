@@ -1,6 +1,6 @@
 # Concourse
 
-The README is the tour. Concourse is Lamproom's launcher (LR-15): the box,
+The README is the tour. Concourse is Lamproom's launcher (LR-18): the box,
 the clipboard daemon and the waybar lamp.
 
 ## Crates
