@@ -12,7 +12,7 @@ const HELP: &str = "concourse: one box for apps, binds, tasks, files, windows an
 Usage:
   concourse [MODE] [--query TEXT]   open the box (closes it when it is open on that mode)
                                     MODE: all, apps, files, clip, windows, symbols, power,
-                                    notes, transcripts, add, calc, run
+                                    yard, notes, transcripts, add, calc, run
   concourse toggle [MODE] [--alt-tab]
                                     the same; --alt-tab: releasing Alt picks (windows)
   concourse open [MODE] [--query TEXT]

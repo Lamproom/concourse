@@ -3,7 +3,7 @@
 
 use crate::act;
 use crate::sources::{self, Here, Part};
-use crate::tiles::{Said, TileView, drawing};
+use crate::tiles::{Head, Said, TileView, drawing};
 use bar_anchor::BarHint;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
 use bar_anchor::widgets::{Again, Footer, Notice, Tone as NoticeTone, key_badge, label};
@@ -13,7 +13,7 @@ use concourse_core::files::Indexed;
 use concourse_core::history::History;
 use concourse_core::item::{Action, Icon, Item, Key, Source, Tone};
 use concourse_core::lamps::{
-    self, Card, Day, Note, NoteQuery, Recording, Tablet, Tannoy, YardTask,
+    self, Card, Day, Note, NoteQuery, Recording, Tablet, Tannoy, YardSummary, YardTask,
 };
 use concourse_core::protocol::{BoardCmd, Dmenu, Picked, Request, State};
 use concourse_core::query::{self, Mode};
@@ -22,6 +22,7 @@ use concourse_core::rows::{self, Ctx, Verbs};
 use concourse_core::share::Verdict;
 use concourse_core::symbols::Symbol;
 use concourse_core::tiles::{self, Dir};
+use concourse_core::yard::{self, Place};
 use concourse_core::{calc, files, matcher, paths, power, time};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -50,6 +51,19 @@ pub enum Msg {
 
 const APP_CSS: &str = include_str!("style.css");
 
+/// The Switchyard screen's section asides and machines.
+type YardHead = (Vec<(String, String)>, Vec<Place>);
+
+/// The Switchyard screen's width at least, and its list's height at most:
+/// four tiles a row need more room than rows do.
+const YARD_WIDTH: f64 = 800.0;
+const YARD_HEIGHT: i32 = 620;
+/// The list's height at most elsewhere.
+const LIST_HEIGHT: i32 = 480;
+
+/// How often an open Switchyard screen asks again.
+const YARD_TICK: Duration = Duration::from_secs(2);
+
 /// A private row's title while the screen is shared. The row draws blurred
 /// decoy text in its place (see `share::decoy`).
 const HIDDEN: &str = "Hidden while the screen is shared";
@@ -66,6 +80,7 @@ struct Data {
     apps: Vec<Item>,
     binds: Vec<Item>,
     yard: Vec<YardTask>,
+    summary: Option<YardSummary>,
     running: Vec<String>,
     cards: Vec<Card>,
     repos: Vec<Repo>,
@@ -121,6 +136,14 @@ pub struct Board {
     off: RefCell<Vec<bool>>,
     /// Text was typed since the tiles were last drawn.
     typed: Cell<bool>,
+    /// What the Switchyard screen says around its tiles, and what the tiles
+    /// on show were built with.
+    yard_head: RefCell<YardHead>,
+    built_head: RefCell<Option<YardHead>>,
+    /// The Switchyard screen asks again while it is open.
+    ticking: Cell<bool>,
+    /// The box's width now.
+    width: Cell<f64>,
     /// Enter is down: a press now is the key repeating.
     enter_down: Cell<bool>,
     again: RefCell<Again>,
@@ -156,6 +179,7 @@ where
 impl Board {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, plain: bool) -> Rc<Board> {
         let (cfg, problem) = Config::load();
+        let width = cfg.board.width;
 
         let entry = gtk::Entry::new();
         entry.add_css_class("search");
@@ -186,7 +210,7 @@ impl Board {
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_propagate_natural_height(true);
-        scroller.set_max_content_height(480);
+        scroller.set_max_content_height(LIST_HEIGHT);
         scroller.set_child(Some(&list));
         scroller.set_vexpand(true);
 
@@ -240,6 +264,10 @@ impl Board {
             row_widgets: RefCell::new(vec![]),
             tiles: RefCell::new(None),
             off: RefCell::new(vec![]),
+            yard_head: RefCell::new((vec![], vec![])),
+            built_head: RefCell::new(None),
+            ticking: Cell::new(false),
+            width: Cell::new(width),
             typed: Cell::new(false),
             enter_down: Cell::new(false),
             again: RefCell::new(Again::default()),
@@ -383,6 +411,7 @@ impl Board {
                     None => {
                         self.notice.set_standing(None);
                         self.drawer.set_geometry(cfg.board.width, 0.7, 8.0);
+                        self.width.set(cfg.board.width);
                         *self.cfg.borrow_mut() = cfg;
                     }
                 }
@@ -397,7 +426,10 @@ impl Board {
                 Part::Apps(v) => d.apps = v,
                 Part::Binds(v) => d.binds = v,
                 Part::Yard(v) => d.yard = v,
-                Part::Running(v) => d.running = v,
+                Part::Summary(s) => {
+                    d.running = s.running();
+                    d.summary = Some(s);
+                }
                 Part::Cards(v) => d.cards = v,
                 Part::Repos(v) => d.repos = v,
                 Part::Agenda(v) => d.agenda = v,
@@ -543,6 +575,9 @@ impl Board {
         let anchor = bar_anchor::anchor("waybar", BarHint::default(), true);
         self.drawer.open(anchor, |_| self.render());
         self.entry.grab_focus();
+        if mode == Mode::Yard {
+            self.keep_yard_fresh();
+        }
         if share == Verdict::Probe {
             // A share that started since the last look shows within this
             // much; until then private rows stay hidden.
@@ -610,6 +645,32 @@ impl Board {
             }
         });
         *self.linger.borrow_mut() = Some(id);
+    }
+
+    /// While the Switchyard screen is open, asks Switchyard again every
+    /// [`YARD_TICK`], and redraws so a run's clock moves.
+    fn keep_yard_fresh(self: &Rc<Self>) {
+        if self.ticking.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::timeout_add_local(YARD_TICK, move || {
+            let Some(d) = w.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if !d.drawer.is_open() || d.open.borrow().base != Mode::Yard {
+                d.ticking.set(false);
+                return glib::ControlFlow::Break;
+            }
+            if d.cfg.borrow().lamps.switchyard {
+                d.data.borrow_mut().asked.insert("yard", Instant::now());
+                ask(&d.tx, sources::yard);
+            }
+            if d.data.borrow().yard.iter().any(YardTask::busy) {
+                d.render();
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     /// Asks each source again when its last answer is old enough. `all`
@@ -971,6 +1032,23 @@ impl Board {
                     ranked(items.collect(), &q.text, false)
                 }
             }
+            Mode::Yard if self.view() == View::Tiles => {
+                if d.yard.is_empty() {
+                    let (title, sub) = if !(cfg.lamps.switchyard && paths::have_program("yard")) {
+                        ("Switchyard is off", "Not installed, or off under [lamps]")
+                    } else if d.summary.is_none() {
+                        ("Asking Switchyard…", "")
+                    } else {
+                        ("No tasks", "Switchyard has no tasks here")
+                    };
+                    vec![say(title, sub)]
+                } else {
+                    let s = yard::screen(&d.yard, d.summary.as_ref(), &ctx);
+                    *self.yard_head.borrow_mut() = (s.asides, s.places);
+                    s.items
+                }
+            }
+            Mode::Yard => ranked(rows::yard_tasks(&d.yard, None, &ctx), &q.text, true),
             Mode::Notes => match &d.notes {
                 Some(Ok(notes)) => {
                     let nq = NoteQuery::parse(&q.text);
@@ -1089,6 +1167,7 @@ impl Board {
         let o = self.open.borrow();
         match o.base {
             Mode::Power if o.acts_of.is_none() => self.cfg.borrow().screens.power.view,
+            Mode::Yard if o.acts_of.is_none() => View::Tiles,
             _ => View::List,
         }
     }
@@ -1196,8 +1275,11 @@ impl Board {
         self.render_cards(empty_all);
 
         let tiled = self.view() == View::Tiles;
-        // Tiles need no box to type in: what is typed shows over them.
-        self.top.set_visible(!tiled);
+        self.fit(tiled && base == Mode::Yard);
+        // Tiles need no box to type in: what is typed shows over them. The
+        // Switchyard screen keeps it, with its chip, over the machines.
+        self.top
+            .set_visible(!tiled || self.open.borrow().base == Mode::Yard);
         if tiled {
             // Nor is anything on them private, so nothing is blurred.
             self.banner.set_visible(false);
@@ -1239,9 +1321,28 @@ impl Board {
         self.footer_hints();
     }
 
+    /// The Switchyard screen widens the box; the others keep the config's
+    /// width.
+    fn fit(&self, wide: bool) {
+        let cfg_width = self.cfg.borrow().board.width;
+        let (width, height) = if wide {
+            (cfg_width.max(YARD_WIDTH), YARD_HEIGHT)
+        } else {
+            (cfg_width, LIST_HEIGHT)
+        };
+        if self.scroller.max_content_height() != height {
+            self.scroller.set_max_content_height(height);
+        }
+        if self.width.get() != width {
+            self.width.set(width);
+            self.drawer.set_geometry(width, 0.7, 8.0);
+        }
+    }
+
     fn render_tiles(self: &Rc<Self>, items: Vec<Item>) {
         let built = self.tiles.borrow().is_some();
-        if !built || *self.shown.borrow() != items {
+        let head = (self.open.borrow().base == Mode::Yard).then(|| self.yard_head.borrow().clone());
+        if !built || *self.shown.borrow() != items || *self.built_head.borrow() != head {
             if built {
                 // Hold on to the tile that was selected, wherever it is now.
                 let was = self
@@ -1256,7 +1357,10 @@ impl Board {
             }
             bar_anchor::widgets::clear(&self.list);
             let w = Rc::downgrade(self);
-            let view = TileView::new(&items, &self.list, move |i, presses| {
+            let shape = head
+                .as_ref()
+                .map(|(asides, places)| Head { asides, places });
+            let view = TileView::new(&items, &self.list, shape, move |i, presses| {
                 if let Some(d) = w.upgrade() {
                     d.click(i, Key::Enter, presses);
                 }
@@ -1264,6 +1368,7 @@ impl Board {
             *self.row_widgets.borrow_mut() = view.tiles.clone();
             *self.tiles.borrow_mut() = Some(view);
             *self.shown.borrow_mut() = items;
+            *self.built_head.borrow_mut() = head;
         }
         let order = matcher::rank(&self.shown.borrow(), &self.entry.text(), |_| 0.0);
         let mut off = vec![true; self.shown.borrow().len()];
@@ -1305,10 +1410,14 @@ impl Board {
                     })
                 })
             });
-        let (note, note_tone) = match (&waiting, power::busy(&self.data.borrow().running)) {
-            (Some((_, warn)), _) => (warn.clone(), Tone::Stop),
-            (None, Some(busy)) => (busy, Tone::Caution),
-            (None, None) => ("asks twice".to_string(), Tone::Dim),
+        let yard_screen = self.open.borrow().base == Mode::Yard;
+        let (note, note_tone) = match &waiting {
+            Some((_, warn)) => (warn.clone(), Tone::Stop),
+            None if yard_screen => yard::note(&self.data.borrow().yard),
+            None => match power::busy(&self.data.borrow().running) {
+                Some(busy) => (busy, Tone::Caution),
+                None => ("asks twice".to_string(), Tone::Dim),
+            },
         };
         tiles.say(&Said {
             typed: &self.entry.text(),
@@ -1731,6 +1840,26 @@ impl Board {
         let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
         let alt = mods.contains(gdk::ModifierType::ALT_MASK);
         let stop = glib::Propagation::Stop;
+        // On the Switchyard screen with nothing typed, 1 to 9 run the task
+        // with that number key.
+        if self.view() == View::Tiles
+            && self.open.borrow().base == Mode::Yard
+            && !ctrl
+            && !alt
+            && self.entry.text().is_empty()
+            && let Some(c) = key.to_unicode().filter(|c| ('1'..='9').contains(c))
+        {
+            let at = self
+                .shown
+                .borrow()
+                .iter()
+                .position(|it| it.keys.first().is_some_and(|k| *k == c.to_string()));
+            if let Some(i) = at {
+                self.select(i);
+                self.activate(Key::Enter, false);
+            }
+            return stop;
+        }
         if self.view() == View::Tiles && !ctrl && !alt && self.key_on_tiles(key) {
             return stop;
         }
@@ -1869,6 +1998,9 @@ impl Board {
         self.entry.set_text("");
         self.render();
         self.scroller.vadjustment().set_value(0.0);
+        if mode == Mode::Yard {
+            self.keep_yard_fresh();
+        }
         // After a click on a row, typing still searches.
         self.entry.grab_focus_without_selecting();
     }

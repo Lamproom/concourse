@@ -14,7 +14,27 @@ use serde::Deserialize;
 pub struct YardLast {
     pub outcome: String,
     pub at: f64,
+    /// Seconds it took.
+    pub duration: f64,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct YardGit {
+    pub branch: String,
+    pub dirty: u32,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Scheduled runs that did not happen.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct YardOverdue {
+    /// The first missed slot: "03:00", "Tue 03:00".
+    pub label: String,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -39,6 +59,26 @@ pub struct YardTask {
     pub schedule: Option<String>,
     pub next_label: Option<String>,
     pub log: Option<String>,
+    /// Its number key on the board, 1 first.
+    pub pin: Option<i64>,
+    pub heavy: bool,
+    /// Put away on Switchyard's shelf.
+    pub shelf: bool,
+    /// A systemd timer Switchyard only watches.
+    pub watched: bool,
+    /// When the current phase began.
+    pub since: f64,
+    /// Bytes the run holds now.
+    pub mem: Option<u64>,
+    /// How long a good run usually takes, in seconds.
+    pub typical: Option<f64>,
+    /// Its place in the line, 0 first.
+    pub queue_pos: Option<usize>,
+    pub git: Option<YardGit>,
+    /// The machine its run is on, when not here.
+    pub place: Option<String>,
+    pub next_run: Option<f64>,
+    pub overdue: Option<YardOverdue>,
 }
 
 impl YardTask {
@@ -132,21 +172,41 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct YardRunning {
     pub id: String,
     pub label: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct YardRun {
+    pub at: f64,
+    pub ok: bool,
+    pub duration_s: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct YardJob {
+    pub id: String,
+    /// Oldest first.
+    pub runs: Vec<YardRun>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct YardMachine {
     pub name: String,
+    /// green, amber, red.
+    pub lamp: String,
+    pub tasks: usize,
     pub running: Vec<YardRunning>,
+    pub jobs: Vec<YardJob>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct YardSummary {
     pub machines: Vec<YardMachine>,

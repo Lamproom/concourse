@@ -27,5 +27,6 @@ pub mod symbols;
 pub mod text;
 pub mod tiles;
 pub mod time;
+pub mod yard;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

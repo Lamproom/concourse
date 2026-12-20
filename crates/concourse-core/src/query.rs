@@ -18,6 +18,8 @@ pub enum Mode {
     Windows,
     Symbols,
     Power,
+    /// Switchyard's tasks, as tiles.
+    Yard,
     /// Telegraph's notification history.
     Notes,
     /// Logbook's transcripts.
@@ -41,6 +43,7 @@ impl Mode {
             Mode::Windows => "windows",
             Mode::Symbols => "symbols",
             Mode::Power => "power",
+            Mode::Yard => "yard",
             Mode::Notes => "telegraph",
             Mode::Transcripts => "logbook",
             Mode::Add => "waybill",
@@ -60,6 +63,7 @@ impl Mode {
             "windows" | "window" | "alt-tab" => Mode::Windows,
             "symbols" | "emoji" => Mode::Symbols,
             "power" => Mode::Power,
+            "yard" | "switchyard" => Mode::Yard,
             "notes" | "telegraph" | "notifications" => Mode::Notes,
             "transcripts" | "logbook" => Mode::Transcripts,
             "add" | "task" => Mode::Add,
@@ -78,6 +82,7 @@ impl Mode {
             Mode::Windows => "Windows",
             Mode::Symbols => "Symbols and emoji",
             Mode::Power => "Lock, screens off, suspend, reboot",
+            Mode::Yard => "Switchyard tasks: a name, a tag, a repo",
             Mode::Notes => "Notifications: an app, a span such as 2h, words",
             Mode::Transcripts => "Words said in a meeting",
             Mode::Add => "A new Waybill task: title, project:name, +tag",
@@ -89,7 +94,8 @@ impl Mode {
 }
 
 /// The screens Tab goes through, from the mixed box and back to it. Power is
-/// next to the mixed box, so Super+D, Tab opens it.
+/// next to the mixed box, so Super+D, Tab opens it; Switchyard is last, so
+/// Shift+Tab opens it.
 pub const SCREENS: &[Mode] = &[
     Mode::All,
     Mode::Power,
@@ -97,6 +103,7 @@ pub const SCREENS: &[Mode] = &[
     Mode::Files,
     Mode::Windows,
     Mode::Symbols,
+    Mode::Yard,
 ];
 
 impl Mode {
@@ -122,6 +129,7 @@ pub const PREFIXES: &[(char, Mode)] = &[
     ('+', Mode::Add),
     ('=', Mode::Calc),
     ('>', Mode::Run),
+    ('#', Mode::Yard),
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -175,6 +183,8 @@ mod tests {
         assert_eq!((q.mode, q.text.as_str()), (Mode::Notes, "discord 2h"));
         let q = parse("+ trim elephant", Mode::All);
         assert_eq!((q.mode, q.text.as_str()), (Mode::Add, "trim elephant"));
+        let q = parse("#deploy", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Yard, "deploy"));
     }
 
     #[test]
@@ -187,8 +197,9 @@ mod tests {
     fn tab_goes_round_the_screens_power_first() {
         assert_eq!(Mode::All.neighbor(false), Mode::Power);
         assert_eq!(Mode::Power.neighbor(true), Mode::All);
-        assert_eq!(Mode::All.neighbor(true), Mode::Symbols);
-        assert_eq!(Mode::Symbols.neighbor(false), Mode::All);
+        assert_eq!(Mode::All.neighbor(true), Mode::Yard);
+        assert_eq!(Mode::Symbols.neighbor(false), Mode::Yard);
+        assert_eq!(Mode::Yard.neighbor(false), Mode::All);
         assert_eq!(Mode::Calc.neighbor(false), Mode::All);
         for m in SCREENS {
             assert_eq!(m.neighbor(false).neighbor(true), *m);
@@ -210,6 +221,7 @@ mod tests {
     fn words_name_modes() {
         assert_eq!(Mode::from_word("clip"), Some(Mode::Clip));
         assert_eq!(Mode::from_word("apps"), Some(Mode::Apps));
+        assert_eq!(Mode::from_word("switchyard"), Some(Mode::Yard));
         assert_eq!(Mode::from_word("nope"), None);
     }
 }

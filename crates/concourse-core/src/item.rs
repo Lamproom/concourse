@@ -267,6 +267,34 @@ pub struct Item {
 pub struct Tile {
     pub name: String,
     pub hint: String,
+    /// A small tile with more on it (a Switchyard task's), in place of the
+    /// big drawing.
+    pub more: Option<TileMore>,
+}
+
+/// What a small tile shows besides its name and hint.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TileMore {
+    /// Top right: a schedule, "heavy", the memory a run holds.
+    pub corner: String,
+    pub hint_tone: Option<Tone>,
+    /// Bottom right: a branch and how far it is from its remote.
+    pub foot: String,
+    pub foot_tone: Option<Tone>,
+    /// The last runs, oldest first: height from 0 to 1, and whether it passed.
+    pub runs: Vec<(f64, bool)>,
+    pub progress: Option<Progress>,
+    /// The border's tone.
+    pub edge: Option<Tone>,
+}
+
+/// The line along a small tile's bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Progress {
+    /// How far through, 0 to 1.
+    Part(f64),
+    /// Waiting its turn.
+    Waiting,
 }
 
 impl Item {
@@ -345,6 +373,16 @@ impl Item {
         self.tile = Some(Tile {
             name: name.into(),
             hint: hint.into(),
+            more: None,
+        });
+        self
+    }
+
+    pub fn small_tile(mut self, name: &str, hint: &str, more: TileMore) -> Item {
+        self.tile = Some(Tile {
+            name: name.into(),
+            hint: hint.into(),
+            more: Some(more),
         });
         self
     }

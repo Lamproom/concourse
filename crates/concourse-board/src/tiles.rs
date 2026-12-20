@@ -5,8 +5,9 @@
 
 use bar_anchor::widgets::label;
 use concourse_core::art::{Art, GRID, LINE, SOFT};
-use concourse_core::item::{Icon, Item, Tone};
+use concourse_core::item::{Icon, Item, Progress, TileMore, Tone};
 use concourse_core::tiles;
+use concourse_core::yard::Place;
 use gtk::prelude::*;
 use gtk::{cairo, gsk};
 
@@ -71,6 +72,16 @@ pub struct Said<'a> {
     pub armed: Option<usize>,
 }
 
+/// What a screen of small tiles shows besides them: the machines over the
+/// tiles, and each section's aside.
+pub struct Head<'a> {
+    pub asides: &'a [(String, String)],
+    pub places: &'a [Place],
+}
+
+/// The tallest run bar, in pixels.
+const BAR: f64 = 14.0;
+
 pub struct TileView {
     /// How many tiles each row holds, for the arrow keys.
     pub rows: Vec<usize>,
@@ -97,11 +108,17 @@ impl TileView {
     pub fn new(
         items: &[Item],
         into: &gtk::Box,
+        head: Option<Head>,
         click: impl Fn(usize, i32) + Clone + 'static,
     ) -> TileView {
         let sections: Vec<&Option<String>> = items.iter().map(|i| &i.section).collect();
         let rows = tiles::rows(&sections);
         let (typed, note) = (label("", &["typed"]), label("", &["note"]));
+        // With a head the note sits by the machines, and the query box shows
+        // what is typed.
+        if let Some(h) = &head {
+            into.append(&places(h.places, &note));
+        }
         let (mut widgets, mut hints) = (vec![], vec![]);
         let last = items.last().and_then(|i| i.section.as_ref());
         let mut section = None;
@@ -113,7 +130,15 @@ impl TileView {
                 section = s;
                 // What is typed shows over the first tiles, the note over
                 // the last.
-                let aside = match s {
+                let aside = match (&head, s) {
+                    (Some(h), Some(name)) => label(
+                        h.asides
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map_or("", |(_, a)| a.as_str()),
+                        &["note"],
+                    ),
+                    (Some(_), None) => label("", &[]),
                     _ if s == last => note.clone(),
                     _ if first => typed.clone(),
                     _ => label("", &[]),
@@ -132,6 +157,14 @@ impl TileView {
                 row.append(&tile);
                 widgets.push(tile);
                 hints.push(hint);
+            }
+            // On a screen with a head, a section that wraps keeps its last
+            // row on the same grid as the rows over it.
+            let wraps = sections.iter().filter(|x| ***x == s.cloned()).count() > tiles::COLUMNS;
+            if head.is_some() && wraps {
+                for _ in *n..tiles::COLUMNS {
+                    row.append(&gtk::Box::new(gtk::Orientation::Vertical, 0));
+                }
             }
             into.append(&row);
             at += n;
@@ -167,7 +200,116 @@ fn class(w: &gtk::Box, name: &str, on: bool) {
     }
 }
 
+/// The line over a screen's tiles: each machine's lamp, name and what it
+/// runs, and `note` at the right.
+fn places(places: &[Place], note: &gtk::Label) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    b.add_css_class("places");
+    for p in places {
+        let one = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        one.add_css_class("place");
+        one.append(&label("●", &["lamp", p.tone.class()]));
+        one.append(&label(&p.name, &["pname"]));
+        one.append(&label(&p.says, &["psays"]));
+        b.append(&one);
+    }
+    note.set_hexpand(true);
+    note.set_halign(gtk::Align::End);
+    note.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    b.append(note);
+    b
+}
+
+/// A small tile: a glyph, the name and a corner over its hint, the last
+/// runs and a foot under it, and a line along the bottom while it runs.
+fn small(it: &Item, name: &str, hint: &str, m: &TileMore) -> (gtk::Box, (gtk::Label, String)) {
+    let t = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    t.add_css_class("tile");
+    t.add_css_class("task");
+    if let Some(e) = m.edge {
+        t.add_css_class(e.class());
+    }
+    t.set_overflow(gtk::Overflow::Hidden);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    body.add_css_class("body");
+    body.set_vexpand(true);
+
+    let top = gtk::Box::new(gtk::Orientation::Horizontal, 7);
+    let (glyph, tone) = match &it.icon {
+        Icon::Text(g, tone) => (g.as_str(), *tone),
+        _ => ("•", Tone::Dim),
+    };
+    let ic = label(glyph, &["ic", tone.class()]);
+    ic.set_xalign(0.5);
+    top.append(&ic);
+    let n = label(name, &["name"]);
+    n.set_xalign(0.0);
+    n.set_hexpand(true);
+    n.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    top.append(&n);
+    if let Some(k) = it.keys.first() {
+        top.append(&label(k, &["key"]));
+    } else if !m.corner.is_empty() {
+        top.append(&label(&m.corner, &["corner"]));
+    }
+    body.append(&top);
+
+    let mut classes = vec!["sub"];
+    classes.extend(m.hint_tone.map(Tone::class));
+    let h = label(hint, &classes);
+    h.set_xalign(0.0);
+    h.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    body.append(&h);
+
+    let foot = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    foot.add_css_class("foot");
+    let bars = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    bars.set_valign(gtk::Align::End);
+    bars.set_size_request(-1, BAR as i32);
+    for (height, ok) in &m.runs {
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        b.add_css_class("bar");
+        b.add_css_class(if *ok { "go" } else { "stop" });
+        b.set_size_request(4, (BAR * height).round().max(3.0) as i32);
+        b.set_valign(gtk::Align::End);
+        bars.append(&b);
+    }
+    foot.append(&bars);
+    let mut classes = vec!["where"];
+    classes.extend(m.foot_tone.map(Tone::class));
+    let f = label(&m.foot, &classes);
+    f.set_hexpand(true);
+    f.set_xalign(1.0);
+    f.set_valign(gtk::Align::End);
+    f.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    foot.append(&f);
+    body.append(&foot);
+    t.append(&body);
+
+    if let Some(p) = m.progress {
+        let bar = gtk::ProgressBar::new();
+        bar.add_css_class("line");
+        match p {
+            Progress::Part(f) => bar.set_fraction(f),
+            Progress::Waiting => {
+                bar.add_css_class("waiting");
+                bar.set_fraction(0.0);
+            }
+        }
+        t.append(&bar);
+    }
+    if !it.sub.is_empty() {
+        t.set_tooltip_text(Some(&it.sub));
+    }
+    (t, (h, hint.to_string()))
+}
+
 fn tile(it: &Item) -> (gtk::Box, (gtk::Label, String)) {
+    if let Some(tl) = &it.tile
+        && let Some(m) = &tl.more
+    {
+        return small(it, &tl.name, &tl.hint, m);
+    }
     let t = gtk::Box::new(gtk::Orientation::Vertical, 2);
     t.add_css_class("tile");
     let (name, hint) = match &it.tile {

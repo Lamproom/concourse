@@ -25,7 +25,7 @@ pub enum Part {
     Apps(Vec<Item>),
     Binds(Vec<Item>),
     Yard(Vec<YardTask>),
-    Running(Vec<String>),
+    Summary(YardSummary),
     Cards(Vec<Card>),
     Repos(Vec<Repo>),
     Agenda(Vec<Day>),
@@ -133,7 +133,7 @@ pub fn yard() -> Vec<Part> {
         out.push(Part::Yard(tasks));
     }
     if let Some(s) = json::<YardSummary>("yard", &["summary"]) {
-        out.push(Part::Running(s.running()));
+        out.push(Part::Summary(s));
     }
     out
 }

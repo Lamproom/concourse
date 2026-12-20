@@ -92,3 +92,53 @@
   animation: runs-out 4s linear;
 }
 .tiles .tile.armed .sub { color: @ba_bright; }
+
+/* ---- small tiles: the Switchyard screen ---- */
+.places { padding: 8px 2px 2px 2px; font-size: 11px; }
+.places .lamp { font-size: 8px; }
+.places .pname { color: @ba_fg; font-weight: bold; }
+.places .psays { color: @ba_dim; }
+.places .note { color: @ba_dim; }
+.places .note.stop { color: @ba_stop; }
+.places .note.caution { color: @ba_caution; }
+.tiles .tile.task { padding: 0; }
+.tiles .tile.task .body { padding: 8px 10px 7px 10px; }
+.tiles .tile.task .name { font-size: 12.5px; }
+.tiles .tile.task .ic {
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 6px;
+  background: @ba_well;
+  font-size: 11px;
+}
+.tiles .tile.task .corner { color: @ba_dim; font-size: 10px; }
+.tiles .tile.task .key {
+  color: @ba_dim;
+  font-size: 10px;
+  border: 1px solid @ba_border;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.tiles .tile.task .sub { font-size: 10.5px; margin-top: 2px; }
+.tiles .tile.task .sub.stop { color: @ba_stop; }
+.tiles .tile.task .sub.caution { color: @ba_caution; }
+.tiles .tile.task .sub.frost { color: @ba_frost; }
+.tiles .tile.task .foot { margin-top: 4px; }
+.tiles .tile.task .where { color: @ba_hint; font-size: 10px; }
+.tiles .tile.task .where.caution { color: alpha(@ba_caution, 0.8); }
+.tiles .tile.task .where.frost { color: @ba_frost; }
+.tiles .tile.task .bar { border-radius: 1px; min-width: 4px; }
+.tiles .tile.task .bar.go { background: alpha(@ba_go, 0.8); }
+.tiles .tile.task .bar.stop { background: @ba_stop; }
+.tiles .tile.task.selected { box-shadow: 0 0 0 1px @ba_accent; }
+.tiles .tile.task progressbar.line trough,
+.tiles .tile.task progressbar.line progress {
+  min-height: 3px;
+  border-radius: 0;
+  border: none;
+}
+.tiles .tile.task progressbar.line trough { background: transparent; }
+.tiles .tile.task progressbar.line progress { background: @ba_caution; }
+.tiles .tile.task progressbar.waiting trough {
+  background-image: repeating-linear-gradient(90deg, alpha(@ba_frost, 0.6) 0px, alpha(@ba_frost, 0.6) 6px, transparent 6px, transparent 10px);
+}

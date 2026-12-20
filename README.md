@@ -55,9 +55,10 @@ The last row, All apps, lists every app A to Z, so you can get to one with
 only a mouse, or without its name (`concourse apps` opens it directly). A
 click on the mode's chip, or Backspace, goes back.
 
-Tab goes from search to the power screen, then the clipboard, files, windows
-and symbols, and back to search; Shift+Tab goes the other way. So Super+D,
-Tab is the power screen. The footer names the next one.
+Tab goes from search to the power screen, then the clipboard, files, windows,
+symbols and Switchyard, and back to search; Shift+Tab goes the other way. So
+Super+D, Tab is the power screen and Super+D, Shift+Tab is Switchyard. The
+footer names the next one.
 
 A prefix narrows it to one source:
 
@@ -72,6 +73,7 @@ A prefix narrows it to one source:
 | `+` | new task | `+fix the lamp project:tannoy +bug`; the project comes from the focused terminal's repo |
 | `=` | math | `2^10 + 15% of 80` |
 | `>` | shell | Enter runs it quietly, Ctrl+Enter in the terminal |
+| `#` | Switchyard | only its tasks, as rows |
 
 A Switchyard task with ` @fri 17:30` after its name runs then.
 
@@ -100,6 +102,28 @@ then, and through `hyprlock` otherwise.
 
 Put it on a key or a bar button with `concourse toggle power`. For rows
 instead, set `view = "list"` under `[screens.power]` in the config.
+
+### The Switchyard screen
+
+`concourse yard` (or Shift+Tab from search) is every Switchyard task as a
+small tile, with the box wider to fit four a row. What needs you comes first,
+under Now: failed, then missed, then running, then waiting its turn. The rest
+sit under their first tag, the tags with number keys first, then the untagged
+under Other and the shelf last.
+
+A tile has its name, how it last went ("Passed 2h ago · 4.9s", "Failed 6h
+ago: 2 tables differ"), its last eight runs as bars (taller took longer, red
+failed), and its branch with uncommitted files (●), commits to push (↑) and
+to pull (↓). The corner says when it runs next, "asks" or "heavy". A running
+task shows its step, its clock against its usual length and the memory it
+holds, with a line along the bottom that fills as it goes; a queued one has a
+dashed line and its place in line. Over the tiles, each machine's lamp says
+what it runs. It asks Switchyard again every two seconds while it is open.
+
+The keys are the task rows': Enter runs, Ctrl+Enter shows the log, Ctrl+A
+acks a failure, Ctrl+S stops. With nothing typed, 1 to 9 run the task with
+that number key. Letters dim the tiles that do not match, as on the power
+screen.
 
 Apps start in their own systemd scope, so they are not the box's children
 and the OOM killer sees each one alone.
