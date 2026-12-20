@@ -26,8 +26,12 @@ pub struct YardTask {
     pub tags: Vec<String>,
     /// idle, queued, building, running, stopping...
     pub phase: String,
+    /// Switchyard sends `{index, total, name}`; older ones sent words.
+    #[serde(deserialize_with = "step_words")]
     pub step: Option<String>,
     pub message: Option<String>,
+    /// Switchyard sends the matched line as `{text, file, line, ...}`.
+    #[serde(deserialize_with = "error_words")]
     pub error: Option<String>,
     pub last: Option<YardLast>,
     pub confirm: String,
@@ -83,6 +87,41 @@ impl YardTask {
             }
         }
     }
+}
+
+/// A step as words: "test (2 of 5)". Anything else reads as no step, so one
+/// odd field never costs the whole task.
+fn step_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde_json::Value;
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        Value::Object(o) => {
+            let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
+            let at = o.get("index").and_then(Value::as_u64);
+            let of = o.get("total").and_then(Value::as_u64);
+            match (name.is_empty(), at, of) {
+                (false, Some(i), Some(n)) if n > 1 => Some(format!("{name} ({i} of {n})")),
+                (false, ..) => Some(name.to_string()),
+                (true, Some(i), Some(n)) => Some(format!("{i} of {n}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+/// An error hit as its line of text.
+fn error_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    use serde_json::Value;
+    Ok(match Value::deserialize(d)? {
+        Value::String(s) => Some(s),
+        Value::Object(o) => o
+            .get("text")
+            .and_then(Value::as_str)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        _ => None,
+    })
 }
 
 fn capitalize(s: &str) -> String {
@@ -427,6 +466,23 @@ mod tests {
             serde_json::from_str(r#"{"id":"x","phase":"building","step":"3 of 7"}"#).unwrap();
         assert!(b.busy() && !b.failed());
         assert_eq!(b.line(0.0), "Building: 3 of 7");
+    }
+
+    #[test]
+    fn yard_steps_and_errors_as_switchyard_sends_them() {
+        let t: YardTask = serde_json::from_str(
+            r#"{"id":"x","phase":"building","step":{"index":2,"total":5,"name":"test","attempt":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.line(0.0), "Building: test (2 of 5)");
+        let f: YardTask = serde_json::from_str(
+            r#"{"id":"y","phase":"idle","last":{"outcome":"failed","at":0},"error":{"index":4,"text":"error[E0308]: mismatched types","file":null,"line":null,"col":null,"matcher":"rust"}}"#,
+        )
+        .unwrap();
+        assert_eq!(f.error.as_deref(), Some("error[E0308]: mismatched types"));
+        let n: YardTask =
+            serde_json::from_str(r#"{"id":"z","phase":"idle","step":null,"error":7}"#).unwrap();
+        assert_eq!((n.step, n.error), (None, None));
     }
 
     #[test]
