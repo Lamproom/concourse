@@ -52,12 +52,12 @@
 .glyph.frost { color: @ba_frost; }
 .glyph.go { color: @ba_go; }
 .glyph.caution { color: @ba_caution; }
-.glyph.burn { color: #d08770; }
+.glyph.burn { color: @ba_burn; }
 .glyph.stop { color: @ba_stop; }
 .glyph.violet { color: @ba_violet; }
 .glyph.dim { color: @ba_dim; }
 .glyph.fg { color: @ba_fg; }
-.lamp.burn { color: #d08770; }
+.lamp.burn { color: @ba_burn; }
 .lamp.dim { color: @ba_dim; }
 
 /* A private row while the screen is shared: decoy text, blurred. */
