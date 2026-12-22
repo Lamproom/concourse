@@ -5,12 +5,12 @@
 name = "Concourse"
 repo = "https://github.com/Lamproom/concourse"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/concourse"
 # "Concourse for <purpose>" in the README's list of the suite.
 purpose = "launching, switching and the clipboard"
 # The "In the bar" cell of the suite table.
-lamp = "Whether clipboard history is recording"
+lamp = "The clipboard in the quiet drawer: dim while recording, promoted in amber when paused or screen-sharing"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [

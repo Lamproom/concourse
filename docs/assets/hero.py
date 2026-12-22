@@ -237,7 +237,7 @@ RESET = 14.3  # the desk goes back to how the loop starts
 STILL = 4.6  # reduced motion: three letters typed
 
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp "
+    "A dark desktop under a floating Gantry bar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp "
     "red. Super+D opens Concourse in the middle of the screen: a search box, a card for Standup in 28 minutes, a red "
     "card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger "
     "repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged "
@@ -259,7 +259,7 @@ svg: Svg = hero.svg
 # The box opens in the middle of the screen, so the camera starts there and
 # then drops to the bar, its left edge on bare desk between the window's
 # title and the lamps and its right between the clock and the tray.
-VX = sum(hero.module("custom/timetable")) + 4.8 - 1200
+VX = 720.0
 LEFT, TOP = (W - 1200) / 2, 170
 hero.view(kit.View(LEFT, TOP, 1200))
 hero.view(kit.View(VX, H - 675, 1200), PAN)
