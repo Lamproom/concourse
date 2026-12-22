@@ -1,0 +1,5 @@
+name = "concourse"
+bins = ["concourse", "concourse-board"]
+build_args = ["-p", "concourse", "-p", "concourse-board"]
+include = ["packaging/systemd", "packaging/examples"]
+notes_file = "docs/releases/{version}.md"
