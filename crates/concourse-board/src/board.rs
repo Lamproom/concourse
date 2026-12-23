@@ -1311,6 +1311,7 @@ impl Board {
             timetable: cfg.lamps.timetable && have("timetable"),
             telegraph: cfg.lamps.telegraph && have("telegraph"),
             switchyard: cfg.lamps.switchyard && have("yard"),
+            lamproom: have("lamproom"),
             paused: d
                 .state
                 .as_ref()

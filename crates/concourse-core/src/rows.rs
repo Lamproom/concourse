@@ -755,6 +755,7 @@ pub struct Verbs<'a> {
     pub timetable: bool,
     pub telegraph: bool,
     pub switchyard: bool,
+    pub lamproom: bool,
     pub paused: bool,
 }
 
@@ -869,6 +870,40 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                     Action::spawn(&[prog("yard"), "toggle".into(), "--center".into()]),
                 ),
         );
+    }
+    if v.lamproom {
+        out.push(
+            Item::new("verb:theme-open", Source::Verb, "Open theme switcher")
+                .sub("Lamproom · pick from 8 themes")
+                .text_icon("\u{25d0}", Tone::Frost)
+                .hay("theme palette colors dark light lamproom depot")
+                .act(
+                    "open",
+                    Key::Enter,
+                    Action::spawn(&[prog("lamproom"), "toggle".into(), "--center".into()]),
+                ),
+        );
+        for id in bar_anchor::palette::ThemeId::ALL {
+            let mode = if id.is_light() { "light" } else { "dark" };
+            out.push(
+                Item::new(
+                    format!("verb:theme-{}", id.as_str()),
+                    Source::Verb,
+                    format!("Theme: {}", id.label()),
+                )
+                .sub(format!("Lamproom · {mode} palette"))
+                .text_icon("\u{25d0}", Tone::Frost)
+                .hay(format!(
+                    "theme palette color {} {mode} lamproom",
+                    id.as_str()
+                ))
+                .act(
+                    "apply",
+                    Key::Enter,
+                    Action::spawn(&[prog("lamproom"), "theme".into(), id.as_str().into()]),
+                ),
+            );
+        }
     }
     out.push(if v.paused {
         Item::new("verb:clip-resume", Source::Verb, "Resume clipboard history")
@@ -1158,5 +1193,32 @@ mod tests {
         assert_eq!(items[0].icon, Icon::Swatch(0x88, 0xc0, 0xd0));
         assert_eq!(items[0].meta, "pinned");
         assert_eq!(items[0].meta_tone, Some(Tone::Caution));
+    }
+
+    #[test]
+    fn lamproom_theme_verbs_emit_switcher_and_all_eight_themes() {
+        let cfg = Config::default();
+        let v = Verbs {
+            next_event: None,
+            player: None,
+            vpn: None,
+            timetable: false,
+            telegraph: false,
+            switchyard: false,
+            lamproom: true,
+            paused: false,
+        };
+        let items = verbs(&v, &ctx(&cfg));
+        let theme_ids: Vec<_> = items
+            .iter()
+            .filter(|i| i.id.starts_with("verb:theme-"))
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(theme_ids.len(), 9);
+        assert!(theme_ids.contains(&"verb:theme-open"));
+        for id in bar_anchor::palette::ThemeId::ALL {
+            let expected = format!("verb:theme-{}", id.as_str());
+            assert!(theme_ids.contains(&expected.as_str()), "missing {expected}");
+        }
     }
 }
