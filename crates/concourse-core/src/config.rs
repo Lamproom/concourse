@@ -21,6 +21,8 @@ pub struct Config {
 pub struct Board {
     /// The box's width in pixels.
     pub width: f64,
+    /// Dim the screen behind the box while it is open.
+    pub scrim: bool,
     /// Seconds the box stays in memory after it closes, so the next open is
     /// instant. 0 exits at once.
     pub linger: u64,
@@ -122,7 +124,8 @@ pub enum View {
 impl Default for Board {
     fn default() -> Self {
         Board {
-            width: 640.0,
+            width: 1120.0,
+            scrim: true,
             linger: 90,
             max_rows: 40,
         }
@@ -261,6 +264,14 @@ mod tests {
         let c = Config::parse("[screens.power]\nview = \"list\"\n").unwrap();
         assert_eq!(c.screens.power.view, View::List);
         assert!(Config::parse("[screens.power]\nview = \"grid\"\n").is_err());
+    }
+
+    #[test]
+    fn scrim_defaults_on_and_can_be_disabled() {
+        assert!(Config::default().board.scrim);
+        assert_eq!(Config::default().board.width, 1120.0);
+        let c = Config::parse("[board]\nscrim = false\n").unwrap();
+        assert!(!c.board.scrim);
     }
 
     #[test]

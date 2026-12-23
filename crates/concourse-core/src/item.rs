@@ -69,6 +69,19 @@ impl Source {
             _ => 1.0,
         }
     }
+
+    /// Accent color for source pills in the mixed search list.
+    pub fn pill_tone(self) -> Tone {
+        match self {
+            Source::Repo | Source::Calc => Tone::Go,
+            Source::Task | Source::Card => Tone::Caution,
+            Source::Bind | Source::Verb | Source::Web | Source::Note => Tone::Frost,
+            Source::App | Source::Event => Tone::Violet,
+            Source::Power => Tone::Burn,
+            Source::Transcript => Tone::Stop,
+            _ => Tone::Dim,
+        }
+    }
 }
 
 /// A signal color, the brand's palette by name.
@@ -110,6 +123,8 @@ pub enum Icon {
     Drawn(Art, Tone),
     /// An image file (a clipboard picture).
     Image(PathBuf),
+    /// A solid color swatch (RGB).
+    Swatch(u8, u8, u8),
 }
 
 /// The key that runs an action.
@@ -258,6 +273,10 @@ pub struct Item {
     pub private: bool,
     /// A section header to group it under, in fixed order.
     pub section: Option<String>,
+    /// Compact right-aligned metadata shown in single-source modes instead of a
+    /// redundant source tag (`3m`, `pinned`, `HERE`, `WS 2`).
+    pub meta: String,
+    pub meta_tone: Option<Tone>,
     /// What it says on a tile, where the title and sub are too long.
     pub tile: Option<Tile>,
 }
@@ -314,6 +333,8 @@ impl Item {
             boost: 0.0,
             private: false,
             section: None,
+            meta: String::new(),
+            meta_tone: None,
             tile: None,
         }
     }
@@ -361,6 +382,12 @@ impl Item {
 
     pub fn section(mut self, s: impl Into<String>) -> Item {
         self.section = Some(s.into());
+        self
+    }
+
+    pub fn meta(mut self, text: impl Into<String>, tone: Option<Tone>) -> Item {
+        self.meta = text.into();
+        self.meta_tone = tone;
         self
     }
 

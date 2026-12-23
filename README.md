@@ -50,6 +50,16 @@ top few files. With nothing typed it shows what you usually pick at this
 hour, and cards for the next meeting, red Switchyard tasks and what is
 playing (F1 to F3).
 
+Concourse dims the screen behind the open box by default (`scrim = true`
+under `[board]`), and pairs an XL Comfort list or grid with a live
+right-hand preview pane for clipboard items (images, color swatches, URLs,
+expiring secrets with a reveal toggle, and text), files, windows, repos,
+Switchyard tasks, and binds. A clickable mode rail at the top mirrors Tab:
+All, Power, Clipboard, Files, Windows, Symbols, and Yard (with a red dot
+when a Switchyard task has failed). Symbols opens an 8-column visual grid
+with category pills and a glyph inspector; All apps opens a 3-column card
+grid with A-Z jump pills.
+
 The last row, All apps, lists every app A to Z, so you can get to one with
 only a mouse, or without its name (`concourse apps` opens it directly). A
 click on the mode's chip, or Backspace, goes back.
@@ -184,7 +194,7 @@ lamp, a launcher button for the start of the bar, a power button, their colors, 
 `~/.config/concourse/config.toml`; every key is optional and
 `packaging/examples/config.toml` explains each one. The ones people change:
 `files.roots` and `files.exclude` (what the index covers), `repos.roots`,
-`launch.terminal`, `clip.paste`, `screens.power.view` and `board.linger`. A config that does not
+`launch.terminal`, `clip.paste`, `board.width`, `board.scrim`, `screens.power.view` and `board.linger`. A config that does not
 parse is reported in the box, and the defaults run.
 
 The box takes the suite's look from bar-anchor. Restyle every drawer in

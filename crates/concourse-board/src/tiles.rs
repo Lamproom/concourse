@@ -80,7 +80,7 @@ pub struct Head<'a> {
 }
 
 /// The tallest run bar, in pixels.
-const BAR: f64 = 14.0;
+const BAR: f64 = 18.0;
 
 pub struct TileView {
     /// How many tiles each row holds, for the arrow keys.
@@ -270,7 +270,7 @@ fn small(it: &Item, name: &str, hint: &str, m: &TileMore) -> (gtk::Box, (gtk::La
         let b = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         b.add_css_class("bar");
         b.add_css_class(if *ok { "go" } else { "stop" });
-        b.set_size_request(4, (BAR * height).round().max(3.0) as i32);
+        b.set_size_request(5, (BAR * height).round().max(4.0) as i32);
         b.set_valign(gtk::Align::End);
         bars.append(&b);
     }
@@ -317,7 +317,7 @@ fn tile(it: &Item) -> (gtk::Box, (gtk::Label, String)) {
         None => (it.title.as_str(), it.sub.as_str()),
     };
     if let Icon::Drawn(art, tone) = it.icon {
-        t.append(&drawing(art, tone, 38));
+        t.append(&drawing(art, tone, 48));
     }
     let centered = |text: &str, class: &str| {
         let l = label(text, &[class]);

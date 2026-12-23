@@ -2,12 +2,15 @@
 //! what the keys do to the selected row.
 
 use crate::act;
+use crate::footer::KeyFooter;
+use crate::grid;
+use crate::preview::{self, Preview, PreviewCtx};
 use crate::sources::{self, Here, Part};
 use crate::tiles::{Head, Said, TileView, drawing};
 use bar_anchor::BarHint;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
-use bar_anchor::widgets::{Again, Footer, Notice, Tone as NoticeTone, key_badge, label};
-use concourse_core::clip::{Kind, Store};
+use bar_anchor::widgets::{Again, Notice, Tone as NoticeTone, clear, key_badge, label};
+use concourse_core::clip::{ClipFilter, Entry as ClipEntry, Kind, Store};
 use concourse_core::config::{Config, View};
 use concourse_core::files::Indexed;
 use concourse_core::history::History;
@@ -20,7 +23,7 @@ use concourse_core::query::{self, Mode};
 use concourse_core::repos::Repo;
 use concourse_core::rows::{self, Ctx, Verbs};
 use concourse_core::share::Verdict;
-use concourse_core::symbols::Symbol;
+use concourse_core::symbols::{Symbol, SymbolGroup};
 use concourse_core::tiles::{self, Dir};
 use concourse_core::yard::{self, Place};
 use concourse_core::{calc, files, matcher, paths, power, time};
@@ -56,10 +59,12 @@ type YardHead = (Vec<(String, String)>, Vec<Place>);
 
 /// The Switchyard screen's width at least, and its list's height at most:
 /// four tiles a row need more room than rows do.
-const YARD_WIDTH: f64 = 800.0;
-const YARD_HEIGHT: i32 = 620;
+const YARD_WIDTH: f64 = 1180.0;
+const YARD_HEIGHT: i32 = 720;
 /// The list's height at most elsewhere.
-const LIST_HEIGHT: i32 = 480;
+const LIST_HEIGHT: i32 = 620;
+/// Share of the monitor height the panel may occupy at most.
+const MAX_HEIGHT_SHARE: f64 = 0.84;
 
 /// How often an open Switchyard screen asks again.
 const YARD_TICK: Duration = Duration::from_secs(2);
@@ -152,16 +157,31 @@ pub struct Board {
     /// The mixed box's file rows and the text they answer.
     mixed_files: RefCell<(String, Vec<Item>)>,
     files_timer: RefCell<Option<glib::SourceId>>,
+    clip_filter: Cell<ClipFilter>,
+    sym_group: Cell<SymbolGroup>,
+    app_letter: RefCell<Option<String>>,
+    /// Clipboard entries parallel to the latest clip render, for preview lookup.
+    clip_entries: RefCell<Vec<ClipEntry>>,
+    /// Symbols parallel to `shown` when on the Symbols screen.
+    shown_symbols: RefCell<Vec<Symbol>>,
+    /// Last rendered mode, for preview/highlight/rail updates without full rebuilds.
+    cur_mode: Cell<Mode>,
+    /// Last typed text (without prefix) for fuzzy highlight markup.
+    cur_query: RefCell<String>,
 
     top: gtk::Box,
     entry: gtk::Entry,
     chip: gtk::Label,
+    count_label: gtk::Label,
+    rail: gtk::Box,
+    subbar: gtk::Box,
     notice: Notice,
     banner: gtk::Label,
     cards: gtk::Box,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
-    footer: Footer,
+    preview: Rc<Preview>,
+    footer: KeyFooter,
 }
 
 fn ask<F>(tx: &async_channel::Sender<Msg>, f: F)
@@ -187,10 +207,20 @@ impl Board {
         let chip = label("", &["chip"]);
         chip.set_valign(gtk::Align::Center);
         chip.set_visible(false);
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let count_label = label("", &["qcount"]);
+        count_label.set_valign(gtk::Align::Center);
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         top.add_css_class("query");
         top.append(&chip);
         top.append(&entry);
+        top.append(&count_label);
+
+        let rail = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        rail.add_css_class("rail");
+
+        let subbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        subbar.add_css_class("subbar");
+        subbar.set_visible(false);
 
         let notice = Notice::new();
         if let Some(p) = &problem {
@@ -200,29 +230,38 @@ impl Board {
         banner.set_visible(false);
         banner.set_wrap(true);
 
-        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let cards = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         cards.add_css_class("cards");
         cards.set_homogeneous(true);
         cards.set_visible(false);
 
-        let list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         list.add_css_class("rows");
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_propagate_natural_height(true);
         scroller.set_max_content_height(LIST_HEIGHT);
         scroller.set_child(Some(&list));
+        scroller.set_hexpand(true);
         scroller.set_vexpand(true);
 
-        let footer = Footer::new();
+        let preview = Rc::new(Preview::new());
+        let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        content_row.set_vexpand(true);
+        content_row.append(&scroller);
+        content_row.append(preview.widget());
+
+        let footer = KeyFooter::new();
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
         panel.append(&top);
+        panel.append(&rail);
+        panel.append(&subbar);
         panel.append(notice.widget());
         panel.append(&banner);
         panel.append(&cards);
-        panel.append(&scroller);
+        panel.append(&content_row);
         panel.append(footer.widget());
 
         let drawer = Drawer::new(
@@ -230,12 +269,12 @@ impl Board {
             &panel,
             Options {
                 width: cfg.board.width,
-                max_height: 0.7,
+                max_height: MAX_HEIGHT_SHARE,
                 ..if plain {
                     Options {
                         layer: false,
                         join_drawers: false,
-                        plain_size: (cfg.board.width as i32, 560),
+                        plain_size: (cfg.board.width as i32, 760),
                         ..Options::new("concourse", "Concourse")
                     }
                 } else {
@@ -275,14 +314,25 @@ impl Board {
             thumbs: RefCell::new(HashMap::new()),
             mixed_files: RefCell::new((String::new(), vec![])),
             files_timer: RefCell::new(None),
+            clip_filter: Cell::new(ClipFilter::All),
+            sym_group: Cell::new(SymbolGroup::All),
+            app_letter: RefCell::new(None),
+            clip_entries: RefCell::new(vec![]),
+            shown_symbols: RefCell::new(vec![]),
+            cur_mode: Cell::new(Mode::All),
+            cur_query: RefCell::new(String::new()),
             top,
             entry,
             chip,
+            count_label,
+            rail,
+            subbar,
             notice,
             banner,
             cards,
             list,
             scroller,
+            preview,
             footer,
         });
         d.connect();
@@ -410,9 +460,11 @@ impl Board {
                     ))),
                     None => {
                         self.notice.set_standing(None);
-                        self.drawer.set_geometry(cfg.board.width, 0.7, 8.0);
+                        self.drawer
+                            .set_geometry(cfg.board.width, MAX_HEIGHT_SHARE, 8.0);
                         self.width.set(cfg.board.width);
                         *self.cfg.borrow_mut() = cfg;
+                        self.sync_scrim(self.drawer.is_open());
                     }
                 }
             }
@@ -565,6 +617,12 @@ impl Board {
         self.entry.set_placeholder_text(Some(&placeholder));
         self.again.borrow_mut().reset();
         self.enter_down.set(false);
+        self.clip_filter.set(ClipFilter::All);
+        self.sym_group.set(SymbolGroup::All);
+        *self.app_letter.borrow_mut() = None;
+        self.preview.reset();
+        self.scroller.vadjustment().set_value(0.0);
+        self.sync_scrim(true);
         // Setting the text renders (and selects the first row); the open
         // renders again in case it did not change.
         self.entry.set_text(text);
@@ -609,10 +667,20 @@ impl Board {
     }
 
     fn closed(&self) {
+        self.sync_scrim(false);
+        self.preview.reset();
         self.answer(None);
         let mut o = self.open.borrow_mut();
         o.alt_tab = false;
         o.acts_of = None;
+    }
+
+    fn sync_scrim(&self, open: bool) {
+        if open && self.cfg.borrow().board.scrim {
+            self.drawer.window().add_css_class("scrim");
+        } else {
+            self.drawer.window().remove_css_class("scrim");
+        }
     }
 
     /// Answers a waiting dmenu: the picked line, or nothing.
@@ -815,24 +883,40 @@ impl Board {
         let max = cfg.board.max_rows.max(5);
         if q.mode == Mode::Symbols {
             let syms = self.data.borrow().symbols.clone();
+            let grp = self.sym_group.get();
             let out = match syms {
                 Some(syms) => {
-                    let all = self.symbol_rows(syms, &ctx);
+                    let all = self.symbol_rows(syms.clone(), &ctx);
+                    let pairs: Vec<(Item, Symbol)> = all
+                        .iter()
+                        .zip(syms.iter())
+                        .filter(|(_, s)| grp == SymbolGroup::All || s.group() == grp)
+                        .map(|(it, s)| (it.clone(), s.clone()))
+                        .collect();
+                    let items: Vec<Item> = pairs.iter().map(|(it, _)| it.clone()).collect();
+                    let filtered_syms: Vec<Symbol> = pairs.into_iter().map(|(_, s)| s).collect();
                     if q.text.is_empty() {
-                        all.iter().take(max).cloned().collect()
+                        let take_n = max.max(64);
+                        *self.shown_symbols.borrow_mut() =
+                            filtered_syms.into_iter().take(take_n).collect();
+                        items.into_iter().take(take_n).collect()
                     } else {
-                        let order = matcher::rank(&all, &q.text, |_| 0.0);
-                        order
-                            .into_iter()
-                            .take(max)
-                            .map(|i| all[i].clone())
-                            .collect()
+                        let order = matcher::rank(&items, &q.text, |_| 0.0);
+                        let take_n = max.max(64);
+                        let chosen: Vec<usize> = order.into_iter().take(take_n).collect();
+                        *self.shown_symbols.borrow_mut() =
+                            chosen.iter().map(|&i| filtered_syms[i].clone()).collect();
+                        chosen.into_iter().map(|i| items[i].clone()).collect()
                     }
                 }
-                None => vec![say("Loading symbols…", "")],
+                None => {
+                    self.shown_symbols.borrow_mut().clear();
+                    vec![say("Loading symbols…", "")]
+                }
             };
             return (out, q.mode);
         }
+        self.shown_symbols.borrow_mut().clear();
         if q.mode == Mode::Transcripts {
             let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
             let recs = self.data.borrow().recordings.clone();
@@ -949,7 +1033,14 @@ impl Board {
                 }
             }
             // All of them, past max_rows: the point is to browse.
-            Mode::Apps if q.text.is_empty() => rows::all_apps(&d.apps),
+            Mode::Apps if q.text.is_empty() => {
+                let letter = self.app_letter.borrow().clone();
+                let mut all = rows::all_apps(&d.apps);
+                if let Some(l) = letter {
+                    all.retain(|a| a.section.as_deref() == Some(l.as_str()));
+                }
+                all
+            }
             Mode::Apps => ranked(d.apps.clone(), &q.text, true),
             Mode::Files => match &d.files {
                 Some(index) if !index.is_empty() => {
@@ -967,7 +1058,9 @@ impl Board {
             Mode::Clip => {
                 let store = Store::new(paths::clip_dir());
                 let entries = store.list(now);
+                let filter = self.clip_filter.get();
                 if entries.is_empty() {
+                    self.clip_entries.borrow_mut().clear();
                     let why = match d.state.as_ref().map(|s| s.recording) {
                         Some(concourse_core::protocol::Recording::Paused) => {
                             "History is paused; concourse clip resume records again"
@@ -979,23 +1072,36 @@ impl Board {
                     };
                     vec![say("Nothing in clipboard history", why)]
                 } else {
-                    let items = rows::clips(&entries, store.dir(), &ctx);
-                    if q.text.is_empty() {
-                        let mut v = items;
-                        v.sort_by(|a, b| b.boost.total_cmp(&a.boost));
-                        v.truncate(max);
-                        v
+                    *self.clip_entries.borrow_mut() = entries.clone();
+                    let filtered: Vec<ClipEntry> = entries
+                        .iter()
+                        .filter(|e| filter.matches(e))
+                        .cloned()
+                        .collect();
+                    if filtered.is_empty() {
+                        vec![say(
+                            "No entries match this filter",
+                            "Pick All or clear the filter pill above",
+                        )]
                     } else {
-                        // Search the whole text, not only the preview.
-                        let mut v = items;
-                        for (it, e) in v.iter_mut().zip(&entries) {
-                            if e.kind == Kind::Text
-                                && let Some(t) = store.text(e)
-                            {
-                                it.hay = format!("{} {}", it.hay, t);
+                        let items = rows::clips(&filtered, store.dir(), &ctx);
+                        if q.text.is_empty() {
+                            let mut v = items;
+                            v.sort_by(|a, b| b.boost.total_cmp(&a.boost));
+                            v.truncate(max);
+                            v
+                        } else {
+                            // Search the whole text, not only the preview.
+                            let mut v = items;
+                            for (it, e) in v.iter_mut().zip(&filtered) {
+                                if e.kind == Kind::Text
+                                    && let Some(t) = store.text(e)
+                                {
+                                    it.hay = format!("{} {}", it.hay, t);
+                                }
                             }
+                            ranked(v, &q.text, false)
                         }
-                        ranked(v, &q.text, false)
                     }
                 }
             }
@@ -1237,6 +1343,10 @@ impl Board {
         // The mode chip.
         let base = self.open.borrow().base;
         let in_acts = self.open.borrow().acts_of.is_some();
+        let alt_tab = self.open.borrow().alt_tab;
+        let parsed_q = query::parse(&self.entry.text(), base);
+        self.cur_mode.set(mode);
+        *self.cur_query.borrow_mut() = parsed_q.text;
         let chip = if in_acts {
             Some("ACTIONS".to_string())
         } else if mode != Mode::All && !(mode == Mode::Dmenu) {
@@ -1246,9 +1356,20 @@ impl Board {
         };
         self.chip.set_visible(chip.is_some());
         self.chip.set_text(chip.as_deref().unwrap_or(""));
+        self.count_label.set_text(&match n {
+            0 => String::new(),
+            1 => "1 item".to_string(),
+            k => format!("{k} shown"),
+        });
         if mode != base && mode != Mode::All {
             self.entry.set_placeholder_text(Some(mode.placeholder()));
         }
+        let show_rail = !in_acts && !alt_tab && mode != Mode::Dmenu;
+        self.rail.set_visible(show_rail);
+        if show_rail {
+            self.render_rail(mode);
+        }
+        self.render_subbar(mode, in_acts || alt_tab);
         // The share banner.
         let share = self
             .data
@@ -1276,6 +1397,20 @@ impl Board {
 
         let tiled = self.view() == View::Tiles;
         self.fit(tiled && base == Mode::Yard);
+        let show_preview = !tiled
+            && !in_acts
+            && !alt_tab
+            && matches!(
+                mode,
+                Mode::All
+                    | Mode::Clip
+                    | Mode::Files
+                    | Mode::Windows
+                    | Mode::Symbols
+                    | Mode::Notes
+                    | Mode::Transcripts
+            );
+        self.preview.widget().set_visible(show_preview);
         // Tiles need no box to type in: what is typed shows over them. The
         // Switchyard screen keeps it, with its chip, over the machines.
         self.top
@@ -1288,37 +1423,334 @@ impl Board {
         }
         *self.tiles.borrow_mut() = None;
 
-        bar_anchor::widgets::clear(&self.list);
-        let mut widgets = vec![];
-        let mut section: Option<String> = None;
-        for (i, it) in items.iter().enumerate() {
-            if it.section != section {
-                if let Some(s) = &it.section {
-                    let l = label(&s.to_uppercase(), &["section", "group"]);
-                    self.list.append(&l);
+        clear(&self.list);
+        let widgets = if !in_acts
+            && mode == Mode::Symbols
+            && !self.shown_symbols.borrow().is_empty()
+        {
+            let w = Rc::downgrade(self);
+            grid::symbols_grid(&items, &self.list, move |i, presses| {
+                if let Some(d) = w.upgrade() {
+                    if presses > 1 {
+                        d.click(i, Key::Enter, presses);
+                    } else {
+                        d.select(i);
+                    }
                 }
-                section = it.section.clone();
-            }
-            let row = self.row(it, i);
-            self.list.append(&row);
-            widgets.push(row);
-        }
-        if items.is_empty() {
-            let l = label(
-                if mode == Mode::All && self.entry.text().is_empty() {
-                    "Type to search apps, binds, tasks and files. : clipboard  / files  . symbols  $ windows"
-                } else {
-                    "Nothing matches"
+            })
+        } else if !in_acts && mode == Mode::Apps && !items.is_empty() {
+            let w = Rc::downgrade(self);
+            grid::apps_grid(
+                &items,
+                &self.list,
+                |ic| self.icon(ic),
+                move |i, ctrl, presses| {
+                    if let Some(d) = w.upgrade() {
+                        d.click(i, if ctrl { Key::CtrlEnter } else { Key::Enter }, presses);
+                    }
                 },
-                &["empty", "dim"],
-            );
-            l.set_wrap(true);
-            self.list.append(&l);
-        }
+            )
+        } else {
+            let mut ws = vec![];
+            let mut section: Option<String> = None;
+            for (i, it) in items.iter().enumerate() {
+                if it.section != section {
+                    if let Some(s) = &it.section {
+                        let l = label(&s.to_uppercase(), &["section", "group"]);
+                        self.list.append(&l);
+                    }
+                    section = it.section.clone();
+                }
+                let row = self.row(it, i);
+                self.list.append(&row);
+                ws.push(row);
+            }
+            if items.is_empty() {
+                let l = label(
+                    if mode == Mode::All && self.entry.text().is_empty() {
+                        "Type to search apps, binds, tasks and files. : clipboard  / files  . symbols  $ windows"
+                    } else {
+                        "Nothing matches"
+                    },
+                    &["empty", "dim"],
+                );
+                l.set_wrap(true);
+                self.list.append(&l);
+            }
+            ws
+        };
         *self.row_widgets.borrow_mut() = widgets;
         *self.shown.borrow_mut() = items;
         self.mark_selected();
+        self.update_preview();
         self.footer_hints();
+    }
+
+    fn render_rail(self: &Rc<Self>, active: Mode) {
+        clear(&self.rail);
+        let yard_failed = self.data.borrow().yard.iter().any(YardTask::failed);
+        const TABS: [(Mode, &str, &str); 7] = [
+            (Mode::All, "All", ""),
+            (Mode::Power, "Power", ""),
+            (Mode::Clip, "Clipboard", ":"),
+            (Mode::Files, "Files", "/"),
+            (Mode::Windows, "Windows", "$"),
+            (Mode::Symbols, "Symbols", "."),
+            (Mode::Yard, "Yard", "#"),
+        ];
+        for (m, name, pfx) in TABS {
+            let btn = gtk::Button::new();
+            btn.set_focusable(false);
+            btn.set_focus_on_click(false);
+            btn.add_css_class("rtab");
+            if m == active {
+                btn.add_css_class("active");
+            }
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+            if m == Mode::Yard && yard_failed {
+                inner.append(&label("●", &["ralert"]));
+            }
+            inner.append(&label(name, &[]));
+            if !pfx.is_empty() {
+                inner.append(&label(pfx, &["rpfx"]));
+            }
+            btn.set_child(Some(&inner));
+            let w = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(d) = w.upgrade() {
+                    d.enter(m);
+                }
+            });
+            self.rail.append(&btn);
+        }
+    }
+
+    fn render_subbar(self: &Rc<Self>, mode: Mode, hide: bool) {
+        clear(&self.subbar);
+        if hide {
+            self.subbar.set_visible(false);
+            return;
+        }
+        match mode {
+            Mode::Clip => {
+                let entries = self.clip_entries.borrow();
+                let n_all = entries.len();
+                let n_img = entries
+                    .iter()
+                    .filter(|e| ClipFilter::Images.matches(e))
+                    .count();
+                let n_lnk = entries
+                    .iter()
+                    .filter(|e| ClipFilter::Links.matches(e))
+                    .count();
+                let n_pin = entries
+                    .iter()
+                    .filter(|e| ClipFilter::Pinned.matches(e))
+                    .count();
+                drop(entries);
+                let cur = self.clip_filter.get();
+                for (f, lbl) in [
+                    (ClipFilter::All, format!("All ({n_all})")),
+                    (ClipFilter::Images, format!("Images ({n_img})")),
+                    (ClipFilter::Links, format!("Links ({n_lnk})")),
+                    (ClipFilter::Pinned, format!("Pinned ({n_pin})")),
+                ] {
+                    let b = gtk::Button::with_label(&lbl);
+                    b.set_focusable(false);
+                    b.set_focus_on_click(false);
+                    b.add_css_class("pill");
+                    if f == cur {
+                        b.add_css_class("active");
+                    }
+                    let w = Rc::downgrade(self);
+                    b.connect_clicked(move |_| {
+                        if let Some(d) = w.upgrade() {
+                            d.clip_filter.set(f);
+                            d.selected.set(0);
+                            d.render();
+                        }
+                    });
+                    self.subbar.append(&b);
+                }
+                self.subbar.set_visible(true);
+            }
+            Mode::Symbols => {
+                let cur = self.sym_group.get();
+                for g in SymbolGroup::ALL {
+                    let b = gtk::Button::with_label(g.label());
+                    b.set_focusable(false);
+                    b.set_focus_on_click(false);
+                    b.add_css_class("pill");
+                    if g == cur {
+                        b.add_css_class("active");
+                    }
+                    let w = Rc::downgrade(self);
+                    b.connect_clicked(move |_| {
+                        if let Some(d) = w.upgrade() {
+                            d.sym_group.set(g);
+                            d.selected.set(0);
+                            d.render();
+                        }
+                    });
+                    self.subbar.append(&b);
+                }
+                self.subbar.set_visible(true);
+            }
+            Mode::Apps if self.entry.text().is_empty() => {
+                let mut letters: Vec<String> = rows::all_apps(&self.data.borrow().apps)
+                    .into_iter()
+                    .filter_map(|a| a.section)
+                    .collect();
+                letters.sort();
+                letters.dedup();
+                let cur = self.app_letter.borrow().clone();
+                let all_btn = gtk::Button::with_label("All");
+                all_btn.set_focusable(false);
+                all_btn.set_focus_on_click(false);
+                all_btn.add_css_class("pill");
+                all_btn.add_css_class("az");
+                if cur.is_none() {
+                    all_btn.add_css_class("active");
+                }
+                let w = Rc::downgrade(self);
+                all_btn.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        *d.app_letter.borrow_mut() = None;
+                        d.selected.set(0);
+                        d.render();
+                    }
+                });
+                self.subbar.append(&all_btn);
+                for l in letters {
+                    let b = gtk::Button::with_label(&l);
+                    b.set_focusable(false);
+                    b.set_focus_on_click(false);
+                    b.add_css_class("pill");
+                    b.add_css_class("az");
+                    if cur.as_deref() == Some(l.as_str()) {
+                        b.add_css_class("active");
+                    }
+                    let w = Rc::downgrade(self);
+                    let lc = l.clone();
+                    b.connect_clicked(move |_| {
+                        if let Some(d) = w.upgrade() {
+                            *d.app_letter.borrow_mut() = Some(lc.clone());
+                            d.selected.set(0);
+                            d.render();
+                        }
+                    });
+                    self.subbar.append(&b);
+                }
+                self.subbar.set_visible(true);
+            }
+            _ => self.subbar.set_visible(false),
+        }
+    }
+
+    fn update_preview(self: &Rc<Self>) {
+        if !self.preview.widget().is_visible() {
+            return;
+        }
+        let mode = self.cur_mode.get();
+        let shown = self.shown.borrow();
+        let sel = self.selected.get();
+        let item = shown.get(sel).cloned();
+        drop(shown);
+        let w = Rc::downgrade(self);
+        let on_act = move |k: Key| {
+            if let Some(d) = w.upgrade() {
+                d.activate(k, false);
+            }
+        };
+        if mode == Mode::Symbols {
+            let syms = self.shown_symbols.borrow();
+            if let (Some(sym), Some(it)) = (syms.get(sel), item.as_ref()) {
+                grid::symbol_inspector(self.preview.widget(), sym, it, on_act);
+                return;
+            }
+        }
+        let data = self.data.borrow();
+        let clips = self.clip_entries.borrow();
+        let clip_entry = item
+            .as_ref()
+            .and_then(|it| it.id.strip_prefix("clip:"))
+            .and_then(|h| clips.iter().find(|e| e.hash == h));
+        let yard_task = item
+            .as_ref()
+            .and_then(|it| it.id.strip_prefix("yard:"))
+            .and_then(|id| data.yard.iter().find(|t| t.id == id));
+        let repo = item
+            .as_ref()
+            .and_then(|it| it.id.strip_prefix("repo:"))
+            .and_then(|p| data.repos.iter().find(|r| r.path.to_string_lossy() == p));
+        let (repo_tasks, repo_failed, repo_cards) = match repo {
+            Some(r) => {
+                let dir = r.path.display().to_string();
+                let rt = data
+                    .yard
+                    .iter()
+                    .filter(|t| t.dir.as_deref() == Some(dir.as_str()))
+                    .count();
+                let rf = data
+                    .yard
+                    .iter()
+                    .any(|t| t.dir.as_deref() == Some(dir.as_str()) && t.failed());
+                let rc = data
+                    .cards
+                    .iter()
+                    .filter(|c| c.open() && c.project.as_deref() == Some(r.name.as_str()))
+                    .count();
+                (rt, rf, rc)
+            }
+            None => (0, false, 0),
+        };
+        let card = item
+            .as_ref()
+            .and_then(|it| it.id.strip_prefix("card:"))
+            .and_then(|id| data.cards.iter().find(|c| c.uuid == id));
+        let note = item
+            .as_ref()
+            .and_then(|it| it.id.strip_prefix("note:"))
+            .and_then(|id| id.parse::<i64>().ok())
+            .and_then(|id| {
+                data.notes
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|v| v.iter().find(|n| n.id == id))
+            });
+        let empty_home = mode == Mode::All
+            && self.open.borrow().acts_of.is_none()
+            && self.entry.text().trim().is_empty()
+            && self.open.borrow().base == Mode::All;
+        let ctx = PreviewCtx {
+            item: item.as_ref(),
+            hidden: self.open.borrow().hidden,
+            empty_home,
+            now: time::now(),
+            clip_entry,
+            yard_task,
+            yard_summary: data.summary.as_ref(),
+            repo,
+            repo_tasks,
+            repo_failed,
+            repo_cards,
+            card,
+            note,
+            workspace: self.here.borrow().workspace,
+        };
+        let w2 = Rc::downgrade(self);
+        let on_mode = move |m: Mode| {
+            if let Some(d) = w2.upgrade() {
+                d.enter(m);
+            }
+        };
+        let w3 = Rc::downgrade(self);
+        let on_redraw = move || {
+            if let Some(d) = w3.upgrade() {
+                d.update_preview();
+            }
+        };
+        self.preview.show(ctx, on_act, on_mode, on_redraw);
     }
 
     /// The Switchyard screen widens the box; the others keep the config's
@@ -1335,7 +1767,7 @@ impl Board {
         }
         if self.width.get() != width {
             self.width.set(width);
-            self.drawer.set_geometry(width, 0.7, 8.0);
+            self.drawer.set_geometry(width, MAX_HEIGHT_SHARE, 8.0);
         }
     }
 
@@ -1567,24 +1999,55 @@ impl Board {
     }
 
     fn row(self: &Rc<Self>, it: &Item, i: usize) -> gtk::Box {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.add_css_class("row");
         row.add_css_class("item");
         row.append(&self.icon(&it.icon));
-        let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
         text.set_hexpand(true);
         text.set_valign(gtk::Align::Center);
         // Blurred text can be read back, so what is blurred is a decoy.
-        let (title, sub) = if it.private && self.open.borrow().hidden {
+        let veiled = it.private && self.open.borrow().hidden;
+        let (title, sub) = if veiled {
             text.add_css_class("veiled");
             let (title, sub) = concourse_core::share::decoy(i);
             (title.to_string(), sub.to_string())
         } else {
             (it.title.clone(), it.sub.clone())
         };
-        let title = label(&concourse_core::text::one_line(&title, 200), &["name"]);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.append(&title);
+        let shown_title = concourse_core::text::one_line(&title, 200);
+        let q = self.cur_query.borrow().clone();
+        let title_lbl = label("", &["name"]);
+        if !veiled && !q.is_empty() {
+            let idx = matcher::match_indices(&shown_title, &q);
+            if !idx.is_empty() {
+                let (ar, ag, ab) = bar_anchor::look::Ink::of(&self.list).accent;
+                let hex = format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (ar * 255.0).round() as u8,
+                    (ag * 255.0).round() as u8,
+                    (ab * 255.0).round() as u8
+                );
+                let mut markup = String::new();
+                for (ci, ch) in shown_title.chars().enumerate() {
+                    let esc = glib::markup_escape_text(&ch.to_string());
+                    if idx.contains(&ci) {
+                        markup.push_str(&format!(
+                            "<span weight=\"heavy\" underline=\"single\" foreground=\"{hex}\">{esc}</span>"
+                        ));
+                    } else {
+                        markup.push_str(&esc);
+                    }
+                }
+                title_lbl.set_markup(&markup);
+            } else {
+                title_lbl.set_text(&shown_title);
+            }
+        } else {
+            title_lbl.set_text(&shown_title);
+        }
+        title_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        text.append(&title_lbl);
         if !sub.is_empty() {
             let sub = label(&concourse_core::text::one_line(&sub, 200), &["sub"]);
             sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -1592,7 +2055,7 @@ impl Board {
         }
         row.append(&text);
         if !it.keys.is_empty() {
-            let keys = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            let keys = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             keys.set_valign(gtk::Align::Center);
             for k in &it.keys {
                 keys.append(&key_badge(k));
@@ -1604,10 +2067,22 @@ impl Board {
             l.set_valign(gtk::Align::Center);
             row.append(&l);
         }
-        if it.source != Source::Line {
-            let tag = label(&it.source.tag().to_uppercase(), &["tag"]);
+        let mixed = self.cur_mode.get() == Mode::All;
+        if mixed && it.source != Source::Line {
+            let tag = label(
+                &it.source.tag().to_uppercase(),
+                &["tag", it.source.pill_tone().class()],
+            );
             tag.set_valign(gtk::Align::Center);
             row.append(&tag);
+        } else if !it.meta.is_empty() {
+            let mut classes = vec!["meta"];
+            if let Some(t) = it.meta_tone {
+                classes.push(t.class());
+            }
+            let m = label(&it.meta, &classes);
+            m.set_valign(gtk::Align::Center);
+            row.append(&m);
         }
         let click = gtk::GestureClick::new();
         let w = Rc::downgrade(self);
@@ -1627,11 +2102,9 @@ impl Board {
         let wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         wrap.add_css_class("icon");
         wrap.set_valign(gtk::Align::Center);
-        wrap.set_size_request(32, 32);
+        wrap.set_size_request(46, 46);
         wrap.set_hexpand(false);
         wrap.set_halign(gtk::Align::Start);
-        // The label fills the tile and centers its text, so a glyph sits in
-        // the middle whatever its natural size.
         let text = |t: &str, tone: Tone| {
             let l = label(t, &["glyph", tone.class()]);
             l.set_xalign(0.5);
@@ -1642,14 +2115,14 @@ impl Board {
         let child: gtk::Widget = match icon {
             Icon::Named(name) if name.starts_with('/') => {
                 let img = gtk::Image::from_file(name);
-                img.set_pixel_size(26);
+                img.set_pixel_size(36);
                 img.upcast()
             }
             Icon::Named(name) => {
                 let theme = gtk::IconTheme::for_display(&WidgetExt::display(self.drawer.window()));
                 if theme.has_icon(name) {
                     let img = gtk::Image::from_icon_name(name);
-                    img.set_pixel_size(26);
+                    img.set_pixel_size(36);
                     img.upcast()
                 } else {
                     wrap.add_css_class("plain");
@@ -1665,20 +2138,23 @@ impl Board {
             }
             Icon::Drawn(art, tone) => {
                 wrap.add_css_class("plain");
-                drawing(*art, *tone, 20).upcast()
+                drawing(*art, *tone, 26).upcast()
             }
             Icon::Image(path) => match self.thumb(path) {
                 Some(tex) => {
                     let p = gtk::Picture::for_paintable(&tex);
                     p.set_content_fit(gtk::ContentFit::Cover);
-                    p.set_size_request(32, 32);
+                    p.set_can_shrink(true);
+                    p.set_size_request(46, 46);
                     p.upcast()
                 }
-                None => text("Im", Tone::Dim),
+                None => {
+                    wrap.add_css_class("plain");
+                    text("Im", Tone::Dim)
+                }
             },
+            Icon::Swatch(r, g, b) => preview::color_swatch(*r, *g, *b, 46, 46, 10.0).upcast(),
         };
-        // Expanding inside the tile lets Center mean the tile's middle; the
-        // tile itself stays 32px because its own hexpand is set explicitly.
         child.set_hexpand(true);
         child.set_vexpand(true);
         child.set_halign(gtk::Align::Center);
@@ -1692,7 +2168,7 @@ impl Board {
             return t.clone();
         }
         #[allow(deprecated)]
-        let t = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 64, 64, true)
+        let t = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 96, 96, true)
             .ok()
             .map(|p| gdk::Texture::for_pixbuf(&p));
         self.thumbs.borrow_mut().insert(path.clone(), t.clone());
@@ -1701,24 +2177,35 @@ impl Board {
 
     fn mark_selected(&self) {
         let sel = self.selected.get();
-        for (i, w) in self.row_widgets.borrow().iter().enumerate() {
-            if i == sel {
-                w.add_css_class("selected");
-            } else {
-                w.remove_css_class("selected");
+        let target = {
+            let widgets = self.row_widgets.borrow();
+            for (i, w) in widgets.iter().enumerate() {
+                if i == sel {
+                    w.add_css_class("selected");
+                } else {
+                    w.remove_css_class("selected");
+                }
             }
-        }
-        // Keep the selected row in view.
-        if let Some(w) = self.row_widgets.borrow().get(sel)
-            && let Some(b) = w.compute_bounds(&self.list)
-        {
-            let adj = self.scroller.vadjustment();
-            let (top, bottom) = (b.y() as f64, (b.y() + b.height()) as f64);
-            if top < adj.value() {
-                adj.set_value(top);
-            } else if bottom > adj.value() + adj.page_size() {
-                adj.set_value(bottom - adj.page_size());
-            }
+            widgets.get(sel).cloned()
+        };
+        // Defer scroll-into-view until after GTK allocates row geometry so the
+        // first and last rows never clip on open.
+        if let Some(w) = target {
+            let list = self.list.clone();
+            let scroller = self.scroller.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(b) = w.compute_bounds(&list) {
+                    let adj = scroller.vadjustment();
+                    let pad = 6.0;
+                    let top = (b.y() as f64 - pad).max(0.0);
+                    let bottom = (b.y() + b.height()) as f64 + pad;
+                    if top < adj.value() {
+                        adj.set_value(top);
+                    } else if bottom > adj.value() + adj.page_size() && adj.page_size() > 0.0 {
+                        adj.set_value((bottom - adj.page_size()).max(0.0));
+                    }
+                }
+            });
         }
     }
 
@@ -1729,53 +2216,54 @@ impl Board {
         }
         let shown = self.shown.borrow();
         let next = self.tab_to(false).map(|m| match m {
-            Mode::All => "search",
-            m => m.name(),
+            Mode::All => "search".to_string(),
+            m => m.name().to_string(),
         });
+        let tiled = self.view() == View::Tiles;
+        let esc_label = if self.open.borrow().acts_of.is_some() {
+            "back"
+        } else if tiled && !self.entry.text().is_empty() {
+            "clear"
+        } else {
+            "close"
+        };
         let Some(it) = shown.get(self.selected.get()) else {
-            let mut hints = vec![];
-            hints.extend(next.map(|n| ("Tab", n)));
-            hints.push(("Esc", "close"));
-            self.footer.set_hints(&hints);
+            let mut right = vec![];
+            if let Some(n) = next {
+                right.push(("Tab".to_string(), n));
+            }
+            right.push(("Esc".to_string(), esc_label.to_string()));
+            self.footer.set_hints(&[], &right);
             return;
         };
-        let labels: Vec<(String, String)> = it
+        if tiled && self.off.borrow().get(self.selected.get()) == Some(&true) {
+            self.footer.set_hints(
+                &[("Nothing matches".to_string(), String::new())],
+                &[("Esc".to_string(), "clear".to_string())],
+            );
+            return;
+        }
+        let left: Vec<(String, String)> = it
             .acts
             .iter()
             .filter(|a| !a.label.is_empty())
-            .take(3)
+            .take(4)
             .map(|a| (a.key.label(), a.label.clone()))
             .collect();
-        let mut hints: Vec<(&str, &str)> = labels
-            .iter()
-            .map(|(k, l)| (k.as_str(), l.as_str()))
-            .collect();
+        let mut right: Vec<(String, String)> = vec![];
         if it.acts.len() > 1 && self.open.borrow().acts_of.is_none() {
-            hints.push(("Alt ⏎", "actions"));
+            right.push(("Alt ⏎".to_string(), "actions".to_string()));
         }
-        hints.extend(next.map(|n| ("Tab", n)));
-        let tiled = self.view() == View::Tiles;
-        if tiled && self.off.borrow().get(self.selected.get()) == Some(&true) {
-            self.footer
-                .set_hints(&[("Nothing matches", ""), ("Esc", "clear")]);
-            return;
+        if let Some(n) = next {
+            right.push(("Tab".to_string(), n));
         }
-        hints.push((
-            "Esc",
-            if self.open.borrow().acts_of.is_some() {
-                "back"
-            } else if tiled && !self.entry.text().is_empty() {
-                "clear"
-            } else {
-                "close"
-            },
-        ));
-        self.footer.set_hints(&hints);
+        right.push(("Esc".to_string(), esc_label.to_string()));
+        self.footer.set_hints(&left, &right);
     }
 
     // ------------------------------------------------------------ keys
 
-    fn step(&self, by: i64, wrap: bool) {
+    fn step(self: &Rc<Self>, by: i64, wrap: bool) {
         let n = self.shown.borrow().len() as i64;
         if n == 0 {
             return;
@@ -1789,16 +2277,17 @@ impl Board {
         self.select(s as usize);
     }
 
-    fn select(&self, i: usize) {
+    fn select(self: &Rc<Self>, i: usize) {
         self.selected.set(i);
         self.again.borrow_mut().reset();
         self.mark_selected();
         self.say_tiles();
+        self.update_preview();
         self.footer_hints();
     }
 
     /// An arrow key on the tiles. It starts from all of them again.
-    fn step_tiles(&self, dir: Dir) {
+    fn step_tiles(self: &Rc<Self>, dir: Dir) {
         self.entry.set_text("");
         let to = match &*self.tiles.borrow() {
             Some(t) => tiles::step(&t.rows, self.selected.get(), dir),
@@ -1809,7 +2298,7 @@ impl Board {
 
     /// The keys that differ on tiles: the arrows go four ways, and letters
     /// come here because there is no box to type in.
-    fn key_on_tiles(&self, key: gdk::Key) -> bool {
+    fn key_on_tiles(self: &Rc<Self>, key: gdk::Key) -> bool {
         use gdk::Key as K;
         let text = self.entry.text().to_string();
         match key {
@@ -1863,6 +2352,15 @@ impl Board {
         if self.view() == View::Tiles && !ctrl && !alt && self.key_on_tiles(key) {
             return stop;
         }
+        let grid_cols = if self.open.borrow().acts_of.is_none() {
+            match self.cur_mode.get() {
+                Mode::Symbols => Some(grid::SYM_COLS as i64),
+                Mode::Apps => Some(grid::APP_COLS as i64),
+                _ => None,
+            }
+        } else {
+            None
+        };
         match key {
             K::Escape => {
                 if self.open.borrow().acts_of.is_some() {
@@ -1875,10 +2373,18 @@ impl Board {
                 stop
             }
             K::Down | K::KP_Down => {
-                self.step(1, false);
+                self.step(grid_cols.unwrap_or(1), false);
                 stop
             }
             K::Up | K::KP_Up => {
+                self.step(-grid_cols.unwrap_or(1), false);
+                stop
+            }
+            K::Right | K::KP_Right if grid_cols.is_some() && self.entry.text().is_empty() => {
+                self.step(1, false);
+                stop
+            }
+            K::Left | K::KP_Left if grid_cols.is_some() && self.entry.text().is_empty() => {
                 self.step(-1, false);
                 stop
             }
@@ -1947,6 +2453,17 @@ impl Board {
                 let Some(c) = key.to_lower().to_unicode() else {
                     return glib::Propagation::Proceed;
                 };
+                // Row-specific Ctrl bindings (e.g. Ctrl+P to pin a clip) take
+                // priority over emacs-style list stepping.
+                let has = self
+                    .shown
+                    .borrow()
+                    .get(self.selected.get())
+                    .is_some_and(|it| it.action_for(Key::Ctrl(c)).is_some());
+                if has {
+                    self.activate(Key::Ctrl(c), false);
+                    return stop;
+                }
                 match c {
                     'n' | 'j' => {
                         self.step(1, false);
@@ -1956,19 +2473,7 @@ impl Board {
                         self.step(-1, false);
                         stop
                     }
-                    c => {
-                        let has = self
-                            .shown
-                            .borrow()
-                            .get(self.selected.get())
-                            .is_some_and(|it| it.action_for(Key::Ctrl(c)).is_some());
-                        if has {
-                            self.activate(Key::Ctrl(c), false);
-                            stop
-                        } else {
-                            glib::Propagation::Proceed
-                        }
-                    }
+                    _ => glib::Propagation::Proceed,
                 }
             }
             _ => glib::Propagation::Proceed,

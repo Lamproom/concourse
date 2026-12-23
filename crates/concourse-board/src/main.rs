@@ -17,7 +17,13 @@ mod board;
 #[cfg(target_os = "linux")]
 mod emoji;
 #[cfg(target_os = "linux")]
+mod footer;
+#[cfg(target_os = "linux")]
+mod grid;
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod preview;
 #[cfg(target_os = "linux")]
 mod sources;
 #[cfg(target_os = "linux")]

@@ -95,6 +95,20 @@ pub fn ago(t: f64, now: f64) -> String {
     }
 }
 
+/// "now", "4m", "2h", "3d": compact age for a row's right edge.
+pub fn short_ago(t: f64, now: f64) -> String {
+    let s = (now - t).max(0.0);
+    if s < 45.0 {
+        "now".into()
+    } else if s < 3600.0 {
+        format!("{}m", (s / 60.0).round().max(1.0))
+    } else if s < 86400.0 {
+        format!("{}h", (s / 3600.0).floor())
+    } else {
+        format!("{}d", (s / 86400.0).round())
+    }
+}
+
 /// "in 12 min", "in 2 h", "now".
 pub fn until(t: f64, now: f64) -> String {
     let s = t - now;
@@ -139,6 +153,10 @@ mod tests {
         assert_eq!(ago(0.0, 14.0 * 60.0), "14 min ago");
         assert_eq!(ago(0.0, 6720.0), "1 h 52 min ago");
         assert_eq!(ago(0.0, 5.0 * 3600.0), "5 h ago");
+        assert_eq!(short_ago(1000.0, 1020.0), "now");
+        assert_eq!(short_ago(0.0, 14.0 * 60.0), "14m");
+        assert_eq!(short_ago(0.0, 5.0 * 3600.0), "5h");
+        assert_eq!(short_ago(0.0, 3.0 * 86400.0), "3d");
         assert_eq!(until(720.0, 0.0), "in 12 min");
     }
 

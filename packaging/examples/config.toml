@@ -2,7 +2,9 @@
 # what you don't change.
 
 [board]
-width = 640.0
+width = 1120.0
+# Dim the screen behind the box while it is open.
+scrim = true
 # Seconds the box stays in memory after it closes, so the next open is
 # instant. 0 exits at once.
 linger = 90

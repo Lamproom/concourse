@@ -1,54 +1,257 @@
-/* Concourse's own widgets, over bar-anchor's look (the @ba_ tokens). */
+/* Concourse XL Comfort widgets over bar-anchor's look (@ba_ tokens).
+   Strictly GTK4 CSS: no color-mix(), gap, grid-template-columns, or aspect-ratio. */
 
-.concourse .panel { padding: 14px; }
-
-.query entry.search, .query entry {
-  font-size: 16px;
-  min-height: 38px;
-  padding: 0 12px;
+window.drawer.concourse {
+  transition: background-color 140ms ease;
 }
-.query .chip {
+window.drawer.concourse.scrim {
+  background: rgba(10, 12, 16, 0.48);
+}
+
+.concourse .panel {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 18px;
+  padding: 18px 18px 0 18px;
+  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+/* ---- unified recessed search bar ---- */
+.concourse .query {
+  background: @ba_well;
+  border: 1.5px solid @ba_border;
+  border-radius: 11px;
+  padding: 4px 12px;
+  min-height: 52px;
+  transition: border-color 140ms;
+}
+.concourse .query:focus-within {
+  border-color: @ba_accent;
+  box-shadow: 0 0 0 2px alpha(@ba_accent, 0.20);
+}
+.concourse .query entry.search,
+.concourse .query entry {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  font-size: 21px;
+  min-height: 44px;
+  padding: 0 6px;
+  color: @ba_bright;
+}
+.concourse .query entry text placeholder {
+  color: @ba_dim;
+  opacity: 1;
+}
+.concourse .query .chip {
   color: @ba_ink;
   background: @ba_accent;
-  border-radius: 6px;
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: bold;
+  letter-spacing: 1.4px;
+}
+.concourse .query .qcount {
+  color: @ba_dim;
+  font-size: 13px;
+  padding: 0 4px;
+}
+
+/* ---- visible 7-screen mode rail ---- */
+.concourse .rail {
+  border-bottom: 1px solid @ba_border;
+  padding-bottom: 4px;
+}
+.concourse .rail button.rtab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 8px 8px 0 0;
+  padding: 6px 11px;
+  min-height: 0;
+  color: @ba_dim;
+  font-size: 14px;
+  font-weight: bold;
+  box-shadow: none;
+  transition: background-color 120ms, color 120ms;
+}
+.concourse .rail button.rtab:hover {
+  color: @ba_fg;
+  background: alpha(@ba_fg, 0.05);
+}
+.concourse .rail button.rtab.active {
+  color: @ba_bright;
+  border-bottom-color: @ba_accent;
+  background: alpha(@ba_accent, 0.09);
+}
+.concourse .rpfx {
+  font-size: 11px;
+  color: @ba_dim;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 4px;
+  padding: 0 5px;
+}
+.concourse .rail .ralert {
+  font-size: 9px;
+  color: @ba_stop;
+}
+
+/* ---- subbar: clipboard filters, symbol categories, A-Z jump bar ---- */
+.concourse .subbar button.pill {
+  background: transparent;
+  border: 1px solid @ba_border;
+  border-radius: 999px;
+  padding: 3px 12px;
+  min-height: 0;
+  font-size: 12.5px;
+  font-weight: bold;
+  color: @ba_dim;
+  box-shadow: none;
+  transition: background-color 120ms, border-color 120ms, color 120ms;
+}
+.concourse .subbar button.pill.az {
   padding: 2px 8px;
-  font-size: 10px;
+  font-size: 12px;
+}
+.concourse .subbar button.pill:hover {
+  color: @ba_fg;
+  border-color: @ba_dim;
+}
+.concourse .subbar button.pill.active {
+  background: @ba_tile_hover;
+  color: @ba_bright;
+  border-color: @ba_accent;
+}
+
+.concourse .banner {
+  font-size: 13px;
+  padding: 6px 12px;
+}
+
+/* ---- home status cards ---- */
+.concourse .cards .tile {
+  padding: 12px 14px;
+}
+.concourse .cards .tile .section {
+  font-size: 11.5px;
+  font-weight: bold;
+  letter-spacing: 1.3px;
+}
+.concourse .cards .tile .name {
+  font-size: 17px;
+  font-weight: bold;
+  color: @ba_bright;
+}
+.concourse .cards .tile .sub {
+  font-size: 13.5px;
+}
+
+/* ---- XL Comfort rows with distinct hover vs selected ---- */
+.concourse .rows {
+  padding: 4px 2px 10px 2px;
+}
+.concourse .rows .section.group {
+  margin: 10px 8px 4px 8px;
+  font-size: 12px;
   font-weight: bold;
   letter-spacing: 1.5px;
-}
-
-.banner { font-size: 11.5px; }
-
-.cards .tile { padding: 8px 10px; }
-.cards .tile .name { font-size: 13px; }
-
-.rows .section.group { margin: 8px 8px 2px 8px; }
-.rows .row.item { padding: 5px 8px; min-height: 36px; }
-.rows .row .name { color: @ba_fg; font-size: 13.5px; }
-.rows .row.selected .name { color: @ba_bright; }
-.rows .row .sub { color: @ba_dim; font-size: 11px; }
-.rows .row .tag {
   color: @ba_dim;
-  font-size: 9.5px;
-  letter-spacing: 1.2px;
-  min-width: 52px;
 }
-.rows .row .lamp { font-size: 9px; margin-right: 2px; }
-.rows .row.selected { box-shadow: inset 2px 0 0 @ba_accent; }
+.concourse .rows .row.item {
+  padding: 9px 12px;
+  min-height: 62px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background-color 120ms, border-color 120ms;
+}
+.concourse .rows .row.item:hover {
+  background: alpha(@ba_fg, 0.05);
+  border-color: alpha(@ba_fg, 0.10);
+}
+.concourse .rows .row.item.selected {
+  background: alpha(@ba_accent, 0.14);
+  border-color: alpha(@ba_accent, 0.62);
+  box-shadow: inset 3px 0 0 @ba_accent;
+}
+.concourse .rows .row.item.selected:hover {
+  background: alpha(@ba_accent, 0.18);
+  border-color: alpha(@ba_accent, 0.72);
+}
+.concourse .rows .row .name {
+  color: @ba_fg;
+  font-size: 19px;
+  font-weight: bold;
+}
+.concourse .rows .row.selected .name {
+  color: @ba_bright;
+}
+.concourse .rows .row .sub {
+  color: @ba_dim;
+  font-size: 14.5px;
+}
+.concourse .rows .row .meta {
+  color: @ba_dim;
+  font-size: 12.5px;
+  font-weight: bold;
+}
+.concourse .rows .row .meta.go {
+  color: @ba_go;
+  background: alpha(@ba_go, 0.12);
+  border: 1px solid alpha(@ba_go, 0.45);
+  border-radius: 5px;
+  padding: 1px 7px;
+}
+.concourse .rows .row .meta.caution {
+  color: @ba_caution;
+  background: alpha(@ba_caution, 0.12);
+  border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 5px;
+  padding: 1px 7px;
+}
+.concourse .rows .row .tag {
+  color: @ba_dim;
+  font-size: 11.5px;
+  font-weight: bold;
+  letter-spacing: 0.9px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid @ba_border;
+  background: alpha(@ba_tile, 0.7);
+}
+.concourse .rows .row .tag.go { color: @ba_go; border-color: alpha(@ba_go, 0.5); background: alpha(@ba_go, 0.11); }
+.concourse .rows .row .tag.caution { color: @ba_caution; border-color: alpha(@ba_caution, 0.5); background: alpha(@ba_caution, 0.11); }
+.concourse .rows .row .tag.frost { color: @ba_frost; border-color: alpha(@ba_frost, 0.5); background: alpha(@ba_frost, 0.11); }
+.concourse .rows .row .tag.violet { color: @ba_violet; border-color: alpha(@ba_violet, 0.5); background: alpha(@ba_violet, 0.11); }
+.concourse .rows .row .tag.stop { color: @ba_stop; border-color: alpha(@ba_stop, 0.5); background: alpha(@ba_stop, 0.11); }
+.concourse .rows .row .tag.burn { color: @ba_burn; border-color: alpha(@ba_burn, 0.5); background: alpha(@ba_burn, 0.11); }
+.concourse .rows .row .lamp {
+  font-size: 11px;
+  margin-right: 4px;
+}
 
-.icon {
-  min-width: 32px;
-  min-height: 32px;
-  border-radius: 8px;
+.concourse .icon {
+  min-width: 46px;
+  min-height: 46px;
+  border-radius: 10px;
 }
-.icon.plain {
-  min-width: 30px;
-  min-height: 30px;
+.concourse .icon.plain {
+  min-width: 46px;
+  min-height: 46px;
   background: @ba_tile;
   border: 1px solid @ba_border;
 }
-.icon .glyph { font-size: 12px; font-weight: bold; }
-.icon.big .glyph { font-size: 19px; font-weight: normal; }
+.concourse .icon .glyph {
+  font-size: 15px;
+  font-weight: bold;
+}
+.concourse .icon.big .glyph {
+  font-size: 26px;
+  font-weight: normal;
+}
 .glyph.frost { color: @ba_frost; }
 .glyph.go { color: @ba_go; }
 .glyph.caution { color: @ba_caution; }
@@ -57,7 +260,11 @@
 .glyph.violet { color: @ba_violet; }
 .glyph.dim { color: @ba_dim; }
 .glyph.fg { color: @ba_fg; }
+.lamp.go { color: @ba_go; }
+.lamp.frost { color: @ba_frost; }
+.lamp.caution { color: @ba_caution; }
 .lamp.burn { color: @ba_burn; }
+.lamp.stop { color: @ba_stop; }
 .lamp.dim { color: @ba_dim; }
 
 /* A private row while the screen is shared: decoy text, blurred. */
@@ -65,80 +272,327 @@
   filter: blur(5px);
 }
 
-/* ---- tiles ---- */
-.heading { padding: 4px 2px; }
-.heading .typed { color: @ba_bright; font-size: 13px; }
-.heading .note { color: @ba_dim; font-size: 11px; }
-.heading .note.caution { color: @ba_caution; }
-.heading .note.stop { color: @ba_stop; }
-.tiles { margin-bottom: 8px; }
-.tiles .tile { padding: 15px 8px 12px 8px; transition: background-color 150ms, opacity 150ms; }
-.tiles .tile .glyph { margin-bottom: 6px; }
-.tiles .tile .name { font-size: 13.5px; }
-.tiles .tile.selected { background-color: @ba_tile_hover; }
-.tiles .tile.selected .name { color: @ba_bright; }
-.tiles .tile.off { opacity: 0.35; }
-/* It asks for a second press; the line runs out when that stops counting
-   (bar-anchor's AGAIN, 4 s). */
-@keyframes runs-out { from { background-size: 100% 3px; } to { background-size: 0% 3px; } }
-.tiles .tile.armed {
+/* ---- preview / inspector pane ---- */
+.concourse .preview {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 12px;
+  padding: 14px;
+}
+.concourse .preview .pbadge {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  color: @ba_accent;
+}
+.concourse .preview .pbadge.go { color: @ba_go; border-color: alpha(@ba_go, 0.55); }
+.concourse .preview .pbadge.caution { color: @ba_caution; border-color: alpha(@ba_caution, 0.55); }
+.concourse .preview .pbadge.stop { color: @ba_stop; border-color: alpha(@ba_stop, 0.55); }
+.concourse .preview .pbadge.violet { color: @ba_violet; border-color: alpha(@ba_violet, 0.55); }
+.concourse .preview .pbadge.burn { color: @ba_burn; border-color: alpha(@ba_burn, 0.55); }
+.concourse .preview .pbadge.dim { color: @ba_dim; }
+.concourse .preview .ptitle {
+  font-size: 19px;
+  font-weight: bold;
+  color: @ba_bright;
+}
+.concourse .preview .pcode {
+  font-size: 14px;
+  font-weight: bold;
+}
+.concourse .preview .pwell {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 9px;
+  padding: 12px;
+}
+.concourse .preview .pwell.caution-border {
+  border-color: alpha(@ba_caution, 0.6);
+}
+.concourse .preview .preview-canvas {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 9px;
+  padding: 6px;
+}
+.concourse .preview .ptext {
+  font-size: 15px;
+  color: @ba_bright;
+}
+.concourse .preview .pcalc {
+  font-size: 34px;
+  font-weight: bold;
+  color: @ba_go;
+}
+.concourse .preview .pk {
+  font-size: 13.5px;
+  color: @ba_dim;
+}
+.concourse .preview .pk.caution {
+  color: @ba_caution;
+  font-weight: bold;
+}
+.concourse .preview .pv {
+  font-size: 13.5px;
+  color: @ba_fg;
+}
+.concourse .preview .big-key {
+  font-size: 20px;
+  font-weight: bold;
+  color: @ba_bright;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-bottom-width: 3px;
+  border-radius: 8px;
+  padding: 8px 14px;
+}
+.concourse .preview .pspark {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+  padding: 6px 8px;
+}
+.concourse .preview .pspark .bar {
+  border-radius: 2px;
+}
+.concourse .preview .pspark .bar.go { background: alpha(@ba_go, 0.85); }
+.concourse .preview .pspark .bar.stop { background: @ba_stop; }
+.concourse .preview button.pbtn {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+  padding: 7px 10px;
+  min-height: 0;
+  color: @ba_fg;
+  font-size: 13.5px;
+  font-weight: bold;
+  box-shadow: none;
+}
+.concourse .preview button.pbtn:hover {
+  background: @ba_tile_hover;
+  border-color: @ba_accent;
+}
+.concourse .preview button.pbtn.primary {
+  background: @ba_accent;
+  border-color: @ba_accent;
+  color: @ba_ink;
+}
+.concourse .preview button.pbtn.primary .pbtn-label,
+.concourse .preview button.pbtn.primary .kcap {
+  color: @ba_ink;
+}
+.concourse .preview button.pbtn.danger {
+  color: @ba_stop;
+  border-color: alpha(@ba_stop, 0.5);
+}
+.concourse .preview button.pbtn.danger .pbtn-label,
+.concourse .preview button.pbtn.danger .kcap {
+  color: @ba_stop;
+}
+.concourse .preview .kcap {
+  font-size: 11.5px;
+  font-weight: bold;
+  border: 1px solid alpha(@ba_fg, 0.35);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+.concourse .preview button.pbtn.primary .kcap {
+  border-color: alpha(@ba_ink, 0.45);
+}
+.concourse .preview button.pfx-btn {
+  background: @ba_menu;
+  border: 1px solid @ba_border;
+  border-radius: 7px;
+  padding: 6px 9px;
+  min-height: 0;
+  box-shadow: none;
+}
+.concourse .preview button.pfx-btn:hover {
+  background: @ba_tile_hover;
+  border-color: @ba_accent;
+}
+.concourse .preview .pfxlbl {
+  font-size: 13px;
+  font-weight: bold;
+  color: @ba_fg;
+}
+
+/* ---- symbols 8-column grid ---- */
+.concourse .sym-row {
+  margin-bottom: 5px;
+}
+.concourse .sym-tile {
+  min-height: 52px;
+  border-radius: 10px;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  transition: background-color 110ms, border-color 110ms;
+}
+.concourse .sym-tile:hover {
+  background: @ba_tile_hover;
+  border-color: @ba_dim;
+}
+.concourse .sym-tile.selected {
+  background: alpha(@ba_accent, 0.16);
+  border-color: @ba_accent;
+  box-shadow: 0 0 0 1px @ba_accent;
+}
+.concourse .sym-tile .sglyph {
+  font-size: 28px;
+  color: @ba_bright;
+}
+.concourse .sym-giant {
+  font-size: 72px;
+  color: @ba_bright;
+  padding: 6px 0;
+}
+
+/* ---- all apps 3-column card grid ---- */
+.concourse .app-row {
+  margin-bottom: 8px;
+}
+.concourse .app-card {
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  transition: background-color 120ms, border-color 120ms;
+}
+.concourse .app-card:hover {
+  background: @ba_tile_hover;
+  border-color: @ba_dim;
+}
+.concourse .app-card.selected {
+  background: alpha(@ba_accent, 0.16);
+  border-color: @ba_accent;
+  box-shadow: 0 0 0 1px @ba_accent;
+}
+.concourse .app-card .name {
+  font-size: 16.5px;
+  font-weight: bold;
+  color: @ba_fg;
+}
+.concourse .app-card.selected .name {
+  color: @ba_bright;
+}
+.concourse .app-card .sub {
+  font-size: 13px;
+  color: @ba_dim;
+}
+
+/* ---- power tiles ---- */
+.concourse .heading { padding: 6px 2px 4px 2px; }
+.concourse .heading .section { font-size: 12px; font-weight: bold; letter-spacing: 1.5px; }
+.concourse .heading .typed { color: @ba_bright; font-size: 16px; font-weight: bold; }
+.concourse .heading .note { color: @ba_dim; font-size: 13px; }
+.concourse .heading .note.caution { color: @ba_caution; }
+.concourse .heading .note.stop { color: @ba_stop; }
+.concourse .tiles { margin-bottom: 10px; }
+.concourse .tiles .tile {
+  padding: 22px 12px 18px 12px;
+  transition: background-color 150ms, opacity 150ms;
+}
+.concourse .tiles .tile .glyph { margin-bottom: 8px; }
+.concourse .tiles .tile .name { font-size: 18px; font-weight: bold; }
+.concourse .tiles .tile .sub { font-size: 13.5px; }
+.concourse .tiles .tile.selected {
+  background-color: alpha(@ba_accent, 0.14);
+  border-color: @ba_accent;
+  box-shadow: 0 0 0 1px @ba_accent;
+}
+.concourse .tiles .tile.selected .name { color: @ba_bright; }
+.concourse .tiles .tile.off { opacity: 0.35; }
+@keyframes runs-out { from { background-size: 100% 4px; } to { background-size: 0% 4px; } }
+.concourse .tiles .tile.armed {
   border-color: @ba_stop;
   box-shadow: 0 0 0 1px @ba_stop;
   background-color: mix(@ba_tile, @ba_stop, 0.16);
   background-image: linear-gradient(@ba_stop, @ba_stop);
   background-repeat: no-repeat;
   background-position: left bottom;
-  background-size: 0% 3px;
+  background-size: 0% 4px;
   animation: runs-out 4s linear;
 }
-.tiles .tile.armed .sub { color: @ba_bright; }
+.concourse .tiles .tile.armed .sub { color: @ba_bright; font-weight: bold; }
 
-/* ---- small tiles: the Switchyard screen ---- */
-.places { padding: 8px 2px 2px 2px; font-size: 11px; }
-.places .lamp { font-size: 8px; }
-.places .pname { color: @ba_fg; font-weight: bold; }
-.places .psays { color: @ba_dim; }
-.places .note { color: @ba_dim; }
-.places .note.stop { color: @ba_stop; }
-.places .note.caution { color: @ba_caution; }
-.tiles .tile.task { padding: 0; }
-.tiles .tile.task .body { padding: 8px 10px 7px 10px; }
-.tiles .tile.task .name { font-size: 12.5px; }
-.tiles .tile.task .ic {
-  min-width: 22px;
-  min-height: 22px;
-  border-radius: 6px;
+/* ---- Switchyard wide tiles ---- */
+.concourse .places { padding: 8px 2px 4px 2px; font-size: 13.5px; }
+.concourse .places .lamp { font-size: 10px; }
+.concourse .places .pname { color: @ba_fg; font-weight: bold; }
+.concourse .places .psays { color: @ba_dim; }
+.concourse .places .note { color: @ba_dim; }
+.concourse .places .note.stop { color: @ba_stop; font-weight: bold; }
+.concourse .places .note.caution { color: @ba_caution; }
+.concourse .tiles .tile.task { padding: 0; }
+.concourse .tiles .tile.task .body { padding: 11px 13px 10px 13px; }
+.concourse .tiles .tile.task .name { font-size: 16px; font-weight: bold; }
+.concourse .tiles .tile.task .ic {
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
   background: @ba_well;
-  font-size: 11px;
+  font-size: 14px;
 }
-.tiles .tile.task .corner { color: @ba_dim; font-size: 10px; }
-.tiles .tile.task .key {
+.concourse .tiles .tile.task .corner { color: @ba_dim; font-size: 12px; }
+.concourse .tiles .tile.task .key {
   color: @ba_dim;
-  font-size: 10px;
+  font-size: 12px;
+  font-weight: bold;
   border: 1px solid @ba_border;
-  border-radius: 4px;
-  padding: 0 4px;
+  border-radius: 5px;
+  padding: 0 6px;
 }
-.tiles .tile.task .sub { font-size: 10.5px; margin-top: 2px; }
-.tiles .tile.task .sub.stop { color: @ba_stop; }
-.tiles .tile.task .sub.caution { color: @ba_caution; }
-.tiles .tile.task .sub.frost { color: @ba_frost; }
-.tiles .tile.task .foot { margin-top: 4px; }
-.tiles .tile.task .where { color: @ba_hint; font-size: 10px; }
-.tiles .tile.task .where.caution { color: alpha(@ba_caution, 0.8); }
-.tiles .tile.task .where.frost { color: @ba_frost; }
-.tiles .tile.task .bar { border-radius: 1px; min-width: 4px; }
-.tiles .tile.task .bar.go { background: alpha(@ba_go, 0.8); }
-.tiles .tile.task .bar.stop { background: @ba_stop; }
-.tiles .tile.task.selected { box-shadow: 0 0 0 1px @ba_accent; }
-.tiles .tile.task progressbar.line trough,
-.tiles .tile.task progressbar.line progress {
-  min-height: 3px;
+.concourse .tiles .tile.task .sub { font-size: 13px; margin-top: 3px; }
+.concourse .tiles .tile.task .sub.stop { color: @ba_stop; }
+.concourse .tiles .tile.task .sub.caution { color: @ba_caution; }
+.concourse .tiles .tile.task .sub.frost { color: @ba_frost; }
+.concourse .tiles .tile.task .foot { margin-top: 6px; }
+.concourse .tiles .tile.task .where { color: @ba_hint; font-size: 12px; }
+.concourse .tiles .tile.task .where.caution { color: alpha(@ba_caution, 0.85); }
+.concourse .tiles .tile.task .where.frost { color: @ba_frost; }
+.concourse .tiles .tile.task .bar { border-radius: 2px; min-width: 5px; }
+.concourse .tiles .tile.task .bar.go { background: alpha(@ba_go, 0.85); }
+.concourse .tiles .tile.task .bar.stop { background: @ba_stop; }
+.concourse .tiles .tile.task.selected { box-shadow: 0 0 0 1.5px @ba_accent; }
+.concourse .tiles .tile.task progressbar.line trough,
+.concourse .tiles .tile.task progressbar.line progress {
+  min-height: 4px;
   border-radius: 0;
   border: none;
 }
-.tiles .tile.task progressbar.line trough { background: transparent; }
-.tiles .tile.task progressbar.line progress { background: @ba_caution; }
-.tiles .tile.task progressbar.waiting trough {
-  background-image: repeating-linear-gradient(90deg, alpha(@ba_frost, 0.6) 0px, alpha(@ba_frost, 0.6) 6px, transparent 6px, transparent 10px);
+.concourse .tiles .tile.task progressbar.line trough { background: transparent; }
+.concourse .tiles .tile.task progressbar.line progress { background: @ba_caution; }
+.concourse .tiles .tile.task progressbar.waiting trough {
+  background-image: repeating-linear-gradient(90deg, alpha(@ba_frost, 0.7) 0px, alpha(@ba_frost, 0.7) 7px, transparent 7px, transparent 12px);
+}
+
+/* ---- structured keycap footer ---- */
+.concourse .footer {
+  border-top: 1px solid @ba_border;
+  padding: 10px 4px 12px 4px;
+  font-size: 13.5px;
+  color: @ba_dim;
+}
+.concourse .footer .fkey {
+  color: @ba_bright;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 12.5px;
+  font-weight: bold;
+}
+.concourse .footer .flabel {
+  color: @ba_dim;
+  font-size: 13px;
+}
+
+.concourse label.empty {
+  padding: 28px 12px;
+  font-size: 15px;
 }

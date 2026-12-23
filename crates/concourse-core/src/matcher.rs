@@ -127,6 +127,27 @@ pub fn rank(items: &[Item], query: &str, seen: impl Fn(&Item) -> f64) -> Vec<usi
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
+/// Character indexes in `title` matched by `query`, sorted and deduplicated.
+pub fn match_indices(title: &str, query: &str) -> Vec<usize> {
+    let q = query.trim();
+    if q.is_empty() || title.is_empty() {
+        return vec![];
+    }
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
+    let mut buf = vec![];
+    let mut raw = vec![];
+    if pattern
+        .indices(Utf32Str::new(title, &mut buf), &mut matcher, &mut raw)
+        .is_none()
+    {
+        return vec![];
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    raw.into_iter().map(|i| i as usize).collect()
+}
+
 /// A match this good (the query as a word in the title, about) is strong.
 const STRONG: f64 = 0.9;
 /// With a strong match, rows below this share of it are left out.
@@ -189,6 +210,13 @@ mod tests {
         let order = rank(&items, "capture", |_| 0.0);
         assert_eq!(items[order[0]].title, "Capture One");
         assert_eq!(order.len(), 2);
+    }
+
+    #[test]
+    fn match_indices_returns_sorted_unique_chars() {
+        assert_eq!(match_indices("concourse-board", "conc"), vec![0, 1, 2, 3]);
+        assert!(match_indices("concourse", "").is_empty());
+        assert!(match_indices("concourse", "zzz").is_empty());
     }
 
     #[test]

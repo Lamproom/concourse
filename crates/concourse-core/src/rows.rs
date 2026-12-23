@@ -1,7 +1,7 @@
 //! Rows from each source's data, with the keys each row answers to. Pure:
 //! the box gathers the data, these decide what it looks like and does.
 
-use crate::clip::{Entry, Kind};
+use crate::clip::{self, ClipKind, Entry};
 use crate::config::Config;
 use crate::desktop;
 use crate::files::Indexed;
@@ -450,18 +450,19 @@ pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
                     .map(|e| e.to_string_lossy().chars().take(3).collect())
                     .unwrap_or_else(|| "·".into())
             };
-            let when = if f.mtime > 0.0 {
-                format!(" · edited {}", time::ago(f.mtime, ctx.now))
-            } else {
-                String::new()
-            };
             let folder = if f.dir {
                 p.clone()
             } else {
                 p.parent().map(Path::to_path_buf).unwrap_or_default()
             };
+            let meta = if f.mtime > 0.0 {
+                time::short_ago(f.mtime, ctx.now)
+            } else {
+                String::new()
+            };
             Item::new(format!("file:{}", f.path), Source::File, name)
-                .sub(format!("{parent}{when}"))
+                .sub(parent)
+                .meta(meta, None)
                 .text_icon(&ext, if f.dir { Tone::Go } else { Tone::Dim })
                 .act("open", Key::Enter, Action::spawn(&["xdg-open", &f.path]))
                 .act(
@@ -492,35 +493,57 @@ pub fn clips(entries: &[Entry], dir: &Path, ctx: &Ctx) -> Vec<Item> {
             let from = if e.from.is_empty() {
                 String::new()
             } else {
-                format!("From {} · ", e.from)
+                format!("{} · ", e.from)
             };
-            let (title, icon, kind) = match e.kind {
-                Kind::Image => {
+            let (title, icon, kind) = match clip::classify(e, None) {
+                ClipKind::Image => {
                     let dims = e
                         .dims
-                        .map(|(w, h)| format!(", {w} × {h}"))
+                        .map(|(w, h)| format!(" · {w} x {h}"))
                         .unwrap_or_default();
-                    (format!("Image{dims}"), Icon::Image(store.blob(e)), "image")
+                    (
+                        format!("Screenshot{dims}"),
+                        Icon::Image(store.blob(e)),
+                        "image",
+                    )
                 }
-                Kind::Text => (
+                ClipKind::Color(r, g, b) => (e.preview.clone(), Icon::Swatch(r, g, b), "color"),
+                ClipKind::Url => (
+                    e.preview.clone(),
+                    Icon::Text("↗".into(), Tone::Frost),
+                    "link url",
+                ),
+                ClipKind::Secret => (
+                    e.preview.clone(),
+                    Icon::Text("SEC".into(), Tone::Caution),
+                    "secret token",
+                ),
+                ClipKind::Code => (
+                    e.preview.clone(),
+                    Icon::Text("{}".into(), Tone::Go),
+                    "code text",
+                ),
+                ClipKind::Text => (
                     e.preview.clone(),
                     Icon::Text("Tx".into(), Tone::Dim),
                     "text",
                 ),
             };
-            let mut sub = format!(
-                "{from}{} · {}",
-                time::ago(e.at, ctx.now),
-                crate::text::bytes(e.bytes)
-            );
+            let mut sub = format!("{from}{}", crate::text::bytes(e.bytes));
             if e.pinned {
                 sub.push_str(" · pinned");
             }
             if e.expires.is_some() {
-                sub.push_str(" · looks like a secret, forgotten soon");
+                sub.push_str(" · forgets soon");
             }
+            let (meta, meta_tone) = if e.pinned {
+                ("pinned".to_string(), Some(Tone::Caution))
+            } else {
+                (time::short_ago(e.at, ctx.now), None)
+            };
             let mut it = Item::new(format!("clip:{}", e.hash), Source::Clip, title)
                 .sub(sub)
+                .meta(meta, meta_tone)
                 .icon(icon)
                 .hay(format!("{} {kind}", e.from))
                 .act(
@@ -574,14 +597,21 @@ pub fn windows(clients: &[Client], ctx: &Ctx) -> Vec<Item> {
             } else {
                 c.title.clone()
             };
-            let here = if ws == ctx.workspace { " · here" } else { "" };
+            let (meta, meta_tone) = if ws == ctx.workspace {
+                ("HERE".to_string(), Some(Tone::Go))
+            } else if ws == 10 {
+                ("AGENT".to_string(), Some(Tone::Caution))
+            } else {
+                (format!("WS {ws}"), None)
+            };
             out.push(
                 Item::new(
                     format!("window:{}", c.class),
                     Source::Window,
                     one_line(&title, 120),
                 )
-                .sub(format!("{}{here}", c.class))
+                .sub(c.class.clone())
+                .meta(meta, meta_tone)
                 .icon(Icon::Named(c.class.to_lowercase()))
                 .hay(format!("{} {}", c.class, c.initial_class))
                 .section(label.clone())
@@ -1106,5 +1136,27 @@ mod tests {
             sections,
             vec!["Workspace 2", "Workspace 2", "Workspace 10 · agents"]
         );
+        assert_eq!(rows[0].meta, "WS 2");
+        assert_eq!(rows[2].meta, "AGENT");
+    }
+
+    #[test]
+    fn clips_and_files_set_icons_and_meta() {
+        let cfg = Config::default();
+        let e = Entry {
+            hash: "abc".into(),
+            kind: clip::Kind::Text,
+            preview: "#88c0d0".into(),
+            bytes: 7,
+            at: 880.0,
+            from: "kitty".into(),
+            pinned: true,
+            expires: None,
+            dims: None,
+        };
+        let items = clips(&[e], Path::new("/tmp"), &ctx(&cfg));
+        assert_eq!(items[0].icon, Icon::Swatch(0x88, 0xc0, 0xd0));
+        assert_eq!(items[0].meta, "pinned");
+        assert_eq!(items[0].meta_tone, Some(Tone::Caution));
     }
 }

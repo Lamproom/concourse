@@ -18,6 +18,119 @@ pub enum Kind {
     Image,
 }
 
+/// What a clipboard entry holds, for icons, filters and the preview pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipKind {
+    Image,
+    Url,
+    Color(u8, u8, u8),
+    Secret,
+    Code,
+    Text,
+}
+
+/// Filter pills above the clipboard list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipFilter {
+    #[default]
+    All,
+    Images,
+    Links,
+    Pinned,
+}
+
+impl ClipFilter {
+    pub fn matches(self, e: &Entry) -> bool {
+        match self {
+            ClipFilter::All => true,
+            ClipFilter::Images => e.kind == Kind::Image,
+            ClipFilter::Links => classify(e, None) == ClipKind::Url,
+            ClipFilter::Pinned => e.pinned,
+        }
+    }
+}
+
+/// Parses a `#RGB` or `#RRGGBB` hex color string.
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let mut it = hex.chars().map(|c| c.to_digit(16).unwrap() as u8);
+            let r = it.next()?;
+            let g = it.next()?;
+            let b = it.next()?;
+            Some((r * 17, g * 17, b * 17))
+        }
+        6 if hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        }
+        _ => None,
+    }
+}
+
+/// Classifies an entry using its metadata and optional full text.
+pub fn classify(e: &Entry, full_text: Option<&str>) -> ClipKind {
+    if e.kind == Kind::Image {
+        return ClipKind::Image;
+    }
+    if e.expires.is_some() {
+        return ClipKind::Secret;
+    }
+    let body = full_text.unwrap_or(&e.preview);
+    let trimmed = body.trim();
+    if let Some((r, g, b)) = parse_hex_color(trimmed) {
+        return ClipKind::Color(r, g, b);
+    }
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !trimmed.contains(char::is_whitespace)
+    {
+        return ClipKind::Url;
+    }
+    if body.contains('\n')
+        || trimmed.contains("::")
+        || trimmed.contains("=>")
+        || trimmed.starts_with("#!/")
+        || ["fn ", "SELECT ", "curl ", "git ", "cargo "]
+            .iter()
+            .any(|p| trimmed.starts_with(p))
+    {
+        return ClipKind::Code;
+    }
+    ClipKind::Text
+}
+
+/// Converts RGB (0..=255) to HSL (hue 0..=360, sat 0..=100, light 0..=100).
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+    let rf = r as f64 / 255.0;
+    let gf = g as f64 / 255.0;
+    let bf = b as f64 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    let (h, s) = if d == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let s = d / (1.0 - (2.0 * l - 1.0).abs());
+        let h = if (max - rf).abs() < f64::EPSILON {
+            60.0 * (((gf - bf) / d).rem_euclid(6.0))
+        } else if (max - gf).abs() < f64::EPSILON {
+            60.0 * (((bf - rf) / d) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / d) + 4.0)
+        };
+        (h, s)
+    };
+    (
+        h.round() as u16,
+        (s * 100.0).round() as u8,
+        (l * 100.0).round() as u8,
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub hash: String,
@@ -419,5 +532,43 @@ mod tests {
         assert!(!looks_secret("supercalifragilisticexpialidocious"));
         assert!(!looks_secret("4dde6af"));
         assert!(!looks_secret("0003a838-703f-4970-92ef-4d751f1d2b22"));
+    }
+
+    #[test]
+    fn classifies_colors_urls_code_secrets_and_filters() {
+        let mk = |kind, preview: &str, expires, pinned| Entry {
+            hash: "h".into(),
+            kind,
+            preview: preview.into(),
+            bytes: preview.len() as u64,
+            at: 0.0,
+            from: String::new(),
+            pinned,
+            expires,
+            dims: None,
+        };
+        assert_eq!(parse_hex_color("#88c0d0"), Some((0x88, 0xc0, 0xd0)));
+        assert_eq!(parse_hex_color("#f0a"), Some((0xff, 0x00, 0xaa)));
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(rgb_to_hsl(0x88, 0xc0, 0xd0), (193, 43, 67));
+
+        let color = mk(Kind::Text, "#88c0d0", None, true);
+        let url = mk(Kind::Text, "https://example.com/a", None, false);
+        let secret = mk(Kind::Text, "ghp_xxx", Some(999.0), false);
+        let code = mk(Kind::Text, "cargo test --workspace", None, false);
+        let text = mk(Kind::Text, "U.FL", None, false);
+        let img = mk(Kind::Image, "", None, false);
+
+        assert_eq!(classify(&color, None), ClipKind::Color(0x88, 0xc0, 0xd0));
+        assert_eq!(classify(&url, None), ClipKind::Url);
+        assert_eq!(classify(&secret, None), ClipKind::Secret);
+        assert_eq!(classify(&code, None), ClipKind::Code);
+        assert_eq!(classify(&text, None), ClipKind::Text);
+        assert_eq!(classify(&img, None), ClipKind::Image);
+
+        assert!(ClipFilter::All.matches(&text));
+        assert!(ClipFilter::Images.matches(&img) && !ClipFilter::Images.matches(&url));
+        assert!(ClipFilter::Links.matches(&url) && !ClipFilter::Links.matches(&text));
+        assert!(ClipFilter::Pinned.matches(&color) && !ClipFilter::Pinned.matches(&url));
     }
 }
