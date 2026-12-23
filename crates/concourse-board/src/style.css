@@ -1,13 +1,6 @@
 /* Concourse XL Comfort widgets over bar-anchor's look (@ba_ tokens).
    Strictly GTK4 CSS: no color-mix(), gap, grid-template-columns, or aspect-ratio. */
 
-window.drawer.concourse {
-  transition: background-color 140ms ease;
-}
-window.drawer.concourse.scrim {
-  background: rgba(10, 12, 16, 0.48);
-}
-
 .concourse .panel {
   background: @ba_menu;
   border: 1px solid @ba_border;

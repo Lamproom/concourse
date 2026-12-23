@@ -264,12 +264,18 @@ impl Board {
         panel.append(&content_row);
         panel.append(footer.widget());
 
+        let scrim = if cfg.board.scrim {
+            bar_anchor::drawer::Scrim::Strong
+        } else {
+            bar_anchor::drawer::Scrim::Off
+        };
         let drawer = Drawer::new(
             app,
             &panel,
             Options {
                 width: cfg.board.width,
                 max_height: MAX_HEIGHT_SHARE,
+                scrim,
                 ..if plain {
                     Options {
                         layer: false,
@@ -462,9 +468,13 @@ impl Board {
                         self.notice.set_standing(None);
                         self.drawer
                             .set_geometry(cfg.board.width, MAX_HEIGHT_SHARE, 8.0);
+                        self.drawer.set_scrim(if cfg.board.scrim {
+                            bar_anchor::drawer::Scrim::Strong
+                        } else {
+                            bar_anchor::drawer::Scrim::Off
+                        });
                         self.width.set(cfg.board.width);
                         *self.cfg.borrow_mut() = cfg;
-                        self.sync_scrim(self.drawer.is_open());
                     }
                 }
             }
@@ -622,7 +632,6 @@ impl Board {
         *self.app_letter.borrow_mut() = None;
         self.preview.reset();
         self.scroller.vadjustment().set_value(0.0);
-        self.sync_scrim(true);
         // Setting the text renders (and selects the first row); the open
         // renders again in case it did not change.
         self.entry.set_text(text);
@@ -667,20 +676,11 @@ impl Board {
     }
 
     fn closed(&self) {
-        self.sync_scrim(false);
         self.preview.reset();
         self.answer(None);
         let mut o = self.open.borrow_mut();
         o.alt_tab = false;
         o.acts_of = None;
-    }
-
-    fn sync_scrim(&self, open: bool) {
-        if open && self.cfg.borrow().board.scrim {
-            self.drawer.window().add_css_class("scrim");
-        } else {
-            self.drawer.window().remove_css_class("scrim");
-        }
     }
 
     /// Answers a waiting dmenu: the picked line, or nothing.
