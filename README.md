@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, with Neovide and kitty side by side on ~/Sites/ledger and Switchyard's lamp red. Super+D opens Concourse in the middle of the screen: a search box, a card for Standup in 28 minutes, a red card that says 1 failed, ledger: tests, and recent rows. Typing led lists the failed Switchyard task, the ledger repo with its branch and open tasks, a Waybill task, the Neovide window and ledger.toml in one list, each tagged at the right, with a footer that says Enter runs it and Ctrl+Enter shows its log. Enter closes the box and runs the tests again: Switchyard's lamp turns amber, then green. The arrow in the bar slides out the quiet lamps, and a click on the clipboard among them opens the clipboard history out of it: a cargo test command, an image, a token marked as a secret to be forgotten soon, a line from Slack and a pinned color. A click on the command pastes it into kitty.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/concourse/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>One box for apps, binds, tasks, repos, files, windows and the clipboard.</b><br>
   Super+D, a few letters, Enter.
