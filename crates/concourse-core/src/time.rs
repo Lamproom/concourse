@@ -70,6 +70,50 @@ pub fn date(t: f64) -> String {
     format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday)
 }
 
+/// "2026-12-24" in local time.
+pub fn iso_date(t: f64) -> String {
+    let secs = t as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&secs, &mut tm);
+    }
+    format!(
+        "{:04}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    )
+}
+
+/// "00:24:13" from elapsed seconds.
+pub fn clock_hms(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+/// Compact duration: "45m", "1h 12m", "1:42".
+pub fn duration_short(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    if total < 60 {
+        format!("0:{total:02}")
+    } else if total < 10 * 60 {
+        format!("{}:{:02}", total / 60, total % 60)
+    } else if total < 3600 {
+        format!("{}m", total / 60)
+    } else {
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    }
+}
+
 /// "just now", "4 min ago", "2 h ago", "3 days ago".
 pub fn ago(t: f64, now: f64) -> String {
     let s = (now - t).max(0.0);
@@ -167,5 +211,10 @@ mod tests {
         assert_eq!(span("2w"), Some(1_209_600.0));
         assert_eq!(span("discord"), None);
         assert_eq!(span("12"), None);
+        assert_eq!(clock_hms(1453.0), "00:24:13");
+        assert_eq!(duration_short(102.0), "1:42");
+        assert_eq!(duration_short(2700.0), "45m");
+        assert_eq!(duration_short(4500.0), "1h 15m");
+        assert_eq!(iso_date(0.0).len(), 10);
     }
 }

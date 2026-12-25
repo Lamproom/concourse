@@ -6,14 +6,17 @@
 pub mod art;
 pub mod bar;
 pub mod calc;
+pub mod capture;
 pub mod clip;
 pub mod config;
 pub mod desktop;
+pub mod docs;
 pub mod files;
 pub mod history;
 pub mod hypr;
 pub mod item;
 pub mod lamps;
+pub mod markdown;
 pub mod matcher;
 pub mod paths;
 pub mod power;

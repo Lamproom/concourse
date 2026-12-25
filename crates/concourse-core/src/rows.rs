@@ -1,13 +1,19 @@
 //! Rows from each source's data, with the keys each row answers to. Pure:
 //! the box gathers the data, these decide what it looks like and does.
 
+use crate::capture::CapturePlan;
 use crate::clip::{self, ClipKind, Entry};
 use crate::config::Config;
 use crate::desktop;
+use crate::docs::{self, Doc, DocHit};
 use crate::files::Indexed;
 use crate::hypr::{Bind, Client};
 use crate::item::{Action, Icon, Item, Key, Source, Tone};
-use crate::lamps::{Card, Event, NewTask, Note, Player, Recording, YardTask};
+use crate::lamps::NewTask;
+use crate::lamps::{
+    self, Card, Day, Event, LiveMeeting, LogbookFilter, LogbookStatus, Notif, Player, Recording,
+    YardTask,
+};
 use crate::paths;
 use crate::query::Mode;
 use crate::repos::Repo;
@@ -434,11 +440,15 @@ pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Conf
 }
 
 pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
+    let notes_root = paths::expand(&ctx.config.notes.root);
+    let meetings_root = paths::expand("~/Audio/meetings");
     order
         .iter()
         .filter_map(|&i| index.get(i))
         .map(|f| {
             let p = PathBuf::from(&f.path);
+            let is_private = (ctx.config.notes.private && p.starts_with(&notes_root))
+                || p.starts_with(&meetings_root);
             let name = p
                 .file_name()
                 .map_or(f.path.clone(), |n| n.to_string_lossy().into_owned());
@@ -460,7 +470,7 @@ pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
             } else {
                 String::new()
             };
-            Item::new(format!("file:{}", f.path), Source::File, name)
+            let mut it = Item::new(format!("file:{}", f.path), Source::File, name)
                 .sub(parent)
                 .meta(meta, None)
                 .text_icon(&ext, if f.dir { Tone::Go } else { Tone::Dim })
@@ -480,7 +490,11 @@ pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
                         text: f.path.clone(),
                         paste: false,
                     },
-                )
+                );
+            if is_private {
+                it = it.private();
+            }
+            it
         })
         .collect()
 }
@@ -663,7 +677,7 @@ pub fn symbols(syms: &[Symbol], order: &[usize], ctx: &Ctx) -> Vec<Item> {
         .collect()
 }
 
-pub fn notes(notes: &[Note], ctx: &Ctx) -> Vec<Item> {
+pub fn notifs(notes: &[Notif], ctx: &Ctx) -> Vec<Item> {
     notes
         .iter()
         .map(|n| {
@@ -677,7 +691,7 @@ pub fn notes(notes: &[Note], ctx: &Ctx) -> Vec<Item> {
             } else {
                 one_line(&n.summary, 120)
             };
-            Item::new(format!("note:{}", n.id), Source::Note, title)
+            Item::new(format!("notif:{}", n.id), Source::Notif, title)
                 .sub(format!(
                     "{} · {}{unread}",
                     n.app,
@@ -707,16 +721,636 @@ pub fn notes(notes: &[Note], ctx: &Ctx) -> Vec<Item> {
         .collect()
 }
 
+/// First-class Markdown note rows for `;` mode.
+pub fn docs(docs: &[Doc], hits: &[DocHit], cfg: &Config, now: f64) -> Vec<Item> {
+    hits.iter()
+        .filter_map(|h| {
+            let d = docs.get(h.doc_idx)?;
+            let mut bits = vec![if d.folder == "root" {
+                paths::tilde(&d.path)
+            } else {
+                d.folder.clone()
+            }];
+            if let Some(hd) = &h.matched_heading {
+                bits.push(format!("## {}", one_line(hd, 36)));
+            } else if !d.tags.is_empty() {
+                bits.push(
+                    d.tags
+                        .iter()
+                        .take(3)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            if !h.matched_excerpt.is_empty() {
+                bits.push(one_line(&h.matched_excerpt, 70));
+            }
+            let meta = if d.mtime > 0.0 {
+                time::short_ago(d.mtime, now)
+            } else {
+                String::new()
+            };
+            let agent_clip = docs::format_for_agent(d, h.matched_line, false);
+            let mut it = Item::new(
+                format!(
+                    "doc:{}{}",
+                    d.path.display(),
+                    h.matched_line.map(|l| format!(":{l}")).unwrap_or_default()
+                ),
+                Source::Doc,
+                d.title.clone(),
+            )
+            .sub(bits.join(" · "))
+            .meta(meta, None)
+            .text_icon("Md", Tone::Frost)
+            .section("Best matches · notes")
+            .hay(format!(
+                "{} {} {}",
+                d.rel,
+                d.tags.join(" "),
+                d.headings
+                    .iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ))
+            .act(
+                "open WS 5",
+                Key::Enter,
+                Action::OpenEditor {
+                    path: d.path.clone(),
+                    line: h.matched_line,
+                    workspace: Some(5),
+                },
+            )
+            .act(
+                "send to agent",
+                Key::CtrlEnter,
+                Action::SendAgent {
+                    text: agent_clip.clone(),
+                },
+            )
+            .act(
+                "copy for agent",
+                Key::ShiftEnter,
+                Action::Copy {
+                    text: agent_clip,
+                    paste: false,
+                },
+            )
+            .act(
+                "append",
+                Key::Ctrl('a'),
+                Action::Query(format!("++ @{} ", d.stem)),
+            );
+            if cfg.notes.private {
+                it = it.private();
+            }
+            Some(it)
+        })
+        .collect()
+}
+
+/// Lightweight note rows for `Mode::All` mixed search (metadata only).
+pub fn doc_mixed(docs: &[Doc], cfg: &Config, now: f64) -> Vec<Item> {
+    docs.iter()
+        .map(|d| {
+            let mut bits = vec![if d.folder == "root" {
+                "notes".to_string()
+            } else {
+                d.folder.clone()
+            }];
+            if !d.tags.is_empty() {
+                bits.push(
+                    d.tags
+                        .iter()
+                        .take(3)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+            let age = if d.mtime > 0.0 {
+                time::short_ago(d.mtime, now)
+            } else {
+                String::new()
+            };
+            let agent_clip = docs::format_for_agent(d, None, false);
+            let mut it = Item::new(
+                format!("doc:{}", d.path.display()),
+                Source::Doc,
+                d.title.clone(),
+            )
+            .sub(bits.join(" · "))
+            .meta(age, None)
+            .text_icon("Md", Tone::Frost)
+            .hay(format!(
+                "{} {} {}",
+                d.rel,
+                d.tags.join(" "),
+                d.headings
+                    .iter()
+                    .map(|h| h.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ))
+            .act(
+                "open WS 5",
+                Key::Enter,
+                Action::OpenEditor {
+                    path: d.path.clone(),
+                    line: None,
+                    workspace: Some(5),
+                },
+            )
+            .act(
+                "send to agent",
+                Key::CtrlEnter,
+                Action::SendAgent {
+                    text: agent_clip.clone(),
+                },
+            )
+            .act(
+                "copy for agent",
+                Key::ShiftEnter,
+                Action::Copy {
+                    text: agent_clip,
+                    paste: false,
+                },
+            );
+            if cfg.notes.private {
+                it = it.private();
+            }
+            it
+        })
+        .collect()
+}
+
+/// Quick-capture / append rows (`++` / `;+`).
+pub fn capture(plan: Option<&CapturePlan>, related: &[&Doc], cfg: &Config, now: f64) -> Vec<Item> {
+    let Some(p) = plan else {
+        return vec![
+            Item::new("capture:empty", Source::Capture, "Type a note to capture")
+                .sub("@note#heading text, /folder/slug text, or plain text for inbox.md")
+                .text_icon("+", Tone::Go)
+                .act("", Key::Enter, Action::Say("Type a note first".into())),
+        ];
+    };
+    let title = if p.create {
+        format!(
+            "Create {}",
+            p.target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.rel.clone())
+        )
+    } else {
+        format!(
+            "Append to {}",
+            p.target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.rel.clone())
+        )
+    };
+    let mut sub_bits = vec![paths::tilde(&p.target)];
+    if let Some(h) = &p.heading {
+        sub_bits.push(format!("## {h}"));
+    }
+    if !p.tags.is_empty() {
+        sub_bits.push(
+            p.tags
+                .iter()
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    let meta = if p.create {
+        "NEW".to_string()
+    } else {
+        format!("LINE {}", p.insert_line)
+    };
+    let primary = Item::new(
+        format!("capture:{}", p.target.display()),
+        Source::Capture,
+        title,
+    )
+    .sub(sub_bits.join(" · "))
+    .meta(meta, Some(Tone::Go))
+    .text_icon("+", Tone::Go)
+    .section(if p.create {
+        "New note"
+    } else {
+        "Capture target"
+    })
+    .act(
+        if p.create { "create" } else { "append" },
+        Key::Enter,
+        Action::CaptureNote {
+            target: p.target.clone(),
+            heading: p.heading.clone(),
+            formatted_line: p.formatted_line.clone(),
+            create: p.create,
+            open_after: false,
+            copy_after: false,
+        },
+    )
+    .act(
+        "and open WS 5",
+        Key::CtrlEnter,
+        Action::CaptureNote {
+            target: p.target.clone(),
+            heading: p.heading.clone(),
+            formatted_line: p.formatted_line.clone(),
+            create: p.create,
+            open_after: true,
+            copy_after: false,
+        },
+    )
+    .act(
+        "and copy",
+        Key::ShiftEnter,
+        Action::CaptureNote {
+            target: p.target.clone(),
+            heading: p.heading.clone(),
+            formatted_line: p.formatted_line.clone(),
+            create: p.create,
+            open_after: false,
+            copy_after: true,
+        },
+    );
+    let mut out = vec![primary];
+
+    let line = if p.create {
+        format!("- {} {}", time::clock(now), p.body)
+    } else {
+        p.formatted_line.clone()
+    };
+    for d in related {
+        let mut r = Item::new(
+            format!("capture:rel:{}", d.path.display()),
+            Source::Doc,
+            format!(
+                "Append to {}",
+                d.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| d.rel.clone())
+            ),
+        )
+        .sub(format!("Related match · {}", paths::tilde(&d.path)))
+        .meta(
+            if d.mtime > 0.0 {
+                time::short_ago(d.mtime, now)
+            } else {
+                String::new()
+            },
+            None,
+        )
+        .text_icon("Md", Tone::Frost)
+        .section("Or redirect to a related note")
+        .act(
+            "append",
+            Key::Enter,
+            Action::CaptureNote {
+                target: d.path.clone(),
+                heading: None,
+                formatted_line: line.clone(),
+                create: false,
+                open_after: false,
+                copy_after: false,
+            },
+        )
+        .act(
+            "and open WS 5",
+            Key::CtrlEnter,
+            Action::CaptureNote {
+                target: d.path.clone(),
+                heading: None,
+                formatted_line: line.clone(),
+                create: false,
+                open_after: true,
+                copy_after: false,
+            },
+        )
+        .act(
+            "and copy",
+            Key::ShiftEnter,
+            Action::CaptureNote {
+                target: d.path.clone(),
+                heading: None,
+                formatted_line: line.clone(),
+                create: false,
+                open_after: false,
+                copy_after: true,
+            },
+        );
+        if cfg.notes.private {
+            r = r.private();
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// Browse view for Logbook (`?` with empty query): live meeting + filtered
+/// recent recordings.
+pub fn logbook_browse(
+    status: Option<&LogbookStatus>,
+    recordings: &[Recording],
+    filter: LogbookFilter,
+    days: &[Day],
+    now: f64,
+    _cfg: &Config,
+) -> Vec<Item> {
+    let lb = paths::program("logbook").display().to_string();
+    let mut out = vec![];
+    if let Some(st) = status
+        && let Some(live) = &st.meeting
+        && matches!(
+            filter,
+            LogbookFilter::All | LogbookFilter::Live | LogbookFilter::Marks
+        )
+        && (filter != LogbookFilter::Marks || !live.marks.is_empty())
+    {
+        let title = live
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| "Live meeting".into());
+        let elapsed = time::clock_hms((now - live.started).max(0.0));
+        let mut sub_bits = vec![format!("On air · chunk {}", live.chunk)];
+        if !live.marks.is_empty() {
+            sub_bits.push(format!(
+                "{} mark{}",
+                live.marks.len(),
+                if live.marks.len() == 1 { "" } else { "s" }
+            ));
+        }
+        if !live.source.is_empty() {
+            sub_bits.push(live.source.clone());
+        }
+        if st.dnd_held {
+            sub_bits.push("DND on".into());
+        }
+        out.push(
+            Item::new(format!("live:{}", live.dir), Source::Transcript, title)
+                .sub(sub_bits.join(" · "))
+                .meta(elapsed, Some(Tone::Stop))
+                .text_icon("REC", Tone::Stop)
+                .lamp(Some(Tone::Stop))
+                .section("Live now")
+                .act("mark + note", Key::Enter, Action::Query("?+ ".into()))
+                .act(
+                    "quick mark",
+                    Key::Ctrl('m'),
+                    Action::run(&[lb.as_str(), "mark"]),
+                )
+                .act(
+                    "stop",
+                    Key::Ctrl('s'),
+                    Action::run(&[lb.as_str(), "stop", "meeting"]),
+                )
+                .act(
+                    "drawer",
+                    Key::Ctrl('o'),
+                    Action::spawn(&[lb.as_str(), "toggle", "--center"]),
+                )
+                .private(),
+        );
+    }
+
+    for r in recordings {
+        if !filter.matches_rec(r) {
+            continue;
+        }
+        let title = lamps::resolve_meeting_title(r, days);
+        let job = status.and_then(|st| st.job_for(&r.path));
+        if r.kind == "screen" {
+            let meta = "MP4".to_string();
+            let sub = format!(
+                "{} · {} · {}",
+                time::date(r.started),
+                time::duration_short(r.length),
+                crate::text::bytes(r.bytes)
+            );
+            out.push(
+                Item::new(format!("rec:{}", r.path), Source::Transcript, title)
+                    .sub(sub)
+                    .meta(meta, None)
+                    .text_icon("MP4", Tone::Violet)
+                    .section("Recent recordings")
+                    .act("play", Key::Enter, Action::spawn(&["xdg-open", &r.path]))
+                    .act(
+                        "open folder",
+                        Key::CtrlEnter,
+                        Action::spawn(&[
+                            "xdg-open",
+                            &Path::new(&r.path)
+                                .parent()
+                                .unwrap_or(Path::new(&r.path))
+                                .display()
+                                .to_string(),
+                        ]),
+                    )
+                    .private(),
+            );
+            continue;
+        }
+
+        let mut sub_bits = vec![time::date(r.started), time::duration_short(r.length)];
+        if r.marks > 0 {
+            sub_bits.push(format!(
+                "{} mark{}",
+                r.marks,
+                if r.marks == 1 { "" } else { "s" }
+            ));
+        }
+        let (meta, meta_tone) = if let Some(j) = job {
+            let is_brief = j.kind == "brief";
+            if j.state == "running" {
+                if is_brief {
+                    sub_bits.push("Briefing".into());
+                    ("BRIEF".into(), Some(Tone::Caution))
+                } else {
+                    sub_bits.push(format!(
+                        "Transcribing {}/{}",
+                        (j.done + 1).min(j.total.max(1)),
+                        j.total.max(1)
+                    ));
+                    let pct = j
+                        .percent()
+                        .map(|p| format!("{p}%"))
+                        .unwrap_or_else(|| "RUN".into());
+                    (pct, Some(Tone::Caution))
+                }
+            } else if j.state == "queued" {
+                if is_brief {
+                    sub_bits.push("Queued for brief".into());
+                    ("BRIEF".into(), Some(Tone::Caution))
+                } else {
+                    sub_bits.push("Queued for transcript".into());
+                    ("QUEUE".into(), Some(Tone::Caution))
+                }
+            } else {
+                sub_bits.push(if is_brief {
+                    "Brief failed".into()
+                } else {
+                    "Transcript failed".into()
+                });
+                ("FAIL".into(), Some(Tone::Stop))
+            }
+        } else if r.brief_path.is_some() {
+            sub_bits.push("brief ready".into());
+            if r.followups > 0 {
+                sub_bits.push(format!(
+                    "{} follow-up{}",
+                    r.followups,
+                    if r.followups == 1 { "" } else { "s" }
+                ));
+            }
+            ("BRIEF".into(), Some(Tone::Go))
+        } else if r.transcript == "ready" {
+            sub_bits.push("transcript ready".into());
+            (time::duration_short(r.length), None)
+        } else {
+            sub_bits.push("no transcript".into());
+            ("RAW".into(), None)
+        };
+
+        let mut it = Item::new(format!("rec:{}", r.path), Source::Transcript, title.clone())
+            .sub(sub_bits.join(" · "))
+            .meta(meta, meta_tone)
+            .text_icon("Lb", Tone::Stop)
+            .section("Recent recordings");
+
+        let open_target = r
+            .brief_path
+            .as_ref()
+            .or(r.transcript_path.as_ref())
+            .cloned();
+        if let Some(tp) = open_target {
+            it = it.act(
+                "open WS 5",
+                Key::Enter,
+                Action::OpenEditor {
+                    path: PathBuf::from(&tp),
+                    line: None,
+                    workspace: Some(5),
+                },
+            );
+        } else {
+            it = it.act(
+                "open folder",
+                Key::Enter,
+                Action::spawn(&["xdg-open", &r.path]),
+            );
+        }
+        let marks = lamps::read_meeting_marks(Path::new(&r.path));
+        let brief_text = r
+            .brief_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let tx_text = r
+            .transcript_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let agent = lamps::format_meeting_for_agent(
+            &title,
+            r,
+            brief_text.as_deref(),
+            &marks,
+            tx_text.as_deref(),
+        );
+        it = it.act(
+            "copy for agent",
+            Key::CtrlEnter,
+            Action::Copy {
+                text: agent,
+                paste: false,
+            },
+        );
+        if let Some(tx) = tx_text {
+            it = it.act(
+                "copy transcript",
+                Key::ShiftEnter,
+                Action::Copy {
+                    text: lamps::clean_transcript(&tx),
+                    paste: false,
+                },
+            );
+        }
+        it = it.act(
+            "save to notes",
+            Key::Ctrl('n'),
+            Action::SaveMeetingNote {
+                recording_path: PathBuf::from(&r.path),
+                title,
+                started: r.started,
+                brief_path: r.brief_path.as_ref().map(PathBuf::from),
+                transcript_path: r.transcript_path.as_ref().map(PathBuf::from),
+                marks,
+            },
+        );
+        out.push(it.private());
+    }
+    out
+}
+
+/// Drop a live mark with an optional short aside (`?+ <aside>`).
+pub fn mark_note(text: &str, live: Option<&LiveMeeting>) -> Vec<Item> {
+    let lb = paths::program("logbook").display().to_string();
+    let Some(m) = live else {
+        return vec![
+            Item::new(
+                "mark:none",
+                Source::Transcript,
+                "No meeting is recording right now",
+            )
+            .sub("Enter starts a meeting recording")
+            .text_icon("REC", Tone::Dim)
+            .act(
+                "record meeting",
+                Key::Enter,
+                Action::run(&[lb.as_str(), "start", "meeting"]),
+            ),
+        ];
+    };
+    let note = text.trim();
+    let mut argv = vec![lb, "mark".into()];
+    if !note.is_empty() {
+        argv.push(note.into());
+    }
+    let title = if note.is_empty() {
+        "Drop quick mark".to_string()
+    } else {
+        format!("Mark: {note}")
+    };
+    let meeting = m
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("live meeting");
+    vec![
+        Item::new("mark:live", Source::Transcript, title)
+            .sub(format!("{meeting} · {} mark(s) so far", m.marks.len()))
+            .meta("ON AIR", Some(Tone::Stop))
+            .text_icon("REC", Tone::Stop)
+            .lamp(Some(Tone::Stop))
+            .act("drop mark", Key::Enter, Action::Run { argv, dir: None })
+            .private(),
+    ]
+}
+
 /// Hits in Logbook transcripts: (recording, line number, line).
-pub fn transcripts(hits: &[(Recording, usize, String)], cfg: &Config) -> Vec<Item> {
+pub fn transcripts(hits: &[(Recording, usize, String)], days: &[Day]) -> Vec<Item> {
     hits.iter()
         .filter_map(|(r, n, line)| {
             let path = r.transcript_path.clone()?;
-            let kind = if r.kind.is_empty() {
-                "Recording".to_string()
-            } else {
-                capitalize(&r.kind)
-            };
+            let title = lamps::resolve_meeting_title(r, days);
             Some(
                 Item::new(
                     format!("transcript:{path}:{n}"),
@@ -724,21 +1358,31 @@ pub fn transcripts(hits: &[(Recording, usize, String)], cfg: &Config) -> Vec<Ite
                     line.clone(),
                 )
                 .sub(format!(
-                    "{kind} {} · line {n}",
+                    "{title} · {} · line {n}",
                     time::when(r.started, time::now())
                 ))
+                .meta(format!("L{n}"), None)
                 .text_icon("Lb", Tone::Stop)
                 .act(
-                    "open at this line",
+                    "open WS 5",
                     Key::Enter,
-                    Action::Terminal {
-                        line: format!("{} +{n} {}", cfg.repos.editor, shell_quote(&path)),
-                        dir: None,
+                    Action::OpenEditor {
+                        path: PathBuf::from(&path),
+                        line: Some(*n),
+                        workspace: Some(5),
+                    },
+                )
+                .act(
+                    "copy for agent",
+                    Key::CtrlEnter,
+                    Action::Copy {
+                        text: format!("@{}:{n}\n\n{line}", paths::tilde(Path::new(&path))),
+                        paste: false,
                     },
                 )
                 .act(
                     "open the folder",
-                    Key::CtrlEnter,
+                    Key::ShiftEnter,
                     Action::spawn(&["xdg-open", &r.path]),
                 )
                 .private(),
@@ -756,6 +1400,8 @@ pub struct Verbs<'a> {
     pub telegraph: bool,
     pub switchyard: bool,
     pub lamproom: bool,
+    pub logbook: bool,
+    pub logbook_status: Option<&'a LogbookStatus>,
     pub paused: bool,
 }
 
@@ -870,6 +1516,82 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                     Action::spawn(&[prog("yard"), "toggle".into(), "--center".into()]),
                 ),
         );
+    }
+    if v.logbook {
+        let lb = prog("logbook");
+        if let Some(m) = v.logbook_status.and_then(|s| s.meeting.as_ref()) {
+            let elapsed = time::clock_hms((ctx.now - m.started).max(0.0));
+            out.push(
+                Item::new("verb:lb-mark", Source::Verb, "Drop mark in meeting")
+                    .sub(format!("On air · {elapsed} · {} mark(s)", m.marks.len()))
+                    .text_icon("REC", Tone::Stop)
+                    .lamp(Some(Tone::Stop))
+                    .hay("logbook mark meeting note heading timestamp")
+                    .act("mark", Key::Enter, Action::run(&[lb.as_str(), "mark"]))
+                    .private(),
+            );
+            out.push(
+                Item::new("verb:lb-mark-note", Source::Verb, "Drop mark with note...")
+                    .sub("Type ?+ followed by a short aside")
+                    .text_icon("?+", Tone::Stop)
+                    .hay("logbook mark note aside meeting")
+                    .act("compose", Key::Enter, Action::Query("?+ ".into())),
+            );
+            out.push(
+                Item::new("verb:lb-stop", Source::Verb, "Stop meeting recording")
+                    .sub(format!("On air · {elapsed}"))
+                    .text_icon("■", Tone::Stop)
+                    .lamp(Some(Tone::Stop))
+                    .hay("logbook stop meeting record end")
+                    .act(
+                        "stop",
+                        Key::Enter,
+                        Action::run(&[lb.as_str(), "stop", "meeting"]),
+                    ),
+            );
+        } else {
+            let hint = if let Some(e) = v.next_event {
+                format!("Logbook · {}", e.title)
+            } else if let Some(u) = v.logbook_status.and_then(LogbookStatus::other_mic) {
+                format!("Logbook · {} holds the mic", u.name)
+            } else {
+                "Logbook · transcribed when it stops".into()
+            };
+            out.push(
+                Item::new("verb:lb-record", Source::Verb, "Record meeting")
+                    .sub(hint)
+                    .text_icon("REC", Tone::Stop)
+                    .hay("logbook record meeting audio call transcribe")
+                    .act(
+                        "record",
+                        Key::Enter,
+                        Action::run(&[lb.as_str(), "start", "meeting"]),
+                    )
+                    .private(),
+            );
+            out.push(
+                Item::new("verb:lb-screen", Source::Verb, "Record screen")
+                    .sub("Logbook · region capture to MP4")
+                    .text_icon("MP4", Tone::Violet)
+                    .hay("logbook record screen video capture")
+                    .act(
+                        "record",
+                        Key::Enter,
+                        Action::spawn(&[lb.as_str(), "toggle", "screen"]),
+                    ),
+            );
+            out.push(
+                Item::new("verb:lb-dictate", Source::Verb, "Dictate")
+                    .sub("Logbook · toggle voxtype dictation")
+                    .text_icon("Mic", Tone::Frost)
+                    .hay("logbook dictate voice speech voxtype")
+                    .act(
+                        "toggle",
+                        Key::Enter,
+                        Action::spawn(&[lb.as_str(), "dictate"]),
+                    ),
+            );
+        }
     }
     if v.lamproom {
         out.push(
@@ -1206,6 +1928,8 @@ mod tests {
             telegraph: false,
             switchyard: false,
             lamproom: true,
+            logbook: false,
+            logbook_status: None,
             paused: false,
         };
         let items = verbs(&v, &ctx(&cfg));
@@ -1220,5 +1944,65 @@ mod tests {
             let expected = format!("verb:theme-{}", id.as_str());
             assert!(theme_ids.contains(&expected.as_str()), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn notes_and_audio_files_are_private() {
+        let cfg = Config::default();
+        let idx = vec![
+            Indexed {
+                path: paths::expand("~/Sites/notes/signet.md")
+                    .display()
+                    .to_string(),
+                mtime: 990.0,
+                dir: false,
+            },
+            Indexed {
+                path: paths::expand("~/Sites/concourse/README.md")
+                    .display()
+                    .to_string(),
+                mtime: 990.0,
+                dir: false,
+            },
+        ];
+        let items = files(&idx, &[0, 1], &ctx(&cfg));
+        assert!(items[0].private);
+        assert!(!items[1].private);
+    }
+
+    #[test]
+    fn logbook_live_verbs_and_mark_note() {
+        let cfg = Config::default();
+        let st = LogbookStatus {
+            meeting: Some(LiveMeeting {
+                dir: "/m".into(),
+                started: 900.0,
+                marks: vec![lamps::MeetingMark {
+                    at: 12.0,
+                    ..Default::default()
+                }],
+                title: Some("Standup".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = Verbs {
+            next_event: None,
+            player: None,
+            vpn: None,
+            timetable: false,
+            telegraph: false,
+            switchyard: false,
+            lamproom: false,
+            logbook: true,
+            logbook_status: Some(&st),
+            paused: false,
+        };
+        let ids: Vec<_> = verbs(&v, &ctx(&cfg)).into_iter().map(|i| i.id).collect();
+        assert!(ids.contains(&"verb:lb-mark".to_string()));
+        assert!(ids.contains(&"verb:lb-stop".to_string()));
+        let mn = mark_note("ask about KMS", st.meeting.as_ref());
+        assert_eq!(mn[0].title, "Mark: ask about KMS");
+        assert!(mn[0].private);
     }
 }

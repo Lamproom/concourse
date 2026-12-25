@@ -9,6 +9,7 @@ pub struct Config {
     pub board: Board,
     pub launch: Launch,
     pub files: Files,
+    pub notes: Notes,
     pub repos: Repos,
     pub clip: Clip,
     pub web: Web,
@@ -53,6 +54,21 @@ pub struct Files {
     pub fresh: u64,
     /// Rebuild it this often in the background, in minutes (0: never).
     pub every: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notes {
+    /// Root folder for Markdown notes (`~` works).
+    pub root: String,
+    /// Folder or file names excluded from the notes scan.
+    pub exclude: Vec<String>,
+    /// File extensions treated as notes (lowercase, without dot).
+    pub extensions: Vec<String>,
+    /// Relative path inside `root` for default quick-capture.
+    pub inbox: String,
+    /// Hide note titles, excerpts and previews while the screen is shared.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -170,6 +186,29 @@ impl Default for Files {
             .to_vec(),
             fresh: 60,
             every: 10,
+        }
+    }
+}
+
+impl Default for Notes {
+    fn default() -> Self {
+        Notes {
+            root: "~/Sites/notes".into(),
+            exclude: [
+                ".git",
+                ".obsidian",
+                ".zk",
+                ".trash",
+                "picture-disc",
+                "__pycache__",
+                "node_modules",
+                "target",
+            ]
+            .map(String::from)
+            .to_vec(),
+            extensions: vec!["md".into()],
+            inbox: "inbox.md".into(),
+            private: true,
         }
     }
 }

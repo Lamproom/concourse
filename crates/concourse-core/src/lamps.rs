@@ -342,7 +342,7 @@ impl NewTask {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
-pub struct Note {
+pub struct Notif {
     pub id: i64,
     pub app: String,
     pub summary: String,
@@ -357,14 +357,14 @@ pub struct Note {
 /// `!discord 2h words`: the first span is Telegraph's `--since`; every
 /// other word must appear in the app's name, the summary or the body.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct NoteQuery {
+pub struct NotifQuery {
     pub since: Option<String>,
     pub words: Vec<String>,
 }
 
-impl NoteQuery {
-    pub fn parse(text: &str) -> NoteQuery {
-        let mut q = NoteQuery::default();
+impl NotifQuery {
+    pub fn parse(text: &str) -> NotifQuery {
+        let mut q = NotifQuery::default();
         for w in text.split_whitespace() {
             if q.since.is_none() && crate::time::span(w).is_some() {
                 q.since = Some(w.to_string());
@@ -375,7 +375,7 @@ impl NoteQuery {
         q
     }
 
-    pub fn matches(&self, n: &Note) -> bool {
+    pub fn matches(&self, n: &Notif) -> bool {
         let hay = format!("{} {} {}", n.app, n.summary, n.body).to_lowercase();
         self.words.iter().all(|w| hay.contains(w.as_str()))
     }
@@ -466,19 +466,347 @@ impl Tannoy {
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
+pub struct MeetingMark {
+    pub id: Option<String>,
+    pub at: f64,
+    pub kind: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawMark {
+    Float(f64),
+    Full(MeetingMark),
+}
+
+fn deserialize_marks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MeetingMark>, D::Error> {
+    let raw = Vec::<RawMark>::deserialize(d)?;
+    Ok(raw
+        .into_iter()
+        .map(|r| match r {
+            RawMark::Float(at) => MeetingMark {
+                at,
+                ..Default::default()
+            },
+            RawMark::Full(m) => m,
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct LiveMeeting {
+    pub dir: String,
+    pub started: f64,
+    pub chunk: u32,
+    pub chunk_path: String,
+    #[serde(deserialize_with = "deserialize_marks")]
+    pub marks: Vec<MeetingMark>,
+    pub mark_notes: Vec<Option<String>>,
+    pub mark_entries: Vec<MeetingMark>,
+    pub source: String,
+    pub stopping: bool,
+    pub title: Option<String>,
+    pub calendar_summary: Option<String>,
+}
+
+impl LiveMeeting {
+    pub fn mark_entries(&self) -> Vec<MeetingMark> {
+        if !self.mark_entries.is_empty() {
+            return self.mark_entries.clone();
+        }
+        self.marks
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut out = m.clone();
+                if out.note.is_none() {
+                    out.note = self.mark_notes.get(i).cloned().flatten();
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct LiveScreen {
+    pub path: String,
+    pub started: f64,
+    pub phase: String,
+    pub geometry: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct LogbookJob {
+    pub dir: String,
+    pub state: String,
+    pub kind: String,
+    pub runner: Option<String>,
+    pub done: u32,
+    pub total: u32,
+    pub done_secs: f64,
+    pub total_secs: f64,
+    pub behind: Option<String>,
+    pub error: Option<String>,
+}
+
+impl LogbookJob {
+    pub fn percent(&self) -> Option<u32> {
+        if self.total_secs > 0.0 {
+            Some(((self.done_secs / self.total_secs).clamp(0.0, 1.0) * 100.0).round() as u32)
+        } else if self.total > 0 {
+            Some(((self.done as f64 / self.total as f64).clamp(0.0, 1.0) * 100.0).round() as u32)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct MicUser {
+    pub name: String,
+    pub app: String,
+    pub binary: String,
+    pub source: String,
+    pub ours: bool,
+    pub dictation: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
 pub struct Recording {
     pub kind: String,
     pub path: String,
+    pub title: Option<String>,
     pub started: f64,
     pub length: f64,
+    pub chunks: u32,
+    pub marks: u32,
+    pub noted_marks: u32,
     pub transcript: String,
     pub transcript_path: Option<String>,
+    pub brief: String,
+    pub brief_path: Option<String>,
+    pub followups: u32,
+    pub sync_note_target: Option<String>,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct LogbookStatus {
+    pub version: String,
+    pub now: f64,
+    pub lamp: String,
+    pub meeting: Option<LiveMeeting>,
+    pub screen: Option<LiveScreen>,
+    pub dictation: String,
+    pub mic: Vec<MicUser>,
+    pub jobs: Vec<LogbookJob>,
+    pub brief_jobs: Vec<LogbookJob>,
+    pub recordings: Vec<Recording>,
+    pub dnd_held: bool,
+}
+
+impl LogbookStatus {
+    pub fn other_mic(&self) -> Option<&MicUser> {
+        self.mic.iter().find(|u| !u.ours && !u.dictation)
+    }
+
+    pub fn job_for(&self, path: &str) -> Option<&LogbookJob> {
+        self.jobs
+            .iter()
+            .find(|j| j.dir == path)
+            .or_else(|| self.brief_jobs.iter().find(|j| j.dir == path))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogbookFilter {
+    #[default]
+    All,
+    Live,
+    Meetings,
+    Marks,
+    Brief,
+    Screen,
+}
+
+impl LogbookFilter {
+    pub const ALL: [LogbookFilter; 6] = [
+        Self::All,
+        Self::Live,
+        Self::Meetings,
+        Self::Marks,
+        Self::Brief,
+        Self::Screen,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Live => "Live",
+            Self::Meetings => "Meetings",
+            Self::Marks => "With Marks",
+            Self::Brief => "With Brief",
+            Self::Screen => "Screen",
+        }
+    }
+
+    pub fn matches_rec(self, r: &Recording) -> bool {
+        match self {
+            Self::All => true,
+            Self::Live => false,
+            Self::Meetings => r.kind == "meeting" || r.kind.is_empty(),
+            Self::Marks => r.marks > 0,
+            Self::Brief => r.brief_path.is_some(),
+            Self::Screen => r.kind == "screen",
+        }
+    }
+}
+
+/// Reads `marks.json` inside a meeting directory (handles legacy bare floats
+/// and entries without `id`, `kind`, or `note`).
+pub fn read_meeting_marks(dir: &std::path::Path) -> Vec<MeetingMark> {
+    let Ok(text) = std::fs::read_to_string(dir.join("marks.json")) else {
+        return vec![];
+    };
+    let mut marks: Vec<MeetingMark> = serde_json::from_str::<Vec<RawMark>>(&text)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| match r {
+            RawMark::Float(at) => MeetingMark {
+                at,
+                ..Default::default()
+            },
+            RawMark::Full(m) => m,
+        })
+        .filter(|m| m.at.is_finite() && m.at >= 0.0)
+        .collect();
+    marks.sort_by(|a, b| a.at.total_cmp(&b.at));
+    marks
+}
+
+/// Strips voxtype stdout preamble lines (`Loading audio file:`, `Audio format:`,
+/// `Processing ... samples (...)...`) so legacy transcripts read cleanly.
+pub fn clean_transcript(text: &str) -> String {
+    text.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !(t.starts_with("Loading audio file:")
+                || t.starts_with("Audio format:")
+                || (t.starts_with("Processing ") && t.contains(" samples (") && t.ends_with("...")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Resolves the best human title for a recording: persisted `meta.json` title,
+/// then an overlapping Timetable event, then a clean date fallback.
+pub fn resolve_meeting_title(r: &Recording, days: &[Day]) -> String {
+    if r.kind == "screen" {
+        return format!("Screen capture \u{b7} {}", crate::time::date(r.started));
+    }
+    if let Some(t) = r.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    let window = 15.0 * 60.0;
+    let match_ev = days
+        .iter()
+        .flat_map(|d| d.events.iter())
+        .filter(|e| !e.all_day && !e.own && !e.title.trim().is_empty())
+        .find(|e| e.start <= r.started && e.end > r.started)
+        .or_else(|| {
+            days.iter()
+                .flat_map(|d| d.events.iter())
+                .filter(|e| !e.all_day && !e.own && !e.title.trim().is_empty())
+                .find(|e| (e.start - r.started).abs() <= window)
+        });
+    if let Some(e) = match_ev {
+        return e.title.clone();
+    }
+    format!(
+        "Meeting \u{b7} {} {}",
+        crate::time::date(r.started),
+        crate::time::clock(r.started)
+    )
+}
+
+/// Formats a meeting (title, brief, marks, cleaned transcript excerpt) for
+/// pasting or sending to an agent.
+pub fn format_meeting_for_agent(
+    title: &str,
+    r: &Recording,
+    brief: Option<&str>,
+    marks: &[MeetingMark],
+    transcript: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "# {title}\nDate: {} {}\nFolder: `{}`\n",
+        crate::time::iso_date(r.started),
+        crate::time::clock(r.started),
+        crate::paths::tilde(std::path::Path::new(&r.path))
+    );
+    if let Some(b) = brief.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str("\n## Brief\n\n");
+        out.push_str(b);
+        out.push('\n');
+    }
+    if !marks.is_empty() {
+        out.push_str("\n## Marks\n\n");
+        for (i, m) in marks.iter().enumerate() {
+            let kind_tag = m
+                .kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty() && *k != "mark")
+                .map(|k| format!(" [{k}]"))
+                .unwrap_or_default();
+            match m.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(n) => out.push_str(&format!(
+                    "- **{}** (Mark {}){kind_tag}: {n}\n",
+                    crate::time::clock_hms(m.at),
+                    i + 1
+                )),
+                None => out.push_str(&format!(
+                    "- **{}** (Mark {}){kind_tag}\n",
+                    crate::time::clock_hms(m.at),
+                    i + 1
+                )),
+            }
+        }
+    }
+    if let Some(tx) = transcript.map(clean_transcript)
+        && !tx.trim().is_empty()
+    {
+        let mut excerpt: String = tx.trim().lines().take(120).collect::<Vec<_>>().join("\n");
+        if excerpt.chars().count() > 6000 {
+            excerpt = excerpt.chars().take(6000).collect();
+            excerpt.push_str("\n...");
+        }
+        out.push_str("\n## Transcript\n\n");
+        out.push_str(&excerpt);
+        out.push('\n');
+    }
+    out
 }
 
 /// Lines of a transcript that hold every word: (line number, the line).
 pub fn transcript_hits(text: &str, words: &[String], limit: usize) -> Vec<(usize, String)> {
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with("Loading audio file:")
+            || t.starts_with("Audio format:")
+            || (t.starts_with("Processing ") && t.contains(" samples (") && t.ends_with("..."))
+        {
+            continue;
+        }
         let l = line.to_lowercase();
         if !words.is_empty() && words.iter().all(|w| l.contains(w.as_str())) {
             out.push((
@@ -578,17 +906,17 @@ mod tests {
     }
 
     #[test]
-    fn note_queries() {
-        let q = NoteQuery::parse("discord 2h build");
+    fn notif_queries() {
+        let q = NotifQuery::parse("discord 2h build");
         assert_eq!(q.since.as_deref(), Some("2h"));
-        let n = Note {
+        let n = Notif {
             app: "Discord".into(),
             summary: "Spammy".into(),
             body: "build 412 is up".into(),
-            ..Note::default()
+            ..Notif::default()
         };
         assert!(q.matches(&n));
-        assert!(!NoteQuery::parse("slack").matches(&n));
+        assert!(!NotifQuery::parse("slack").matches(&n));
     }
 
     #[test]
@@ -617,18 +945,121 @@ mod tests {
     }
 
     #[test]
-    fn transcript_lines() {
-        let hits = transcript_hits(
-            "# Intro\nwe ship the build friday\nnothing\n- Build review",
-            &["build".into()],
-            5,
-        );
+    fn transcript_lines_and_clean() {
+        let raw = "Loading audio file: \"/x.wav\"\nAudio format: 16000 Hz\nProcessing 100 samples (0.01s)...\n# Intro\nwe ship the build friday\nnothing\n- Build review";
+        let hits = transcript_hits(raw, &["build".into()], 5);
         assert_eq!(
             hits,
             vec![
-                (2, "we ship the build friday".into()),
-                (4, "Build review".into())
+                (5, "we ship the build friday".into()),
+                (7, "Build review".into())
             ]
         );
+        let cleaned = clean_transcript(raw);
+        assert!(!cleaned.contains("Loading audio file:"));
+        assert!(cleaned.contains("we ship the build friday"));
+    }
+
+    #[test]
+    fn logbook_title_resolution_and_agent_format() {
+        let r = Recording {
+            kind: "meeting".into(),
+            path: "/h/Audio/meetings/2026-12-11_10-04-28".into(),
+            started: 250.0,
+            length: 2700.0,
+            marks: 1,
+            ..Default::default()
+        };
+        let days: Vec<Day> = serde_json::from_str(
+            r#"[{"date":"d","events":[{"title":"Signet Review","start":200,"end":400}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_meeting_title(&r, &days), "Signet Review");
+        let agent = format_meeting_for_agent(
+            "Signet Review",
+            &r,
+            Some("TL;DR: ship it"),
+            &[MeetingMark {
+                id: Some("m1".into()),
+                at: 95.0,
+                kind: Some("decision".into()),
+                note: Some("check KMS".into()),
+            }],
+            Some("Loading audio file: \"x\"\nLet us ship."),
+        );
+        assert!(agent.contains("TL;DR: ship it"));
+        assert!(agent.contains("(Mark 1) [decision]: check KMS"));
+        assert!(!agent.contains("Loading audio file:"));
+    }
+
+    #[test]
+    fn logbook_reads_v062_and_v070_live_meetings_and_marks() {
+        let old: LiveMeeting = serde_json::from_str(
+            r#"{"dir":"/m","started":1.0,"chunk":1,"chunk_path":"/m/c.wav","marks":[12.5,30.0],"source":"mic"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.mark_entries().len(), 2);
+        assert_eq!(old.mark_entries()[0].at, 12.5);
+        assert_eq!(old.mark_entries()[0].note, None);
+
+        let hybrid: LiveMeeting = serde_json::from_str(
+            r#"{"dir":"/m","started":1.0,"chunk":1,"chunk_path":"/m/c.wav","marks":[12.5],"mark_notes":["Keep fallback"],"source":"mic"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            hybrid.mark_entries()[0].note.as_deref(),
+            Some("Keep fallback")
+        );
+
+        let rich: LiveMeeting = serde_json::from_str(
+            r#"{"dir":"/m","started":1.0,"chunk":1,"chunk_path":"/m/c.wav","marks":[{"id":"m1","at":12.5,"kind":"decision","note":"Keep fallback"}],"source":"mic","calendar_summary":"10:00-10:45 · 4 people"}"#,
+        )
+        .unwrap();
+        let entries = rich.mark_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id.as_deref(), Some("m1"));
+        assert_eq!(entries[0].kind.as_deref(), Some("decision"));
+        assert_eq!(entries[0].note.as_deref(), Some("Keep fallback"));
+        assert_eq!(
+            rich.calendar_summary.as_deref(),
+            Some("10:00-10:45 · 4 people")
+        );
+
+        let status: LogbookStatus = serde_json::from_str(
+            r#"{
+                "recordings":[{"kind":"meeting","path":"/m","started":1.0,"length":60.0,"chunks":1,"marks":2,"noted_marks":1,"transcript":"ready","brief":"ready","followups":3,"sync_note_target":"~/Sites/notes/sync.md","bytes":100}],
+                "brief_jobs":[{"dir":"/m","state":"running","kind":"brief"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(status.recordings[0].noted_marks, 1);
+        assert_eq!(status.recordings[0].brief, "ready");
+        assert_eq!(status.recordings[0].followups, 3);
+        assert_eq!(
+            status.recordings[0].sync_note_target.as_deref(),
+            Some("~/Sites/notes/sync.md")
+        );
+        assert_eq!(status.job_for("/m").unwrap().kind, "brief");
+
+        let dir = std::env::temp_dir().join(format!("concourse-marks-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("marks.json"), r#"[{"at":42.5},{"at":10.0}]"#).unwrap();
+        let m_old = read_meeting_marks(&dir);
+        assert_eq!(m_old.len(), 2);
+        assert_eq!(m_old[0].at, 10.0);
+        assert_eq!(m_old[1].at, 42.5);
+
+        std::fs::write(
+            dir.join("marks.json"),
+            r#"[{"id":"m2","at":30.0,"kind":"action","note":"Send recap"},{"id":"m1","at":5.0,"kind":"decision","note":"Ship"}]"#,
+        )
+        .unwrap();
+        let m_rich = read_meeting_marks(&dir);
+        assert_eq!(m_rich.len(), 2);
+        assert_eq!(m_rich[0].id.as_deref(), Some("m1"));
+        assert_eq!(m_rich[0].kind.as_deref(), Some("decision"));
+        assert_eq!(m_rich[1].note.as_deref(), Some("Send recap"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -21,7 +21,9 @@ pub enum Source {
     Calc,
     Web,
     Run,
-    Note,
+    Notif,
+    Doc,
+    Capture,
     Transcript,
     Event,
     Verb,
@@ -45,7 +47,9 @@ impl Source {
             Source::Calc => "calc",
             Source::Web => "web",
             Source::Run => "run",
-            Source::Note => "telegraph",
+            Source::Notif => "telegraph",
+            Source::Doc => "note",
+            Source::Capture => "capture",
             Source::Transcript => "logbook",
             Source::Event => "timetable",
             Source::Verb => "lamp",
@@ -60,7 +64,8 @@ impl Source {
             Source::App => 1.0,
             Source::Bind => 0.9,
             Source::Repo => 0.9,
-            Source::Task => 0.85,
+            Source::Task | Source::Doc => 0.85,
+            Source::Capture => 0.9,
             Source::Power | Source::Verb | Source::Event => 0.85,
             Source::Card => 0.7,
             Source::Window => 0.8,
@@ -73,9 +78,9 @@ impl Source {
     /// Accent color for source pills in the mixed search list.
     pub fn pill_tone(self) -> Tone {
         match self {
-            Source::Repo | Source::Calc => Tone::Go,
+            Source::Repo | Source::Calc | Source::Capture => Tone::Go,
             Source::Task | Source::Card => Tone::Caution,
-            Source::Bind | Source::Verb | Source::Web | Source::Note => Tone::Frost,
+            Source::Bind | Source::Verb | Source::Web | Source::Notif | Source::Doc => Tone::Frost,
             Source::App | Source::Event => Tone::Violet,
             Source::Power => Tone::Burn,
             Source::Transcript => Tone::Stop,
@@ -199,6 +204,32 @@ pub enum Action {
     Query(String),
     /// Switch the box to another mode (the "All apps" row).
     Mode(crate::query::Mode),
+    /// Open a file in Neovide (reusing a running nvim RPC socket on `workspace`).
+    OpenEditor {
+        path: PathBuf,
+        line: Option<usize>,
+        workspace: Option<i64>,
+    },
+    /// Copy text and paste into the focused agent/terminal window when appropriate.
+    SendAgent { text: String },
+    /// Atomically append or create a note in `~/Sites/notes`.
+    CaptureNote {
+        target: PathBuf,
+        heading: Option<String>,
+        formatted_line: String,
+        create: bool,
+        open_after: bool,
+        copy_after: bool,
+    },
+    /// Save a Logbook meeting brief/marks summary into `~/Sites/notes/meetings/`.
+    SaveMeetingNote {
+        recording_path: PathBuf,
+        title: String,
+        started: f64,
+        brief_path: Option<PathBuf>,
+        transcript_path: Option<PathBuf>,
+        marks: Vec<crate::lamps::MeetingMark>,
+    },
 }
 
 impl Action {

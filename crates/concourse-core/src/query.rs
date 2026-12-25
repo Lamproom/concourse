@@ -20,10 +20,16 @@ pub enum Mode {
     Power,
     /// Switchyard's tasks, as tiles.
     Yard,
-    /// Telegraph's notification history.
+    /// Markdown notes in `~/Sites/notes`.
     Notes,
-    /// Logbook's transcripts.
+    /// Quick-capture and append into `~/Sites/notes`.
+    Capture,
+    /// Telegraph's notification history.
+    Notifs,
+    /// Logbook's meetings, captures, marks, briefs and transcripts.
     Transcripts,
+    /// Drop a mark with a short aside into the live Logbook meeting.
+    MarkNote,
     /// A new Waybill task.
     Add,
     Calc,
@@ -44,8 +50,11 @@ impl Mode {
             Mode::Symbols => "symbols",
             Mode::Power => "power",
             Mode::Yard => "yard",
-            Mode::Notes => "telegraph",
+            Mode::Notes => "notes",
+            Mode::Capture => "capture",
+            Mode::Notifs => "telegraph",
             Mode::Transcripts => "logbook",
+            Mode::MarkNote => "mark",
             Mode::Add => "waybill",
             Mode::Calc => "calc",
             Mode::Run => "run",
@@ -64,8 +73,11 @@ impl Mode {
             "symbols" | "emoji" => Mode::Symbols,
             "power" => Mode::Power,
             "yard" | "switchyard" => Mode::Yard,
-            "notes" | "telegraph" | "notifications" => Mode::Notes,
-            "transcripts" | "logbook" => Mode::Transcripts,
+            "notes" | "note" | "docs" => Mode::Notes,
+            "capture" | "quick-note" => Mode::Capture,
+            "telegraph" | "notifications" | "notifs" => Mode::Notifs,
+            "transcripts" | "logbook" | "meetings" => Mode::Transcripts,
+            "mark" => Mode::MarkNote,
             "add" | "task" => Mode::Add,
             "calc" => Mode::Calc,
             "run" => Mode::Run,
@@ -75,7 +87,7 @@ impl Mode {
 
     pub fn placeholder(self) -> &'static str {
         match self {
-            Mode::All => "Apps, tasks, binds, repos, = math, : clipboard, / files",
+            Mode::All => "Apps, tasks, binds, ; notes, ? logbook, ++ capture, / files",
             Mode::Apps => "Apps",
             Mode::Files => "Files and folders",
             Mode::Clip => "Clipboard history",
@@ -83,8 +95,11 @@ impl Mode {
             Mode::Symbols => "Symbols and emoji",
             Mode::Power => "Lock, screens off, suspend, reboot",
             Mode::Yard => "Switchyard tasks: a name, a tag, a repo",
-            Mode::Notes => "Notifications: an app, a span such as 2h, words",
-            Mode::Transcripts => "Words said in a meeting",
+            Mode::Notes => "Search titles, headings, tags and text in notes (;+ captures)",
+            Mode::Capture => "Note text, @note#heading text, or /folder/slug text",
+            Mode::Notifs => "Notifications: an app, a span such as 2h, words",
+            Mode::Transcripts => "Browse meetings, titles, marks, or words · ?+ adds a mark note",
+            Mode::MarkNote => "Short aside to attach to a live Logbook mark",
             Mode::Add => "A new Waybill task: title, project:name, +tag",
             Mode::Calc => "An expression",
             Mode::Run => "A shell line",
@@ -101,6 +116,8 @@ pub const SCREENS: &[Mode] = &[
     Mode::Power,
     Mode::Clip,
     Mode::Files,
+    Mode::Notes,
+    Mode::Transcripts,
     Mode::Windows,
     Mode::Symbols,
     Mode::Yard,
@@ -118,18 +135,22 @@ impl Mode {
     }
 }
 
-/// The prefixes the mixed box reads.
-pub const PREFIXES: &[(char, Mode)] = &[
-    (':', Mode::Clip),
-    ('/', Mode::Files),
-    ('.', Mode::Symbols),
-    ('$', Mode::Windows),
-    ('!', Mode::Notes),
-    ('?', Mode::Transcripts),
-    ('+', Mode::Add),
-    ('=', Mode::Calc),
-    ('>', Mode::Run),
-    ('#', Mode::Yard),
+/// The prefixes the mixed box reads, longest first so `++` beats `+`.
+pub const PREFIXES: &[(&str, Mode)] = &[
+    ("++", Mode::Capture),
+    (";+", Mode::Capture),
+    ("?+", Mode::MarkNote),
+    (":", Mode::Clip),
+    ("/", Mode::Files),
+    (";", Mode::Notes),
+    ("?", Mode::Transcripts),
+    (".", Mode::Symbols),
+    ("$", Mode::Windows),
+    ("!", Mode::Notifs),
+    ("+", Mode::Add),
+    ("=", Mode::Calc),
+    (">", Mode::Run),
+    ("#", Mode::Yard),
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -145,12 +166,21 @@ pub struct Query {
 pub fn parse(input: &str, base: Mode) -> Query {
     let mut mode = base;
     let mut text = input.trim_start();
-    if base == Mode::All
-        && let Some(c) = text.chars().next()
-        && let Some((_, m)) = PREFIXES.iter().find(|(p, _)| *p == c)
+    if base == Mode::All {
+        if let Some((pfx, m)) = PREFIXES.iter().find(|(p, _)| text.starts_with(*p)) {
+            mode = *m;
+            text = text[pfx.len()..].trim_start();
+        }
+    } else if base == Mode::Notes
+        && let Some(rest) = text.strip_prefix('+')
     {
-        mode = *m;
-        text = text[c.len_utf8()..].trim_start();
+        mode = Mode::Capture;
+        text = rest.trim_start();
+    } else if base == Mode::Transcripts
+        && let Some(rest) = text.strip_prefix('+')
+    {
+        mode = Mode::MarkNote;
+        text = rest.trim_start();
     }
     let mut at = None;
     if mode == Mode::All
@@ -180,9 +210,24 @@ mod tests {
         let q = parse(":itch", Mode::All);
         assert_eq!((q.mode, q.text.as_str()), (Mode::Clip, "itch"));
         let q = parse("!discord 2h", Mode::All);
-        assert_eq!((q.mode, q.text.as_str()), (Mode::Notes, "discord 2h"));
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Notifs, "discord 2h"));
         let q = parse("+ trim elephant", Mode::All);
         assert_eq!((q.mode, q.text.as_str()), (Mode::Add, "trim elephant"));
+        let q = parse("++ @signet#KMS check", Mode::All);
+        assert_eq!(
+            (q.mode, q.text.as_str()),
+            (Mode::Capture, "@signet#KMS check")
+        );
+        let q = parse(";+ check", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Capture, "check"));
+        let q = parse("; signet", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Notes, "signet"));
+        let q = parse("+ note", Mode::Notes);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::Capture, "note"));
+        let q = parse("?+ ask samira", Mode::All);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::MarkNote, "ask samira"));
+        let q = parse("+ ask samira", Mode::Transcripts);
+        assert_eq!((q.mode, q.text.as_str()), (Mode::MarkNote, "ask samira"));
         let q = parse("#deploy", Mode::All);
         assert_eq!((q.mode, q.text.as_str()), (Mode::Yard, "deploy"));
     }
