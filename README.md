@@ -57,10 +57,13 @@ playing (F1 to F3).
 Concourse dims the screen behind the open box by default (`scrim = true`
 under `[board]`), and pairs an XL Comfort list or grid with a live
 right-hand preview pane for clipboard items (images, color swatches, URLs,
-expiring secrets with a reveal toggle, and text), files, windows, repos,
-Switchyard tasks, and binds. A clickable mode rail at the top mirrors Tab:
-All, Power, Clipboard, Files, Windows, Symbols, and Yard (with a red dot
-when a Switchyard task has failed). Symbols opens an 8-column visual grid
+expiring secrets with a reveal toggle, and text), files, notes (native
+Markdown blocks with match highlights and heading chips), quick-capture diffs,
+Logbook meetings (briefs, marks/asides, cleaned transcripts, and live
+recording status), windows, repos, Switchyard tasks, and binds. A clickable
+mode rail at the top mirrors Tab: All, Power, Clipboard, Files, Notes,
+Logbook, Windows, Symbols, and Yard (with a red dot when a Switchyard task
+has failed or a Logbook recording is live). Symbols opens an 8-column visual grid
 with category pills and a glyph inspector; All apps opens a 3-column card
 grid with A-Z jump pills.
 
@@ -82,7 +85,10 @@ A prefix narrows it to one source:
 | `.` | symbols | emoji with GTK's keywords, arrows, math, Greek |
 | `$` | windows | grouped by workspace; workspace 10 is the agents' |
 | `!` | notifications | Telegraph's, `!2d deploy` for two days |
-| `?` | transcripts | lines from Logbook recordings |
+| `;` | notes | titles, headings, tags and text in `~/Sites/notes` with live Markdown preview |
+| `++` / `;+` | capture | append to `@note#heading`, create `/folder/slug`, or add to `inbox.md` |
+| `?` | logbook | browse meetings, Timetable titles, marks, briefs and transcript hits |
+| `?+` | mark note | drop a timestamped mark with a short aside into a live Logbook meeting |
 | `+` | new task | `+fix the lamp project:tannoy +bug`; the project comes from the focused terminal's repo |
 | `=` | math | `2^10 + 15% of 80` |
 | `>` | shell | Enter runs it quietly, Ctrl+Enter in the terminal |
