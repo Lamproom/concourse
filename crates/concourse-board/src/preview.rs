@@ -2,18 +2,24 @@
 //! Windows, Repos, Switchyard tasks, Binds, Waybill cards, and Notifications.
 
 use bar_anchor::widgets::{clear, label};
+use concourse_core::capture::CapturePlan;
 use concourse_core::clip::{self, ClipKind, Entry, Store};
+use concourse_core::docs::Doc;
 use concourse_core::item::{Item, Key, Source, Tone};
-use concourse_core::lamps::{Card, Note, YardSummary, YardTask};
+use concourse_core::lamps::{
+    self, Card, LogbookStatus, MeetingMark, Notif, Recording, YardSummary, YardTask,
+};
+use concourse_core::markdown::{self, Block, Span};
 use concourse_core::paths;
 use concourse_core::query::Mode;
 use concourse_core::repos::Repo;
 use concourse_core::rows;
 use concourse_core::text;
 use concourse_core::time;
+use gtk::glib;
 use gtk::prelude::*;
 use gtk::{gdk, pango};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -25,11 +31,20 @@ const MAX_FILE_LINES: usize = 26;
 const PREVIEW_IMG_W: i32 = 408;
 const PREVIEW_IMG_H: i32 = 260;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogbookTab {
+    #[default]
+    Brief,
+    Marks,
+    Transcript,
+}
+
 pub struct PreviewCtx<'a> {
     pub item: Option<&'a Item>,
     pub hidden: bool,
     pub empty_home: bool,
     pub now: f64,
+    pub query: &'a str,
     pub clip_entry: Option<&'a Entry>,
     pub yard_task: Option<&'a YardTask>,
     pub yard_summary: Option<&'a YardSummary>,
@@ -38,7 +53,17 @@ pub struct PreviewCtx<'a> {
     pub repo_failed: bool,
     pub repo_cards: usize,
     pub card: Option<&'a Card>,
-    pub note: Option<&'a Note>,
+    pub notif: Option<&'a Notif>,
+    pub doc: Option<&'a Doc>,
+    pub doc_line: Option<usize>,
+    pub capture_plan: Option<&'a CapturePlan>,
+    pub logbook_status: Option<&'a LogbookStatus>,
+    pub recording: Option<&'a Recording>,
+    pub recording_title: Option<&'a str>,
+    pub recording_brief: Option<&'a str>,
+    pub recording_marks: &'a [MeetingMark],
+    pub recording_transcript: Option<&'a str>,
+    pub is_live_recording: bool,
     pub workspace: i64,
 }
 
@@ -46,6 +71,9 @@ pub struct Preview {
     root: gtk::Box,
     thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
     revealed_hash: RefCell<Option<String>>,
+    logbook_tab: Cell<LogbookTab>,
+    doc_focus: RefCell<Option<(String, usize)>>,
+    last_item_id: RefCell<String>,
 }
 
 /// Paints a rounded solid color swatch (used in list rows and the preview pane).
@@ -96,6 +124,9 @@ impl Preview {
             root,
             thumbs: RefCell::new(HashMap::new()),
             revealed_hash: RefCell::new(None),
+            logbook_tab: Cell::new(LogbookTab::Brief),
+            doc_focus: RefCell::new(None),
+            last_item_id: RefCell::new(String::new()),
         }
     }
 
@@ -105,6 +136,9 @@ impl Preview {
 
     pub fn reset(&self) {
         self.revealed_hash.borrow_mut().take();
+        self.doc_focus.borrow_mut().take();
+        self.logbook_tab.set(LogbookTab::Brief);
+        self.last_item_id.borrow_mut().clear();
     }
 
     pub fn show(
@@ -129,19 +163,51 @@ impl Preview {
             self.revealed_hash.borrow_mut().take();
         }
 
+        // Clear transient per-item preview state when switching rows.
+        if self.last_item_id.borrow().as_str() != it.id.as_str() {
+            *self.last_item_id.borrow_mut() = it.id.clone();
+            self.doc_focus.borrow_mut().take();
+            let default_tab = if ctx.recording_brief.is_some_and(|b| !b.trim().is_empty()) {
+                LogbookTab::Brief
+            } else if !ctx.recording_marks.is_empty() {
+                LogbookTab::Marks
+            } else {
+                LogbookTab::Transcript
+            };
+            self.logbook_tab.set(default_tab);
+        }
+
         // Strict privacy guard: never touch blobs or real text while shared.
         if it.private && ctx.hidden {
+            let badge = if ctx.is_live_recording {
+                "ON AIR · PRIVATE"
+            } else {
+                "PRIVATE"
+            };
+            let aside = if ctx.is_live_recording {
+                it.meta.as_str()
+            } else {
+                ""
+            };
             self.root
-                .append(&head_row("PRIVATE", Some(Tone::Caution), ""));
+                .append(&head_row(badge, Some(Tone::Caution), aside));
             let well = gtk::Box::new(gtk::Orientation::Vertical, 8);
             well.add_css_class("pwell");
+            well.add_css_class("caution-border");
             well.set_vexpand(true);
-            let title = label("Hidden while the screen is shared", &["ptitle"]);
+            let title = label(
+                if ctx.is_live_recording {
+                    "A meeting (recording)"
+                } else {
+                    "Hidden while the screen is shared"
+                },
+                &["ptitle"],
+            );
             title.set_wrap(true);
             title.set_valign(gtk::Align::Center);
             well.append(&title);
             let desc = label(
-                "Clipboard, window, and notification previews stay locked while capture is active.",
+                "Clipboard, window, notification, note, and transcript previews stay locked while capture is active.",
                 &["pk"],
             );
             desc.set_wrap(true);
@@ -166,13 +232,24 @@ impl Preview {
                     self.render_fallback(it);
                 }
             }
+            Source::Doc => {
+                if let Some(d) = ctx.doc {
+                    self.render_doc(d, ctx.doc_line, ctx.query, ctx.now, on_redraw);
+                } else {
+                    self.render_fallback(it);
+                }
+            }
+            Source::Capture => {
+                self.render_capture(it, ctx.capture_plan, ctx.hidden);
+            }
             Source::Repo => self.render_repo(it, &ctx),
             Source::Task => self.render_yard(it, &ctx),
             Source::Bind => self.render_bind(it),
             Source::Card => self.render_card(it, ctx.card),
             Source::Calc => self.render_calc(it),
             Source::Window => self.render_window(it, ctx.workspace),
-            Source::Note => self.render_note(it, ctx.note, ctx.now),
+            Source::Notif => self.render_notif(it, ctx.notif, ctx.now),
+            Source::Transcript => self.render_logbook(it, &ctx, on_redraw),
             _ => self.render_fallback(it),
         }
 
@@ -639,7 +716,7 @@ impl Preview {
         self.root.append(&sp);
     }
 
-    fn render_note(&self, it: &Item, note: Option<&Note>, now: f64) {
+    fn render_notif(&self, it: &Item, note: Option<&Notif>, now: f64) {
         self.root
             .append(&head_row("TELEGRAPH", Some(Tone::Frost), ""));
         if let Some(n) = note {
@@ -659,6 +736,484 @@ impl Preview {
         } else {
             self.render_fallback(it);
         }
+    }
+
+    fn render_doc(
+        &self,
+        d: &Doc,
+        matched_line: Option<usize>,
+        query: &str,
+        now: f64,
+        on_redraw: impl Fn() + Clone + 'static,
+    ) {
+        let rel_shown = paths::tilde(&d.path);
+        self.root
+            .append(&head_row("NOTE · MD", Some(Tone::Frost), &rel_shown));
+        let title = label(&d.title, &["ptitle"]);
+        title.set_wrap(true);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_lines(2);
+        self.root.append(&title);
+
+        let override_line = self
+            .doc_focus
+            .borrow()
+            .as_ref()
+            .filter(|(p, _)| p == &d.rel)
+            .map(|(_, l)| *l);
+        let focus = override_line.or(matched_line);
+
+        if !d.headings.is_empty() {
+            let chips = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            for h in d.headings.iter().take(4) {
+                let b = gtk::Button::with_label(&text::one_line(&h.text, 18));
+                b.set_focusable(false);
+                b.set_focus_on_click(false);
+                b.add_css_class("hchip");
+                if focus == Some(h.line) {
+                    b.add_css_class("active");
+                }
+                let slot = self.doc_focus.clone();
+                let rel = d.rel.clone();
+                let ln = h.line;
+                let cb = on_redraw.clone();
+                b.connect_clicked(move |_| {
+                    *slot.borrow_mut() = Some((rel.clone(), ln));
+                    cb();
+                });
+                chips.append(&b);
+            }
+            self.root.append(&chips);
+        }
+
+        let blocks = markdown::parse(&d.body, query, focus, 18);
+        let sw = gtk::ScrolledWindow::new();
+        sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+        sw.set_min_content_height(190);
+        sw.set_vexpand(true);
+        sw.add_css_class("pwell");
+        let body_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let accent_hex = accent_hex(&self.root);
+        let caution_hex = "#ebcb8b";
+        if blocks.is_empty() {
+            body_box.append(&label("(empty note)", &["pk"]));
+        } else {
+            for b in &blocks {
+                body_box.append(&render_md_block(b, query, &accent_hex, caution_hex));
+            }
+        }
+        if !d.tags.is_empty() {
+            let tags_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            tags_row.set_margin_top(4);
+            for t in d.tags.iter().take(4) {
+                tags_row.append(&label(&format!("#{t}"), &["md-tag"]));
+            }
+            body_box.append(&tags_row);
+        }
+        sw.set_child(Some(&body_box));
+        self.root.append(&sw);
+
+        let mut meta = vec![
+            (
+                "Length",
+                format!("{} words · {}", d.words, text::bytes(d.bytes)),
+            ),
+            ("Edited", time::ago(d.mtime, now)),
+        ];
+        if let Some(ln) = focus {
+            meta.insert(0, ("Matched", format!("Line {ln}")));
+        }
+        self.root.append(&meta_grid(&meta));
+    }
+
+    fn render_capture(&self, it: &Item, plan: Option<&CapturePlan>, hidden: bool) {
+        let Some(p) = plan else {
+            self.render_fallback(it);
+            return;
+        };
+        if hidden {
+            self.root.append(&head_row(
+                "PRIVATE · GUARD",
+                Some(Tone::Caution),
+                "atomic write",
+            ));
+            let title = label("Ready to write 1 line", &["ptitle"]);
+            self.root.append(&title);
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            well.add_css_class("pwell");
+            well.add_css_class("caution-border");
+            well.set_vexpand(true);
+            let desc = label(
+                "Existing target file lines stay locked while screen capture is active.",
+                &["pk"],
+            );
+            desc.set_wrap(true);
+            well.append(&desc);
+            self.root.append(&well);
+            self.root.append(&meta_grid(&[
+                ("Write", "tmp file + atomic rename".into()),
+                ("Git", "no auto-commit / no push".into()),
+            ]));
+            return;
+        }
+        let badge = if p.create {
+            "CREATE · MD"
+        } else {
+            "APPEND · DIFF"
+        };
+        self.root
+            .append(&head_row(badge, Some(Tone::Go), "atomic write"));
+        let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let name = p
+            .target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.rel.clone());
+        let tl = label(&name, &["ptitle"]);
+        tl.set_ellipsize(pango::EllipsizeMode::End);
+        title_row.append(&tl);
+        if let Some(h) = &p.heading {
+            title_row.append(&label(&format!("## {h}"), &["sec-chip"]));
+        }
+        self.root.append(&title_row);
+
+        let sw = gtk::ScrolledWindow::new();
+        sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+        sw.set_min_content_height(170);
+        sw.set_vexpand(true);
+        sw.add_css_class("pwell");
+        let diff_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        for (ln, line) in p.context_before.iter().rev().take(2).rev() {
+            let shown = text::one_line(line, 58);
+            let l = label(&format!("{ln:>3}  {shown}"), &["diff-line"]);
+            l.set_ellipsize(pango::EllipsizeMode::End);
+            l.set_xalign(0.0);
+            diff_box.append(&l);
+        }
+        if let Some(h) = &p.adds_heading
+            && !p.create
+        {
+            let hl = label(&format!("+    {h}"), &["diff-head"]);
+            hl.set_wrap(true);
+            hl.set_wrap_mode(pango::WrapMode::WordChar);
+            hl.set_xalign(0.0);
+            diff_box.append(&hl);
+        }
+        let shown_add = if p.create {
+            p.formatted_line.trim().to_string()
+        } else {
+            format!("+{:<3} {}", p.insert_line, p.formatted_line)
+        };
+        let add = label(&shown_add, &["diff-add"]);
+        add.set_wrap(true);
+        add.set_wrap_mode(pango::WrapMode::WordChar);
+        add.set_xalign(0.0);
+        diff_box.append(&add);
+        sw.set_child(Some(&diff_box));
+        self.root.append(&sw);
+
+        self.root.append(&meta_grid(&[
+            ("Target", paths::tilde(&p.target)),
+            (
+                "Placement",
+                if p.create {
+                    "Refuses overwrite if exists".into()
+                } else if p.adds_heading.is_some() {
+                    "Creates heading at EOF".into()
+                } else {
+                    "End of section".into()
+                },
+            ),
+            (
+                "Tags",
+                if p.tags.is_empty() {
+                    "none".into()
+                } else {
+                    p.tags
+                        .iter()
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                },
+            ),
+            ("Git", "no auto-commit / no push".into()),
+        ]));
+    }
+
+    fn render_logbook(
+        &self,
+        it: &Item,
+        ctx: &PreviewCtx<'_>,
+        on_redraw: impl Fn() + Clone + 'static,
+    ) {
+        if let Some(st) = ctx.logbook_status
+            && ctx.is_live_recording
+            && let Some(live) = &st.meeting
+        {
+            let elapsed = time::clock_hms((ctx.now - live.started).max(0.0));
+            self.root
+                .append(&head_row("ON AIR · MEETING", Some(Tone::Stop), &elapsed));
+            let title_text = live
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Live meeting");
+            let tl = label(title_text, &["ptitle"]);
+            tl.set_wrap(true);
+            self.root.append(&tl);
+            if let Some(cal) = live
+                .calendar_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let cl = label(cal, &["pk"]);
+                cl.set_wrap(true);
+                self.root.append(&cl);
+            }
+
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            well.add_css_class("pwell");
+            well.set_vexpand(true);
+            let marks = live.mark_entries();
+            well.append(&label(
+                &format!("LIVE MARKS & ASIDES ({})", marks.len()),
+                &["pk"],
+            ));
+            if marks.is_empty() {
+                well.append(&label("No marks dropped yet.", &["pk"]));
+            } else {
+                for m in &marks {
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    row.add_css_class("mark-row");
+                    row.append(&label(&time::clock_hms(m.at), &["mchip"]));
+                    if let Some(k) = m
+                        .kind
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty() && *k != "mark")
+                    {
+                        row.append(&label(k, &["mkind"]));
+                    }
+                    let note = label(m.note.as_deref().unwrap_or("(mark)"), &["pv"]);
+                    note.set_wrap(true);
+                    note.set_hexpand(true);
+                    row.append(&note);
+                    well.append(&row);
+                }
+            }
+            let hint = label(
+                "Type ?+ <aside> from Super+D to add a timestamped mark note without stopping.",
+                &["pk"],
+            );
+            hint.set_wrap(true);
+            well.append(&hint);
+            self.root.append(&well);
+            return;
+        }
+
+        let Some(r) = ctx.recording else {
+            self.render_fallback(it);
+            return;
+        };
+        let title_str = ctx.recording_title.unwrap_or(&it.title);
+        if r.kind == "screen" {
+            self.root.append(&head_row(
+                "SCREEN · MP4",
+                Some(Tone::Violet),
+                &time::duration_short(r.length),
+            ));
+            let tl = label(title_str, &["ptitle"]);
+            tl.set_wrap(true);
+            self.root.append(&tl);
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            well.add_css_class("pwell");
+            well.set_vexpand(true);
+            let msg = label("No transcript for screen captures", &["pk"]);
+            msg.set_halign(gtk::Align::Center);
+            msg.set_valign(gtk::Align::Center);
+            msg.set_vexpand(true);
+            well.append(&msg);
+            self.root.append(&well);
+            self.root.append(&meta_grid(&[
+                ("File", paths::tilde(Path::new(&r.path))),
+                ("Size", text::bytes(r.bytes)),
+            ]));
+            return;
+        }
+
+        let job = ctx.logbook_status.and_then(|s| s.job_for(&r.path));
+        let (badge, tone) = if let Some(j) = job {
+            let is_brief = j.kind == "brief";
+            if j.state == "running" {
+                (
+                    if is_brief { "BRIEFING" } else { "TRANSCRIBING" },
+                    Tone::Caution,
+                )
+            } else if j.state == "queued" {
+                (
+                    if is_brief { "BRIEF QUEUED" } else { "QUEUED" },
+                    Tone::Caution,
+                )
+            } else {
+                (if is_brief { "BRIEF FAILED" } else { "FAILED" }, Tone::Stop)
+            }
+        } else if r.transcript == "ready" {
+            ("MEETING · READY", Tone::Go)
+        } else {
+            ("MEETING", Tone::Stop)
+        };
+        self.root.append(&head_row(
+            badge,
+            Some(tone),
+            &format!(
+                "{} · {}",
+                time::date(r.started),
+                time::duration_short(r.length)
+            ),
+        ));
+        let tl = label(title_str, &["ptitle"]);
+        tl.set_wrap(true);
+        tl.set_ellipsize(pango::EllipsizeMode::End);
+        tl.set_lines(2);
+        self.root.append(&tl);
+
+        if let Some(j) = job {
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 8);
+            well.add_css_class("pwell");
+            well.set_vexpand(true);
+            if let Some(pct) = j.percent() {
+                let pb = gtk::ProgressBar::new();
+                pb.set_fraction(pct as f64 / 100.0);
+                well.append(&pb);
+            }
+            let detail = if let Some(err) = &j.error {
+                err.clone()
+            } else if let Some(b) = &j.behind {
+                format!("Waiting behind {b}")
+            } else if j.kind == "brief" {
+                "Generating brief...".into()
+            } else {
+                format!(
+                    "Transcribing {}/{}",
+                    (j.done + 1).min(j.total.max(1)),
+                    j.total.max(1)
+                )
+            };
+            let dl = label(&detail, &["pk"]);
+            dl.set_wrap(true);
+            well.append(&dl);
+            self.root.append(&well);
+        } else {
+            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+            let active = self.logbook_tab.get();
+            for (t, lbl) in [
+                (LogbookTab::Brief, "Brief".to_string()),
+                (
+                    LogbookTab::Marks,
+                    format!("Marks ({})", ctx.recording_marks.len()),
+                ),
+                (LogbookTab::Transcript, "Transcript".to_string()),
+            ] {
+                let b = gtk::Button::with_label(&lbl);
+                b.set_focusable(false);
+                b.set_focus_on_click(false);
+                b.add_css_class("ptab");
+                if t == active {
+                    b.add_css_class("active");
+                }
+                let tab_cell = self.logbook_tab.clone();
+                let cb = on_redraw.clone();
+                b.connect_clicked(move |_| {
+                    tab_cell.set(t);
+                    cb();
+                });
+                tabs.append(&b);
+            }
+            self.root.append(&tabs);
+
+            let sw = gtk::ScrolledWindow::new();
+            sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+            sw.set_min_content_height(170);
+            sw.set_vexpand(true);
+            sw.add_css_class("pwell");
+            let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            match active {
+                LogbookTab::Brief => {
+                    if let Some(brief) = ctx.recording_brief.filter(|b| !b.trim().is_empty()) {
+                        let accent_hex = accent_hex(&self.root);
+                        for b in markdown::parse(brief, ctx.query, None, 16) {
+                            content.append(&render_md_block(&b, ctx.query, &accent_hex, "#ebcb8b"));
+                        }
+                    } else {
+                        let empty = label("No brief.md in this meeting folder yet.", &["pk"]);
+                        empty.set_wrap(true);
+                        content.append(&empty);
+                    }
+                }
+                LogbookTab::Marks => {
+                    if ctx.recording_marks.is_empty() {
+                        content.append(&label("No marks dropped in this meeting.", &["pk"]));
+                    } else {
+                        for (i, m) in ctx.recording_marks.iter().enumerate() {
+                            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                            row.add_css_class("mark-row");
+                            row.append(&label(&time::clock_hms(m.at), &["mchip"]));
+                            if let Some(k) = m
+                                .kind
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|k| !k.is_empty() && *k != "mark")
+                            {
+                                row.append(&label(k, &["mkind"]));
+                            }
+                            let txt = m
+                                .note
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .map(String::from)
+                                .unwrap_or_else(|| format!("Mark {}", i + 1));
+                            let nl = label(&txt, &["pv"]);
+                            nl.set_wrap(true);
+                            nl.set_hexpand(true);
+                            row.append(&nl);
+                            content.append(&row);
+                        }
+                    }
+                }
+                LogbookTab::Transcript => {
+                    if let Some(tx) = ctx.recording_transcript.filter(|s| !s.trim().is_empty()) {
+                        let cleaned = lamps::clean_transcript(tx);
+                        let shown = truncate_display(&cleaned);
+                        let l = label(&shown, &["ptext"]);
+                        l.set_wrap(true);
+                        l.set_wrap_mode(pango::WrapMode::WordChar);
+                        l.set_selectable(true);
+                        l.set_yalign(0.0);
+                        content.append(&l);
+                    } else {
+                        content.append(&label("No transcript ready yet.", &["pk"]));
+                    }
+                }
+            }
+            sw.set_child(Some(&content));
+            self.root.append(&sw);
+        }
+
+        self.root.append(&meta_grid(&[
+            (
+                "Audio",
+                format!(
+                    "{} chunk{} · {} · {} mark{}",
+                    r.chunks,
+                    if r.chunks == 1 { "" } else { "s" },
+                    time::duration_short(r.length),
+                    r.marks,
+                    if r.marks == 1 { "" } else { "s" }
+                ),
+            ),
+            ("Folder", paths::tilde(Path::new(&r.path))),
+        ]));
     }
 
     fn render_fallback(&self, it: &Item) {
@@ -781,7 +1336,10 @@ fn quick_prefixes(on_mode: impl Fn(Mode) + Clone + 'static) -> gtk::Box {
     g.set_column_homogeneous(true);
     g.set_column_spacing(6);
     g.set_row_spacing(6);
-    const ITEMS: [(&str, &str, Mode); 8] = [
+    const ITEMS: [(&str, &str, Mode); 10] = [
+        (";", "Notes", Mode::Notes),
+        ("++", "Capture", Mode::Capture),
+        ("?", "Logbook", Mode::Transcripts),
         (":", "Clipboard", Mode::Clip),
         ("/", "Files", Mode::Files),
         ("$", "Windows", Mode::Windows),
@@ -789,7 +1347,6 @@ fn quick_prefixes(on_mode: impl Fn(Mode) + Clone + 'static) -> gtk::Box {
         ("#", "Yard", Mode::Yard),
         ("+", "New task", Mode::Add),
         ("=", "Math", Mode::Calc),
-        (">", "Shell", Mode::Run),
     ];
     for (i, (pfx, name, mode)) in ITEMS.iter().enumerate() {
         let b = gtk::Button::new();
@@ -871,5 +1428,113 @@ fn read_file_snippet(path: &Path) -> String {
         "(empty file)".into()
     } else {
         out.join("\n")
+    }
+}
+
+fn accent_hex(w: &impl IsA<gtk::Widget>) -> String {
+    let (ar, ag, ab) = bar_anchor::look::Ink::of(w).accent;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (ar * 255.0).round() as u8,
+        (ag * 255.0).round() as u8,
+        (ab * 255.0).round() as u8
+    )
+}
+
+fn render_md_block(b: &Block, query: &str, accent_hex: &str, code_hex: &str) -> gtk::Widget {
+    let markup_for = |text: &str| {
+        let mut out = String::new();
+        for sp in markdown::inline_spans(text, query) {
+            match sp {
+                Span::Plain(s) => out.push_str(&glib::markup_escape_text(&s)),
+                Span::Bold(s) => {
+                    out.push_str(&format!("<b>{}</b>", glib::markup_escape_text(&s)));
+                }
+                Span::Code(s) => {
+                    out.push_str(&format!(
+                        "<tt><span foreground=\"{code_hex}\">{}</span></tt>",
+                        glib::markup_escape_text(&s)
+                    ));
+                }
+                Span::Highlight(s) => {
+                    out.push_str(&format!(
+                        "<b><span background=\"{accent_hex}40\">{}</span></b>",
+                        glib::markup_escape_text(&s)
+                    ));
+                }
+            }
+        }
+        out
+    };
+    let make_lbl = |markup: &str, classes: &[&str]| {
+        let l = label("", classes);
+        l.set_markup(markup);
+        l.set_wrap(true);
+        l.set_wrap_mode(pango::WrapMode::WordChar);
+        l.set_xalign(0.0);
+        l.set_selectable(true);
+        l
+    };
+    match b {
+        Block::Heading { text, hit, .. } => {
+            let l = make_lbl(&markup_for(text), &["md-h"]);
+            if *hit {
+                l.add_css_class("md-hit");
+            }
+            l.upcast()
+        }
+        Block::Paragraph { text, hit, .. } => {
+            let l = make_lbl(&markup_for(text), &["ptext"]);
+            if *hit {
+                l.add_css_class("md-hit");
+            }
+            l.upcast()
+        }
+        Block::ListItem {
+            marker, text, hit, ..
+        } => {
+            let l = make_lbl(
+                &format!("{} {}", glib::markup_escape_text(marker), markup_for(text)),
+                &["ptext"],
+            );
+            if *hit {
+                l.add_css_class("md-hit");
+            }
+            l.upcast()
+        }
+        Block::Quote { text, hit, .. } => {
+            let l = make_lbl(&markup_for(text), &["md-quote"]);
+            if *hit {
+                l.add_css_class("md-hit");
+            }
+            l.upcast()
+        }
+        Block::Code { text, hit, .. } => {
+            let l = label(&truncate_display(text), &["md-code"]);
+            l.set_wrap(true);
+            l.set_xalign(0.0);
+            if *hit {
+                l.add_css_class("md-hit");
+            }
+            l.upcast()
+        }
+        Block::Table { rows, hit, .. } => {
+            let g = gtk::Grid::new();
+            g.set_column_spacing(10);
+            g.set_row_spacing(3);
+            if *hit {
+                g.add_css_class("md-hit");
+            }
+            for (ri, r) in rows.iter().take(6).enumerate() {
+                for (ci, cell) in r.iter().take(4).enumerate() {
+                    let cls = if ri == 0 { &["md-h"][..] } else { &["pv"][..] };
+                    let l = label(cell, cls);
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    g.attach(&l, ci as i32, ri as i32, 1, 1);
+                }
+            }
+            g.upcast()
+        }
     }
 }

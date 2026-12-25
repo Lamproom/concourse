@@ -28,6 +28,15 @@ fresh = 60
 # And in the background this often (minutes, 0 for never).
 every = 10
 
+[notes]
+# Root folder for Markdown notes (`;` searches, `++` / `;+` captures).
+root = "~/Sites/notes"
+exclude = [".git", ".obsidian", ".zk", ".trash", "picture-disc", "__pycache__", "node_modules", "target"]
+extensions = ["md"]
+inbox = "inbox.md"
+# Blur note rows and lock previews while the screen is shared.
+private = true
+
 [repos]
 # Git repos up to two levels below these folders are rows of their own.
 roots = ["~/Sites"]

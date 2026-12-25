@@ -3,11 +3,12 @@
 //! an open shows what it had at once and updates as fresher parts arrive.
 
 use concourse_core::config::Config;
+use concourse_core::docs::{self, Doc};
 use concourse_core::files::Indexed;
 use concourse_core::hypr::{self, Client, RawBind};
 use concourse_core::item::Item;
 use concourse_core::lamps::{
-    Card, Day, Note, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
+    Card, Day, LogbookStatus, Notif, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
 };
 use concourse_core::power;
 use concourse_core::protocol::{Request, State};
@@ -33,9 +34,10 @@ pub enum Part {
     Tablet(Option<Tablet>),
     Layover(power::Layover),
     Files(Arc<Vec<Indexed>>),
+    Docs(Arc<Vec<Doc>>),
     Symbols(Arc<Vec<Symbol>>),
-    Notes(Result<Vec<Note>, String>),
-    Recordings(Vec<Recording>),
+    Notifs(Result<Vec<Notif>, String>),
+    Logbook(Option<Box<LogbookStatus>>),
     Daemon(Option<State>),
 }
 
@@ -172,23 +174,38 @@ pub fn files() -> Part {
     Part::Files(Arc::new(files::read_index(&paths::files_index())))
 }
 
-pub fn notes(since: &str) -> Part {
+pub fn docs(cfg: &Config) -> Part {
+    Part::Docs(Arc::new(docs::scan(&cfg.notes)))
+}
+
+pub fn notifs(since: &str) -> Part {
     let prog = paths::program("telegraph");
     if !prog.exists() {
-        return Part::Notes(Err("Telegraph is not installed".into()));
+        return Part::Notifs(Err("Telegraph is not installed".into()));
     }
     let p = prog.display().to_string();
     match proc::output(
         &[&p, "ls", "--json", "--since", since, "--limit", "300"],
         LIMIT,
     ) {
-        Ok(s) => Part::Notes(serde_json::from_str(&s).map_err(|e| e.to_string())),
-        Err(e) => Part::Notes(Err(e)),
+        Ok(s) => Part::Notifs(serde_json::from_str(&s).map_err(|e| e.to_string())),
+        Err(e) => Part::Notifs(Err(e)),
     }
 }
 
-pub fn recordings() -> Part {
-    Part::Recordings(json::<Vec<Recording>>("logbook", &["list", "--json"]).unwrap_or_default())
+pub fn logbook() -> Part {
+    if let Some(st) = json::<LogbookStatus>("logbook", &["status", "--json"]) {
+        return Part::Logbook(Some(Box::new(st)));
+    }
+    let recs = json::<Vec<Recording>>("logbook", &["list", "--json"]).unwrap_or_default();
+    if recs.is_empty() {
+        Part::Logbook(None)
+    } else {
+        Part::Logbook(Some(Box::new(LogbookStatus {
+            recordings: recs,
+            ..Default::default()
+        })))
+    }
 }
 
 pub fn daemon() -> Part {

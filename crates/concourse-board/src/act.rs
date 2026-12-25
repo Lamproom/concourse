@@ -2,11 +2,13 @@
 //! the clipboard and pasting, Hyprland dispatches.
 
 use concourse_core::config::Config;
+use concourse_core::hypr::{self, Client};
 use concourse_core::paths;
 use concourse_core::proc;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// `argv` in its own systemd scope (when the config asks), so the app is
 /// not the box's child and the OOM killer sees it alone.
@@ -126,4 +128,102 @@ pub fn dispatch(expr: &str) -> Result<(), String> {
     } else {
         Err(format!("Hyprland: {out}"))
     }
+}
+
+/// Whether `class` is a window where pasting sends text straight into an agent
+/// or terminal prompt.
+pub fn is_agent_window(cfg: &Config, class: &str) -> bool {
+    class.eq_ignore_ascii_case("com.t3tools.T3Code")
+        || cfg
+            .launch
+            .terminal_classes
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(class))
+}
+
+/// Opens `path` (optionally jumping to 1-based `line`) in the running Neovide
+/// instance (preferring `workspace`), reusing its embedded `nvim` RPC socket.
+/// Falls back to spawning `neovide` on `workspace` or the configured editor in
+/// a terminal.
+pub fn open_editor(
+    cfg: &Config,
+    windows: &[Client],
+    path: &Path,
+    line: Option<usize>,
+    workspace: Option<i64>,
+) -> Result<(), String> {
+    let neovide = windows
+        .iter()
+        .find(|c| {
+            c.class.eq_ignore_ascii_case("neovide")
+                && workspace.is_none_or(|ws| c.workspace.id == ws)
+        })
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|c| c.class.eq_ignore_ascii_case("neovide"))
+        });
+    let path_s = path.display().to_string();
+    let plus = line.map(|l| format!("+{l}"));
+
+    if let Some(client) = neovide
+        && let Some(sock) = find_nvim_socket(client.pid)
+    {
+        let sock_s = sock.display().to_string();
+        let mut argv = vec!["nvim", "--server", sock_s.as_str(), "--remote-silent"];
+        if let Some(p) = plus.as_deref() {
+            argv.push(p);
+        }
+        argv.push(path_s.as_str());
+        if proc::output(&argv, Duration::from_secs(3)).is_ok() {
+            let _ = dispatch(&hypr::focus_expr(&client.address));
+            return Ok(());
+        }
+    }
+
+    if let Some(ws) = workspace {
+        let _ = dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})"));
+    }
+    if paths::have_program("neovide") {
+        let mut argv = vec!["neovide".to_string(), "--no-fork".to_string()];
+        if let Some(p) = plus {
+            argv.extend(["--".into(), p, path_s]);
+        } else {
+            argv.push(path_s);
+        }
+        return launch(cfg, &argv, false, path.parent());
+    }
+    let quoted = concourse_core::rows::shell_quote(&path_s);
+    let line_cmd = match plus {
+        Some(p) => format!("{} {p} {quoted}", cfg.repos.editor),
+        None => format!("{} {quoted}", cfg.repos.editor),
+    };
+    terminal(cfg, &line_cmd, path.parent())
+}
+
+fn find_nvim_socket(root_pid: i64) -> Option<PathBuf> {
+    if root_pid <= 0 {
+        return None;
+    }
+    let rt = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let mut stack = vec![root_pid];
+    let mut seen = vec![];
+    while let Some(pid) = stack.pop() {
+        if seen.contains(&pid) {
+            continue;
+        }
+        seen.push(pid);
+        let sock = rt.join(format!("nvim.{pid}.0"));
+        if sock.exists() {
+            return Some(sock);
+        }
+        if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for t in rd.flatten() {
+                if let Ok(s) = std::fs::read_to_string(t.path().join("children")) {
+                    stack.extend(s.split_whitespace().filter_map(|k| k.parse::<i64>().ok()));
+                }
+            }
+        }
+    }
+    None
 }

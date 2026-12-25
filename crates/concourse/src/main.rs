@@ -11,8 +11,8 @@ const HELP: &str = "concourse: one box for apps, binds, tasks, files, windows an
 
 Usage:
   concourse [MODE] [--query TEXT]   open the box (closes it when it is open on that mode)
-                                    MODE: all, apps, files, clip, windows, symbols, power,
-                                    yard, notes, transcripts, add, calc, run
+                                    MODE: all, apps, files, clip, notes, capture, windows,
+                                    symbols, power, yard, telegraph, logbook, mark, add, calc, run
   concourse toggle [MODE] [--alt-tab]
                                     the same; --alt-tab: releasing Alt picks (windows)
   concourse open [MODE] [--query TEXT]
@@ -34,8 +34,8 @@ Usage:
   concourse daemon                  run the daemon in the foreground
   concourse --version
 
-In the box: : clipboard  / files  . symbols  $ windows  ! notifications
-  ? transcripts  + new task  = math  > shell line  @TIME after a task runs it then";
+In the box: : clipboard  / files  ; notes  ++ / ;+ capture  ? logbook  ?+ mark note
+  . symbols  $ windows  ! notifications  + new task  = math  > shell line  @TIME yard schedule";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

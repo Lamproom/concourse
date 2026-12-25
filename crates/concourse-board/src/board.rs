@@ -10,13 +10,16 @@ use crate::tiles::{Head, Said, TileView, drawing};
 use bar_anchor::BarHint;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
 use bar_anchor::widgets::{Again, Notice, Tone as NoticeTone, clear, key_badge, label};
+use concourse_core::capture::{self, CapturePlan};
 use concourse_core::clip::{ClipFilter, Entry as ClipEntry, Kind, Store};
 use concourse_core::config::{Config, View};
+use concourse_core::docs::{self, Doc, DocHit};
 use concourse_core::files::Indexed;
 use concourse_core::history::History;
 use concourse_core::item::{Action, Icon, Item, Key, Source, Tone};
 use concourse_core::lamps::{
-    self, Card, Day, Note, NoteQuery, Recording, Tablet, Tannoy, YardSummary, YardTask,
+    self, Card, Day, LogbookFilter, LogbookStatus, Notif, NotifQuery, Tablet, Tannoy, YardSummary,
+    YardTask,
 };
 use concourse_core::protocol::{BoardCmd, Dmenu, Picked, Request, State};
 use concourse_core::query::{self, Mode};
@@ -97,11 +100,12 @@ struct Data {
     files: Option<Arc<Vec<Indexed>>>,
     /// The index's build time when it was read.
     files_built: Option<f64>,
+    docs: Option<Arc<Vec<Doc>>>,
     symbols: Option<Arc<Vec<Symbol>>>,
     symbol_rows: Option<Rc<Vec<Item>>>,
-    notes: Option<Result<Vec<Note>, String>>,
-    notes_since: String,
-    recordings: Option<Vec<Recording>>,
+    notifs: Option<Result<Vec<Notif>, String>>,
+    notifs_since: String,
+    logbook: Option<LogbookStatus>,
     transcripts: HashMap<String, Rc<String>>,
     state: Option<State>,
     /// When each source was last asked for.
@@ -147,6 +151,8 @@ pub struct Board {
     built_head: RefCell<Option<YardHead>>,
     /// The Switchyard screen asks again while it is open.
     ticking: Cell<bool>,
+    /// Logbook asks again once a second only while open and recording.
+    lb_ticking: Cell<bool>,
     /// The box's width now.
     width: Cell<f64>,
     /// Enter is down: a press now is the key repeating.
@@ -160,6 +166,12 @@ pub struct Board {
     clip_filter: Cell<ClipFilter>,
     sym_group: Cell<SymbolGroup>,
     app_letter: RefCell<Option<String>>,
+    note_folder: RefCell<Option<String>>,
+    logbook_filter: Cell<LogbookFilter>,
+    /// Latest note hits parallel to `shown` in Notes mode.
+    shown_doc_hits: RefCell<Vec<DocHit>>,
+    /// Latest capture plan for preview.
+    cur_capture: RefCell<Option<CapturePlan>>,
     /// Clipboard entries parallel to the latest clip render, for preview lookup.
     clip_entries: RefCell<Vec<ClipEntry>>,
     /// Symbols parallel to `shown` when on the Symbols screen.
@@ -237,6 +249,7 @@ impl Board {
 
         let list = gtk::Box::new(gtk::Orientation::Vertical, 4);
         list.add_css_class("rows");
+        list.set_valign(gtk::Align::Start);
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
         scroller.set_propagate_natural_height(true);
@@ -312,6 +325,7 @@ impl Board {
             yard_head: RefCell::new((vec![], vec![])),
             built_head: RefCell::new(None),
             ticking: Cell::new(false),
+            lb_ticking: Cell::new(false),
             width: Cell::new(width),
             typed: Cell::new(false),
             enter_down: Cell::new(false),
@@ -323,6 +337,10 @@ impl Board {
             clip_filter: Cell::new(ClipFilter::All),
             sym_group: Cell::new(SymbolGroup::All),
             app_letter: RefCell::new(None),
+            note_folder: RefCell::new(None),
+            logbook_filter: Cell::new(LogbookFilter::All),
+            shown_doc_hits: RefCell::new(vec![]),
+            cur_capture: RefCell::new(None),
             clip_entries: RefCell::new(vec![]),
             shown_symbols: RefCell::new(vec![]),
             cur_mode: Cell::new(Mode::All),
@@ -502,12 +520,13 @@ impl Board {
                     d.files_built = d.state.as_ref().and_then(|s| s.indexed_at);
                     d.files = Some(v);
                 }
+                Part::Docs(v) => d.docs = Some(v),
                 Part::Symbols(v) => {
                     d.symbols = Some(v);
                     d.symbol_rows = None;
                 }
-                Part::Notes(v) => d.notes = Some(v),
-                Part::Recordings(v) => d.recordings = Some(v),
+                Part::Notifs(v) => d.notifs = Some(v),
+                Part::Logbook(v) => d.logbook = v.map(|b| *b),
                 Part::Daemon(s) => {
                     let rebuilt =
                         s.as_ref().and_then(|s| s.indexed_at) != d.files_built && d.files.is_some();
@@ -592,8 +611,10 @@ impl Board {
         if fresh {
             *self.here.borrow_mut() = sources::here();
             let mut d = self.data.borrow_mut();
-            d.notes_since.clear();
-            d.asked.remove("recordings");
+            d.notifs_since.clear();
+            d.asked.remove("logbook");
+            d.asked.remove("docs");
+            d.transcripts.clear();
         }
         // Asked now, before anything is drawn: the last open's answer may be
         // old, and a box that just started has none. No answer is a "maybe".
@@ -630,6 +651,8 @@ impl Board {
         self.clip_filter.set(ClipFilter::All);
         self.sym_group.set(SymbolGroup::All);
         *self.app_letter.borrow_mut() = None;
+        *self.note_folder.borrow_mut() = None;
+        self.logbook_filter.set(LogbookFilter::All);
         self.preview.reset();
         self.scroller.vadjustment().set_value(0.0);
         // Setting the text renders (and selects the first row); the open
@@ -644,6 +667,9 @@ impl Board {
         self.entry.grab_focus();
         if mode == Mode::Yard {
             self.keep_yard_fresh();
+        }
+        if matches!(mode, Mode::Transcripts | Mode::MarkNote | Mode::All) {
+            self.keep_logbook_fresh();
         }
         if share == Verdict::Probe {
             // A share that started since the last look shows within this
@@ -791,6 +817,42 @@ impl Board {
         if l.layover && due("layover", 5) {
             ask(&self.tx, || vec![sources::layover()]);
         }
+        if l.logbook && due("logbook", 2) {
+            ask(&self.tx, || vec![sources::logbook()]);
+        }
+    }
+
+    fn keep_logbook_fresh(self: &Rc<Self>) {
+        if self.lb_ticking.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        let mut ticks = 0u32;
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            let Some(d) = w.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let live = d
+                .data
+                .borrow()
+                .logbook
+                .as_ref()
+                .is_some_and(|s| s.meeting.is_some() || s.screen.is_some());
+            if !d.drawer.is_open() || !live {
+                d.lb_ticking.set(false);
+                return glib::ControlFlow::Break;
+            }
+            ticks = ticks.wrapping_add(1);
+            if d.cfg.borrow().lamps.logbook {
+                if ticks.is_multiple_of(3) {
+                    ask(&d.tx, || vec![sources::logbook()]);
+                }
+                if d.cur_mode.get() == Mode::Transcripts {
+                    d.render();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     /// The sources a mode needs that load only when asked.
@@ -816,20 +878,28 @@ impl Board {
                         });
                     }
                 }
+                if mode == Mode::All && text.chars().count() >= 2 && self.first_ask("docs") {
+                    let c = cfg.clone();
+                    ask(&self.tx, move || vec![sources::docs(&c)]);
+                }
             }
             Mode::Symbols if self.first_ask("symbols") => {
                 let emoji = crate::emoji::load();
                 ask(&self.tx, move || vec![sources::symbols(emoji)]);
             }
-            Mode::Notes => {
-                let since = NoteQuery::parse(text).since.unwrap_or_else(|| "1w".into());
-                if self.data.borrow().notes_since != since {
-                    self.data.borrow_mut().notes_since = since.clone();
-                    ask(&self.tx, move || vec![sources::notes(&since)]);
+            Mode::Notes | Mode::Capture if self.first_ask("docs") => {
+                let c = cfg.clone();
+                ask(&self.tx, move || vec![sources::docs(&c)]);
+            }
+            Mode::Notifs => {
+                let since = NotifQuery::parse(text).since.unwrap_or_else(|| "1w".into());
+                if self.data.borrow().notifs_since != since {
+                    self.data.borrow_mut().notifs_since = since.clone();
+                    ask(&self.tx, move || vec![sources::notifs(&since)]);
                 }
             }
-            Mode::Transcripts if self.first_ask("recordings") => {
-                ask(&self.tx, || vec![sources::recordings()]);
+            Mode::Transcripts | Mode::MarkNote if self.first_ask("logbook") => {
+                ask(&self.tx, || vec![sources::logbook()]);
             }
             _ => {}
         }
@@ -917,20 +987,50 @@ impl Board {
             return (out, q.mode);
         }
         self.shown_symbols.borrow_mut().clear();
+        self.shown_doc_hits.borrow_mut().clear();
+        *self.cur_capture.borrow_mut() = None;
         if q.mode == Mode::Transcripts {
             let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
-            let recs = self.data.borrow().recordings.clone();
-            let out = match recs {
+            let lb = self.data.borrow().logbook.clone();
+            let agenda = self.data.borrow().agenda.clone();
+            let out = match lb {
                 None => vec![say("Asking Logbook…", "")],
-                Some(_) if words.iter().all(|w| w.chars().count() < 3) => {
-                    vec![say(
-                        "Type a word or two",
-                        "Lines from Logbook's transcripts that have every word",
-                    )]
+                Some(st) if q.text.trim().is_empty() => {
+                    let rows = rows::logbook_browse(
+                        Some(&st),
+                        &st.recordings,
+                        self.logbook_filter.get(),
+                        &agenda,
+                        now,
+                        &cfg,
+                    );
+                    if rows.is_empty() {
+                        vec![say(
+                            "No recordings match this filter",
+                            "Pick All or start a meeting recording",
+                        )]
+                    } else {
+                        rows
+                    }
                 }
-                Some(recs) => {
+                Some(st) => {
+                    let mut out = vec![];
+                    let filter = self.logbook_filter.get();
+                    // Match titles, marks, and briefs first.
+                    let browse =
+                        rows::logbook_browse(Some(&st), &st.recordings, filter, &agenda, now, &cfg);
+                    for it in &browse {
+                        let hay = format!("{} {}", it.title, it.sub).to_lowercase();
+                        if words.iter().all(|w| hay.contains(w.as_str())) {
+                            out.push(it.clone());
+                        }
+                    }
+                    // Then search transcript lines.
                     let mut hits = vec![];
-                    for r in recs.iter().rev() {
+                    for r in &st.recordings {
+                        if !filter.matches_rec(r) {
+                            continue;
+                        }
                         let Some(p) = r.transcript_path.clone() else {
                             continue;
                         };
@@ -938,14 +1038,16 @@ impl Board {
                         for (n, line) in lamps::transcript_hits(&text, &words, 5) {
                             hits.push((r.clone(), n, line));
                         }
-                        if hits.len() >= max {
+                        if hits.len() + out.len() >= max {
                             break;
                         }
                     }
-                    if hits.is_empty() {
-                        vec![say("No transcript line has all of those words", "")]
+                    out.extend(rows::transcripts(&hits, &agenda));
+                    out.truncate(max);
+                    if out.is_empty() {
+                        vec![say("No meetings or transcript lines match", "")]
                     } else {
-                        rows::transcripts(&hits, &cfg)
+                        out
                     }
                 }
             };
@@ -981,6 +1083,11 @@ impl Board {
                     let open_cards: Vec<Card> =
                         d.cards.iter().filter(|c| c.open()).cloned().collect();
                     pool.extend(rows::repos(&d.repos, &d.yard, &open_cards, &cfg));
+                    if let Some(docs) = &d.docs
+                        && !q.text.is_empty()
+                    {
+                        pool.extend(rows::doc_mixed(docs, &cfg, now));
+                    }
                     pool.extend(rows::verbs(&self.verbs(&d, &cfg, now), &ctx));
                     pool.extend(power::items(&self.power(&d, &cfg)));
                     if !q.text.is_empty() {
@@ -1155,10 +1262,48 @@ impl Board {
                 }
             }
             Mode::Yard => ranked(rows::yard_tasks(&d.yard, None, &ctx), &q.text, true),
-            Mode::Notes => match &d.notes {
+            Mode::Notes => match &d.docs {
+                Some(docs) => {
+                    let folder = self.note_folder.borrow().clone();
+                    let hits = docs::search(docs, folder.as_deref(), &q.text, now, max);
+                    *self.shown_doc_hits.borrow_mut() = hits.clone();
+                    if hits.is_empty() {
+                        vec![say(
+                            "No notes match",
+                            "Try fewer words, pick All above, or use ++ to capture a new note",
+                        )]
+                    } else {
+                        rows::docs(docs, &hits, &cfg, now)
+                    }
+                }
+                None => vec![say("Reading notes…", "")],
+            },
+            Mode::Capture => match &d.docs {
+                Some(docs) => {
+                    let plan = capture::parse(&q.text, docs, &cfg.notes, now);
+                    let related: Vec<&Doc> = plan
+                        .as_ref()
+                        .map(|p| {
+                            capture::related_docs(&p.body, &p.target, docs, 3)
+                                .into_iter()
+                                .filter_map(|i| docs.get(i))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    *self.cur_capture.borrow_mut() = plan.clone();
+                    rows::capture(plan.as_ref(), &related, &cfg, now)
+                }
+                None => {
+                    let empty: Vec<Doc> = vec![];
+                    let plan = capture::parse(&q.text, &empty, &cfg.notes, now);
+                    *self.cur_capture.borrow_mut() = plan.clone();
+                    rows::capture(plan.as_ref(), &[], &cfg, now)
+                }
+            },
+            Mode::Notifs => match &d.notifs {
                 Some(Ok(notes)) => {
-                    let nq = NoteQuery::parse(&q.text);
-                    let hits: Vec<Note> = notes
+                    let nq = NotifQuery::parse(&q.text);
+                    let hits: Vec<Notif> = notes
                         .iter()
                         .filter(|n| nq.matches(n))
                         .take(max)
@@ -1170,12 +1315,16 @@ impl Board {
                             "!2d shows two days; words must all match",
                         )]
                     } else {
-                        rows::notes(&hits, &ctx)
+                        rows::notifs(&hits, &ctx)
                     }
                 }
                 Some(Err(e)) => vec![say("Telegraph did not answer", e)],
                 None => vec![say("Asking Telegraph…", "")],
             },
+            Mode::MarkNote => {
+                let live = d.logbook.as_ref().and_then(|s| s.meeting.as_ref());
+                rows::mark_note(&q.text, live)
+            }
             Mode::Add => {
                 let projects: Vec<String> = {
                     let mut p: Vec<String> =
@@ -1312,6 +1461,8 @@ impl Board {
             telegraph: cfg.lamps.telegraph && have("telegraph"),
             switchyard: cfg.lamps.switchyard && have("yard"),
             lamproom: have("lamproom"),
+            logbook: cfg.lamps.logbook && have("logbook"),
+            logbook_status: d.logbook.as_ref(),
             paused: d
                 .state
                 .as_ref()
@@ -1326,15 +1477,41 @@ impl Board {
         let hidden = self.open.borrow().hidden;
         if hidden {
             for it in items.iter_mut().filter(|i| i.private) {
-                it.title = HIDDEN.into();
-                it.sub = rows::capitalize(it.source.tag());
+                let is_live = it.id.starts_with("live:");
+                it.title = if is_live {
+                    "A meeting (recording)".into()
+                } else {
+                    HIDDEN.into()
+                };
+                it.sub = if is_live {
+                    "On air".into()
+                } else {
+                    rows::capitalize(it.source.tag())
+                };
                 let glyph = match (it.source, &it.icon) {
                     (Source::Clip, Icon::Image(_)) => "Im",
                     (Source::Clip, _) => "Tx",
+                    (Source::Doc, _) => "Md",
+                    (Source::Transcript, _) if is_live => "REC",
+                    (Source::Transcript, _) => "Lb",
                     _ => "··",
                 };
-                it.icon = Icon::Text(glyph.into(), Tone::Dim);
+                it.icon = Icon::Text(glyph.into(), if is_live { Tone::Stop } else { Tone::Dim });
                 it.keys.clear();
+                if let Some(sec) = &it.section {
+                    it.section = Some(match it.source {
+                        Source::Doc => {
+                            if sec.to_lowercase().contains("redirect") {
+                                "Related".into()
+                            } else {
+                                "Notes".into()
+                            }
+                        }
+                        Source::Transcript if is_live => "Live now".into(),
+                        Source::Transcript => "Recordings".into(),
+                        _ => "Private".into(),
+                    });
+                }
             }
         }
         let n = items.len();
@@ -1357,6 +1534,14 @@ impl Board {
         };
         self.chip.set_visible(chip.is_some());
         self.chip.set_text(chip.as_deref().unwrap_or(""));
+        for cls in ["go", "stop", "caution"] {
+            self.chip.remove_css_class(cls);
+        }
+        match mode {
+            Mode::Capture => self.chip.add_css_class("go"),
+            Mode::Transcripts | Mode::MarkNote => self.chip.add_css_class("stop"),
+            _ => {}
+        }
         self.count_label.set_text(&match n {
             0 => String::new(),
             1 => "1 item".to_string(),
@@ -1378,12 +1563,15 @@ impl Board {
             .state
             .as_ref()
             .map_or(Verdict::Clear, |s| s.share);
-        let banner = match (hidden, share) {
-            (true, Verdict::Sharing) => {
-                Some("The screen is shared: clipboard, windows and notifications are blurred")
-            }
-            (true, _) => Some(
-                "Checking for a screen share: clipboard, windows and notifications are blurred",
+        let banner = match (hidden, share, mode) {
+            (true, _, Mode::Capture | Mode::MarkNote) => Some(
+                "Screen is shared: typed input bar text is visible; target file context and related items are locked",
+            ),
+            (true, Verdict::Sharing, _) => Some(
+                "The screen is shared: clipboard, windows, notifications, notes and transcripts are blurred",
+            ),
+            (true, _, _) => Some(
+                "Checking for a screen share: clipboard, windows, notifications, notes and transcripts are blurred",
             ),
             _ => None,
         };
@@ -1406,10 +1594,13 @@ impl Board {
                 Mode::All
                     | Mode::Clip
                     | Mode::Files
+                    | Mode::Notes
+                    | Mode::Capture
                     | Mode::Windows
                     | Mode::Symbols
-                    | Mode::Notes
+                    | Mode::Notifs
                     | Mode::Transcripts
+                    | Mode::MarkNote
             );
         self.preview.widget().set_visible(show_preview);
         // Tiles need no box to type in: what is typed shows over them. The
@@ -1469,7 +1660,7 @@ impl Board {
             if items.is_empty() {
                 let l = label(
                     if mode == Mode::All && self.entry.text().is_empty() {
-                        "Type to search apps, binds, tasks and files. : clipboard  / files  . symbols  $ windows"
+                        "Type to search apps, binds, tasks, notes and files. ; notes  ++ capture  ? logbook  : clip  / files"
                     } else {
                         "Nothing matches"
                     },
@@ -1490,13 +1681,21 @@ impl Board {
     fn render_rail(self: &Rc<Self>, active: Mode) {
         clear(&self.rail);
         let yard_failed = self.data.borrow().yard.iter().any(YardTask::failed);
-        const TABS: [(Mode, &str, &str); 7] = [
+        let lb_live = self
+            .data
+            .borrow()
+            .logbook
+            .as_ref()
+            .is_some_and(|s| s.meeting.is_some() || s.screen.is_some());
+        const TABS: [(Mode, &str, &str); 9] = [
             (Mode::All, "All", ""),
             (Mode::Power, "Power", ""),
-            (Mode::Clip, "Clipboard", ":"),
+            (Mode::Clip, "Clip", ":"),
             (Mode::Files, "Files", "/"),
-            (Mode::Windows, "Windows", "$"),
-            (Mode::Symbols, "Symbols", "."),
+            (Mode::Notes, "Notes", ";"),
+            (Mode::Transcripts, "Logbook", "?"),
+            (Mode::Windows, "Win", "$"),
+            (Mode::Symbols, "Sym", "."),
             (Mode::Yard, "Yard", "#"),
         ];
         for (m, name, pfx) in TABS {
@@ -1504,11 +1703,14 @@ impl Board {
             btn.set_focusable(false);
             btn.set_focus_on_click(false);
             btn.add_css_class("rtab");
-            if m == active {
+            if m == active
+                || (m == Mode::Notes && active == Mode::Capture)
+                || (m == Mode::Transcripts && active == Mode::MarkNote)
+            {
                 btn.add_css_class("active");
             }
             let inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
-            if m == Mode::Yard && yard_failed {
+            if (m == Mode::Yard && yard_failed) || (m == Mode::Transcripts && lb_live) {
                 inner.append(&label("●", &["ralert"]));
             }
             inner.append(&label(name, &[]));
@@ -1589,6 +1791,85 @@ impl Board {
                     b.connect_clicked(move |_| {
                         if let Some(d) = w.upgrade() {
                             d.sym_group.set(g);
+                            d.selected.set(0);
+                            d.render();
+                        }
+                    });
+                    self.subbar.append(&b);
+                }
+                self.subbar.set_visible(true);
+            }
+            Mode::Notes => {
+                if self.open.borrow().hidden && self.cfg.borrow().notes.private {
+                    self.subbar.set_visible(false);
+                    return;
+                }
+                let docs = self.data.borrow().docs.clone();
+                let cur = self.note_folder.borrow().clone();
+                let total = docs.as_ref().map_or(0, |v| v.len());
+                let all_btn = gtk::Button::with_label(&format!("All ({total})"));
+                all_btn.set_focusable(false);
+                all_btn.set_focus_on_click(false);
+                all_btn.add_css_class("pill");
+                if cur.is_none() {
+                    all_btn.add_css_class("active");
+                }
+                let w = Rc::downgrade(self);
+                all_btn.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        *d.note_folder.borrow_mut() = None;
+                        d.selected.set(0);
+                        d.render();
+                    }
+                });
+                self.subbar.append(&all_btn);
+                if let Some(docs) = docs {
+                    for (folder, count) in docs::folders(&docs).into_iter().take(6) {
+                        let b = gtk::Button::with_label(&format!("{folder} ({count})"));
+                        b.set_focusable(false);
+                        b.set_focus_on_click(false);
+                        b.add_css_class("pill");
+                        if cur.as_deref() == Some(folder.as_str()) {
+                            b.add_css_class("active");
+                        }
+                        let w = Rc::downgrade(self);
+                        let fc = folder.clone();
+                        b.connect_clicked(move |_| {
+                            if let Some(d) = w.upgrade() {
+                                *d.note_folder.borrow_mut() = Some(fc.clone());
+                                d.selected.set(0);
+                                d.render();
+                            }
+                        });
+                        self.subbar.append(&b);
+                    }
+                }
+                self.subbar.set_visible(true);
+            }
+            Mode::Transcripts => {
+                let lb = self.data.borrow().logbook.clone();
+                let cur = self.logbook_filter.get();
+                for f in LogbookFilter::ALL {
+                    let count = lb.as_ref().map_or(0, |st| {
+                        let live = usize::from(
+                            st.meeting.is_some()
+                                && matches!(f, LogbookFilter::All | LogbookFilter::Live)
+                                || (f == LogbookFilter::Marks
+                                    && st.meeting.as_ref().is_some_and(|m| !m.marks.is_empty())),
+                        );
+                        live + st.recordings.iter().filter(|r| f.matches_rec(r)).count()
+                    });
+                    let b = gtk::Button::with_label(&format!("{} ({count})", f.label()));
+                    b.set_focusable(false);
+                    b.set_focus_on_click(false);
+                    b.add_css_class("pill");
+                    if f == cur {
+                        b.add_css_class("active");
+                    }
+                    let w = Rc::downgrade(self);
+                    b.connect_clicked(move |_| {
+                        if let Some(d) = w.upgrade() {
+                            d.logbook_filter.set(f);
                             d.selected.set(0);
                             d.render();
                         }
@@ -1709,25 +1990,79 @@ impl Board {
             .as_ref()
             .and_then(|it| it.id.strip_prefix("card:"))
             .and_then(|id| data.cards.iter().find(|c| c.uuid == id));
-        let note = item
+        let notif = item
             .as_ref()
-            .and_then(|it| it.id.strip_prefix("note:"))
+            .and_then(|it| it.id.strip_prefix("notif:"))
             .and_then(|id| id.parse::<i64>().ok())
             .and_then(|id| {
-                data.notes
+                data.notifs
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .and_then(|v| v.iter().find(|n| n.id == id))
             });
+        let doc_hit = if mode == Mode::Notes {
+            self.shown_doc_hits.borrow().get(sel).cloned()
+        } else {
+            None
+        };
+        let doc = item
+            .as_ref()
+            .filter(|it| it.source == Source::Doc)
+            .and_then(|it| {
+                it.id
+                    .strip_prefix("doc:")
+                    .or_else(|| it.id.strip_prefix("capture:rel:"))
+            })
+            .and_then(|id| {
+                let path_part = id.split(':').next().unwrap_or(id);
+                data.docs
+                    .as_ref()
+                    .and_then(|v| v.iter().find(|d| d.path.to_string_lossy() == path_part))
+            });
+        let doc_line = doc_hit.as_ref().and_then(|h| h.matched_line);
+        let cur_query = self.cur_query.borrow().clone();
+        let capture_plan = self.cur_capture.borrow().clone();
+        let is_live_recording = item.as_ref().is_some_and(|it| it.id.starts_with("live:"));
+        let recording = item
+            .as_ref()
+            .and_then(|it| {
+                it.id.strip_prefix("rec:").or_else(|| {
+                    it.id.strip_prefix("transcript:").and_then(|rest| {
+                        let (p, _) = rest.rsplit_once(':')?;
+                        PathBuf::from(p).parent().map(|_| p)
+                    })
+                })
+            })
+            .and_then(|p| {
+                data.logbook.as_ref().and_then(|st| {
+                    st.recordings
+                        .iter()
+                        .find(|r| r.path == p || r.transcript_path.as_deref() == Some(p))
+                })
+            });
+        let recording_title = recording.map(|r| lamps::resolve_meeting_title(r, &data.agenda));
+        let recording_marks = recording
+            .map(|r| lamps::read_meeting_marks(&PathBuf::from(&r.path)))
+            .unwrap_or_default();
+        let hidden = self.open.borrow().hidden;
+        let recording_brief = (!hidden)
+            .then(|| recording.and_then(|r| r.brief_path.as_deref()))
+            .flatten()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        let recording_transcript = (!hidden)
+            .then(|| recording.and_then(|r| r.transcript_path.as_deref()))
+            .flatten()
+            .and_then(|p| std::fs::read_to_string(p).ok());
         let empty_home = mode == Mode::All
             && self.open.borrow().acts_of.is_none()
             && self.entry.text().trim().is_empty()
             && self.open.borrow().base == Mode::All;
         let ctx = PreviewCtx {
             item: item.as_ref(),
-            hidden: self.open.borrow().hidden,
+            hidden,
             empty_home,
             now: time::now(),
+            query: &cur_query,
             clip_entry,
             yard_task,
             yard_summary: data.summary.as_ref(),
@@ -1736,7 +2071,17 @@ impl Board {
             repo_failed,
             repo_cards,
             card,
-            note,
+            notif,
+            doc,
+            doc_line,
+            capture_plan: capture_plan.as_ref(),
+            logbook_status: data.logbook.as_ref(),
+            recording,
+            recording_title: recording_title.as_deref(),
+            recording_brief: recording_brief.as_deref(),
+            recording_marks: &recording_marks,
+            recording_transcript: recording_transcript.as_deref(),
+            is_live_recording,
             workspace: self.here.borrow().workspace,
         };
         let w2 = Rc::downgrade(self);
@@ -1917,6 +2262,24 @@ impl Board {
                 "frost",
             ));
         }
+        if let Some(m) = d.logbook.as_ref().and_then(|s| s.meeting.as_ref()) {
+            let elapsed = time::clock_hms((now - m.started).max(0.0));
+            let title = if hidden {
+                "A meeting".to_string()
+            } else {
+                m.title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("On air · meeting")
+                    .to_string()
+            };
+            tiles.push((
+                "LOGBOOK".into(),
+                title,
+                format!("{elapsed} · F4 opens"),
+                "stop",
+            ));
+        }
         if let Some(p) = d.tannoy.as_ref().and_then(Tannoy::player) {
             let t = if hidden || d.tannoy.as_ref().is_some_and(|t| t.hidden) {
                 p.name.clone()
@@ -1971,6 +2334,7 @@ impl Board {
             },
             "SWITCHYARD" => Action::spawn(&[prog("yard"), "toggle".into(), "--center".into()]),
             "TANNOY" => Action::spawn(&[prog("tannoy"), "play-pause".into()]),
+            "LOGBOOK" => Action::Mode(Mode::Transcripts),
             _ => return,
         };
         let it = Item::new(format!("card:{which}"), Source::Verb, which);
@@ -1992,8 +2356,8 @@ impl Board {
             }
             v
         };
-        // F1 is the meeting, F2 Switchyard and F3 Tannoy, wherever they sit.
-        let want = ["TIMETABLE", "SWITCHYARD", "TANNOY"][n];
+        // F1 is the meeting, F2 Switchyard, F3 Tannoy and F4 Logbook.
+        let want = ["TIMETABLE", "SWITCHYARD", "TANNOY", "LOGBOOK"][n];
         if self.cards.is_visible() && heads.iter().any(|h| h == want) {
             self.card(want);
         }
@@ -2076,12 +2440,16 @@ impl Board {
             );
             tag.set_valign(gtk::Align::Center);
             row.append(&tag);
-        } else if !it.meta.is_empty() {
+        } else if !veiled && !it.meta.is_empty() {
             let mut classes = vec!["meta"];
             if let Some(t) = it.meta_tone {
                 classes.push(t.class());
             }
             let m = label(&it.meta, &classes);
+            m.set_valign(gtk::Align::Center);
+            row.append(&m);
+        } else if veiled && it.id.starts_with("live:") && !it.meta.is_empty() {
+            let m = label(&it.meta, &["meta", "stop"]);
             m.set_valign(gtk::Align::Center);
             row.append(&m);
         }
@@ -2431,11 +2799,12 @@ impl Board {
                 self.activate(k, repeat);
                 stop
             }
-            K::F1 | K::F2 | K::F3 => {
+            K::F1 | K::F2 | K::F3 | K::F4 => {
                 self.function_key(match key {
                     K::F1 => 0,
                     K::F2 => 1,
-                    _ => 2,
+                    K::F3 => 2,
+                    _ => 3,
                 });
                 stop
             }
@@ -2506,6 +2875,9 @@ impl Board {
         self.scroller.vadjustment().set_value(0.0);
         if mode == Mode::Yard {
             self.keep_yard_fresh();
+        }
+        if matches!(mode, Mode::Transcripts | Mode::MarkNote | Mode::All) {
+            self.keep_logbook_fresh();
         }
         // After a click on a row, typing still searches.
         self.entry.grab_focus_without_selecting();
@@ -2601,7 +2973,7 @@ impl Board {
         let cfg = self.cfg.borrow().clone();
         let remember = !matches!(
             it.source,
-            Source::Line | Source::Calc | Source::Web | Source::Run
+            Source::Line | Source::Calc | Source::Web | Source::Run | Source::Capture
         ) && !it.id.ends_with(":empty")
             && !matches!(
                 action,
@@ -2717,6 +3089,65 @@ impl Board {
             Action::Mode(m) => {
                 self.enter(m);
                 Ok(())
+            }
+            Action::OpenEditor {
+                path,
+                line,
+                workspace,
+            } => act::open_editor(&cfg, &self.here.borrow().windows, &path, line, workspace),
+            Action::SendAgent { text } => {
+                paste = act::is_agent_window(&cfg, &self.here.borrow().class);
+                act::copy(text.as_bytes(), None)
+            }
+            Action::CaptureNote {
+                target,
+                heading,
+                formatted_line,
+                create,
+                open_after,
+                copy_after,
+            } => match capture::apply(&target, heading.as_deref(), &formatted_line, create) {
+                Ok(line_no) => {
+                    self.data.borrow_mut().asked.remove("docs");
+                    if copy_after {
+                        let _ = act::copy(formatted_line.as_bytes(), None);
+                    }
+                    if open_after {
+                        let _ = act::open_editor(
+                            &cfg,
+                            &self.here.borrow().windows,
+                            &target,
+                            Some(line_no),
+                            Some(5),
+                        );
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(format!("capture: {e}")),
+            },
+            Action::SaveMeetingNote {
+                recording_path: _,
+                title,
+                started,
+                brief_path,
+                transcript_path,
+                marks,
+            } => {
+                let root = paths::expand(&cfg.notes.root);
+                match capture::save_meeting_note(
+                    &root,
+                    &title,
+                    started,
+                    brief_path.as_deref(),
+                    transcript_path.as_deref(),
+                    &marks,
+                ) {
+                    Ok(dest) => {
+                        self.data.borrow_mut().asked.remove("docs");
+                        act::open_editor(&cfg, &self.here.borrow().windows, &dest, None, Some(5))
+                    }
+                    Err(e) => Err(format!("save meeting note: {e}")),
+                }
             }
             Action::Again { then, .. } => {
                 self.run(it, *then);

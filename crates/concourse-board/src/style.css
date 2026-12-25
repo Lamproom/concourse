@@ -46,6 +46,9 @@
   font-weight: bold;
   letter-spacing: 1.4px;
 }
+.concourse .query .chip.go { background: @ba_go; }
+.concourse .query .chip.stop { background: @ba_stop; }
+.concourse .query .chip.caution { background: @ba_caution; }
 .concourse .query .qcount {
   color: @ba_dim;
   font-size: 13px;
@@ -202,6 +205,13 @@
   color: @ba_caution;
   background: alpha(@ba_caution, 0.12);
   border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 5px;
+  padding: 1px 7px;
+}
+.concourse .rows .row .meta.stop {
+  color: @ba_stop;
+  background: alpha(@ba_stop, 0.14);
+  border: 1px solid alpha(@ba_stop, 0.50);
   border-radius: 5px;
   padding: 1px 7px;
 }
@@ -412,6 +422,129 @@
   font-size: 13px;
   font-weight: bold;
   color: @ba_fg;
+}
+
+/* ---- notes markdown, capture diff, and logbook tabs ---- */
+.concourse .preview button.hchip {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 5px;
+  padding: 2px 7px;
+  min-height: 0;
+  font-size: 11px;
+  color: @ba_dim;
+  box-shadow: none;
+}
+.concourse .preview button.hchip:hover {
+  color: @ba_fg;
+  border-color: @ba_dim;
+}
+.concourse .preview button.hchip.active {
+  color: @ba_accent;
+  border-color: alpha(@ba_accent, 0.6);
+  background: alpha(@ba_accent, 0.12);
+}
+.concourse .preview .md-h {
+  font-size: 14px;
+  font-weight: bold;
+  color: @ba_accent;
+}
+.concourse .preview .md-hit {
+  background: alpha(@ba_accent, 0.11);
+  border-left: 2px solid @ba_accent;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+.concourse .preview .md-quote {
+  color: @ba_dim;
+  border-left: 2px solid @ba_border;
+  padding-left: 8px;
+}
+.concourse .preview .md-code {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  color: @ba_caution;
+}
+.concourse .preview .md-tag {
+  font-size: 11px;
+  color: @ba_violet;
+  background: alpha(@ba_violet, 0.12);
+  border: 1px solid alpha(@ba_violet, 0.42);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.concourse .preview .sec-chip {
+  font-size: 11px;
+  font-weight: bold;
+  color: @ba_caution;
+  background: alpha(@ba_caution, 0.12);
+  border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+.concourse .preview .diff-line {
+  font-size: 12.5px;
+  color: @ba_dim;
+}
+.concourse .preview .diff-head {
+  font-size: 12.5px;
+  color: @ba_accent;
+  background: alpha(@ba_accent, 0.10);
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+.concourse .preview .diff-add {
+  font-size: 13px;
+  font-weight: bold;
+  color: @ba_bright;
+  background: alpha(@ba_go, 0.15);
+  border-left: 3px solid @ba_go;
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+.concourse .preview button.ptab {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 3px 10px;
+  min-height: 0;
+  font-size: 12px;
+  font-weight: bold;
+  color: @ba_dim;
+  box-shadow: none;
+}
+.concourse .preview button.ptab:hover { color: @ba_fg; }
+.concourse .preview button.ptab.active {
+  background: @ba_tile_hover;
+  border-color: @ba_accent;
+  color: @ba_bright;
+}
+.concourse .preview .mark-row {
+  background: alpha(@ba_accent, 0.06);
+  border: 1px solid alpha(@ba_border, 0.7);
+  border-radius: 7px;
+  padding: 5px 8px;
+}
+.concourse .preview .mchip {
+  font-size: 11px;
+  font-weight: bold;
+  color: @ba_accent;
+  background: @ba_well;
+  border: 1px solid alpha(@ba_accent, 0.45);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+.concourse .preview .mkind {
+  font-size: 10.5px;
+  font-weight: bold;
+  color: @ba_caution;
+  background: alpha(@ba_caution, 0.12);
+  border: 1px solid alpha(@ba_caution, 0.45);
+  border-radius: 4px;
+  padding: 1px 6px;
 }
 
 /* ---- symbols 8-column grid ---- */
