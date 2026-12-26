@@ -387,25 +387,35 @@ pub fn search(
         let meta_score = ranker.rate(&d.title, &meta_hay);
 
         // Full-body word match: every word appears in title/meta/body.
-        let (body_line, body_heading, body_excerpt, body_hits) = find_body_match(d, &words);
         let full_hay_hit = !words.is_empty()
             && words.iter().all(|w| {
-                d.title.to_lowercase().contains(w)
-                    || meta_hay.to_lowercase().contains(w)
-                    || d.body.to_lowercase().contains(w)
+                contains_lower(&d.title, w)
+                    || contains_lower(&meta_hay, w)
+                    || contains_lower(&d.body, w)
             });
+
+        if meta_score.is_none() && !full_hay_hit {
+            continue;
+        }
+
+        let (body_line, body_heading, body_excerpt, body_hits) =
+            if words.iter().any(|w| contains_lower(&d.body, w)) {
+                find_body_match(d, &words)
+            } else {
+                (None, None, String::new(), 0)
+            };
 
         let score = match (meta_score, full_hay_hit) {
             (Some(ms), true) => ms * 10.0 + body_hits as f64 * 1.5 + fresh + 2.0,
             (Some(ms), false) => ms * 10.0 + fresh,
             (None, true) => 4.0 + body_hits as f64 * 1.5 + fresh,
-            (None, false) => continue,
+            (None, false) => unreachable!(),
         };
 
         let heading_match = d
             .headings
             .iter()
-            .find(|h| words.iter().any(|w| h.text.to_lowercase().contains(w)));
+            .find(|h| words.iter().any(|w| contains_lower(&h.text, w)));
 
         let matched_line = heading_match.map(|h| h.line).or(body_line);
         let matched_heading = heading_match.map(|h| h.text.clone()).or(body_heading);
@@ -431,6 +441,24 @@ pub fn search(
     hits
 }
 
+fn contains_lower(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = hay.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        return hb
+            .windows(nb.len())
+            .any(|w| w[0].to_ascii_lowercase() == first && w[1..].eq_ignore_ascii_case(&nb[1..]));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
 fn find_body_match(d: &Doc, words: &[String]) -> (Option<usize>, Option<String>, String, usize) {
     if words.is_empty() {
         return (None, None, String::new(), 0);
@@ -438,8 +466,10 @@ fn find_body_match(d: &Doc, words: &[String]) -> (Option<usize>, Option<String>,
     let mut best: Option<(usize, usize, String)> = None;
     let mut total_lines = 0usize;
     for (idx, line) in d.body.lines().enumerate() {
-        let lower = line.to_lowercase();
-        let n = words.iter().filter(|w| lower.contains(w.as_str())).count();
+        let n = words
+            .iter()
+            .filter(|w| contains_lower(line, w.as_str()))
+            .count();
         if n > 0 {
             total_lines += 1;
             let trimmed = line.trim();
@@ -464,20 +494,30 @@ fn find_body_match(d: &Doc, words: &[String]) -> (Option<usize>, Option<String>,
 
 /// Formats a note for pasting or sending to an agent.
 pub fn format_for_agent(doc: &Doc, matched_line: Option<usize>, full: bool) -> String {
-    let shown_path = paths::tilde(&doc.path);
+    format_body_for_agent(&doc.path, &doc.body, matched_line, full)
+}
+
+/// Formats raw note text from `path` for pasting or sending to an agent.
+pub fn format_body_for_agent(
+    path: &Path,
+    body: &str,
+    matched_line: Option<usize>,
+    full: bool,
+) -> String {
+    let shown_path = paths::tilde(path);
     let mut header = format!("@{shown_path}");
     if let Some(ln) = matched_line {
         header.push_str(&format!(":{ln}"));
     }
     let excerpt = if full || matched_line.is_none() {
-        let mut s: String = doc.body.lines().take(120).collect::<Vec<_>>().join("\n");
+        let mut s: String = body.lines().take(120).collect::<Vec<_>>().join("\n");
         if s.chars().count() > 6000 {
             s = s.chars().take(6000).collect();
             s.push_str("\n...");
         }
         s
     } else {
-        let lines: Vec<&str> = doc.body.lines().collect();
+        let lines: Vec<&str> = body.lines().collect();
         let target = matched_line.unwrap_or(1).saturating_sub(1);
         let start = target.saturating_sub(4);
         let end = (target + 16).min(lines.len());

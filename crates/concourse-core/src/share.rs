@@ -78,6 +78,26 @@ impl Shares {
         self.last_seen
     }
 
+    /// Next timestamp when `verdict(now)` can change without new events.
+    pub fn next_transition(&self, now: f64) -> Option<f64> {
+        if self.running.values().any(|n| *n > 0) {
+            return None;
+        }
+        if let Some(stop) = self.last_stop {
+            let grace_end = stop + GRACE_SECS;
+            if now < grace_end {
+                return Some(grace_end);
+            }
+        }
+        if let Some(seen) = self.last_seen {
+            let recent_end = seen + RECENT_SECS;
+            if now < recent_end {
+                return Some(recent_end);
+            }
+        }
+        None
+    }
+
     /// Takes over from a daemon that restarted without knowing what came
     /// before: probe for the next few hours.
     pub fn unsure(now: f64) -> Shares {
@@ -128,10 +148,14 @@ mod tests {
         assert!(s.feed("screencast>>1,0", 10.0));
         assert!(!s.feed("activewindow>>kitty,x", 10.0));
         assert_eq!(s.verdict(11.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(11.0), None);
         s.feed("screencast>>0,0", 20.0);
         assert_eq!(s.verdict(21.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(21.0), Some(20.0 + GRACE_SECS));
         assert_eq!(s.verdict(30.0), Verdict::Probe);
+        assert_eq!(s.next_transition(30.0), Some(20.0 + RECENT_SECS));
         assert_eq!(s.verdict(20.0 + RECENT_SECS + 1.0), Verdict::Clear);
+        assert_eq!(s.next_transition(20.0 + RECENT_SECS + 1.0), None);
     }
 
     #[test]

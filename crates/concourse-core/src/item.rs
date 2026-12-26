@@ -212,6 +212,18 @@ pub enum Action {
     },
     /// Copy text and paste into the focused agent/terminal window when appropriate.
     SendAgent { text: String },
+    /// Read and format a note for an agent only when activated.
+    DocForAgent {
+        path: PathBuf,
+        line: Option<usize>,
+        send: bool,
+    },
+    /// Read and format a Logbook meeting summary or transcript only when activated.
+    MeetingCopy {
+        recording: crate::lamps::Recording,
+        title: String,
+        transcript_only: bool,
+    },
     /// Atomically append or create a note in `~/Sites/notes`.
     CaptureNote {
         target: PathBuf,

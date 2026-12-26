@@ -54,6 +54,13 @@ pub struct Files {
     pub fresh: u64,
     /// Rebuild it this often in the background, in minutes (0: never).
     pub every: u64,
+    /// Stay on each root's filesystem (skips mounted network shares).
+    #[serde(default = "default_true")]
+    pub one_file_system: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -185,7 +192,8 @@ impl Default for Files {
             .map(String::from)
             .to_vec(),
             fresh: 60,
-            every: 10,
+            every: 60,
+            one_file_system: true,
         }
     }
 }

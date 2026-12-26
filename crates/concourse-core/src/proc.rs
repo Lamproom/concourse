@@ -5,7 +5,7 @@ use crate::paths;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// `prog` ready to start, found where [`paths::program`] looks: a session's
@@ -65,23 +65,87 @@ pub fn output(argv: &[&str], limit: Duration) -> Result<String, String> {
         let _ = err.read_to_string(&mut s);
         s
     });
+    match wait_with_timeout(&mut child, limit) {
+        Ok(Some(status)) => {
+            let s = reader.join().unwrap_or_default();
+            let e = err_reader.join().unwrap_or_default();
+            if status.success() {
+                Ok(s)
+            } else {
+                Err(e.trim().to_string())
+            }
+        }
+        Ok(None) => Err(format!("{prog} took longer than {} s", limit.as_secs())),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("{prog}: {e}"))
+        }
+    }
+}
+
+fn wait_with_timeout(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(target_os = "linux")]
+    {
+        struct Fd(libc::c_int);
+        impl Drop for Fd {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is an owned file descriptor returned by pidfd_open.
+                unsafe { libc::close(self.0) };
+            }
+        }
+        // SAFETY: `child` has not been waited yet, so `child.id()` names a live or zombie child.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
+        if raw >= 0 {
+            let pidfd = Fd(raw as libc::c_int);
+            let deadline = Instant::now() + limit;
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let mut timeout_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
+                if timeout_ms == 0 && !rem.is_zero() {
+                    timeout_ms = 1;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: pidfd.0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid stack pointer to one pollfd struct.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc > 0 {
+                    return child.wait().map(Some);
+                }
+                if rc == 0 {
+                    // SAFETY: `pidfd` pins the exact child process, avoiding PID reuse races.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_pidfd_send_signal,
+                            pidfd.0,
+                            libc::SIGKILL,
+                            std::ptr::null::<libc::c_void>(),
+                            0,
+                        );
+                    }
+                    let _ = child.wait();
+                    return Ok(None);
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+    }
     let start = Instant::now();
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let s = reader.join().unwrap_or_default();
-                let e = err_reader.join().unwrap_or_default();
-                return if status.success() {
-                    Ok(s)
-                } else {
-                    Err(e.trim().to_string())
-                };
-            }
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{prog} took longer than {} s", limit.as_secs()));
+                return Ok(None);
             }
         }
     }

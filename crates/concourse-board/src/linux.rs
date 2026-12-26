@@ -67,8 +67,10 @@ pub fn main() -> glib::ExitCode {
             eprintln!("concourse-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        let drawers = boot::join_drawers("concourse", &tx, || Msg::OtherDrawerOpened);
         let board = Board::new(app, tx.clone(), shoot.is_some());
+        let drawers = boot::join_drawers_when("concourse", board.drawer().open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
         if let Some(out) = shoot.clone() {
             board.shoot(out, mode, &query);
         }

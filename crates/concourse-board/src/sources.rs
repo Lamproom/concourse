@@ -2,9 +2,10 @@
 //! own thread and arrives as a [`Part`]; the box keeps the last of each, so
 //! an open shows what it had at once and updates as fresher parts arrive.
 
+use concourse_core::clip::{Entry as ClipEntry, Kind as ClipKind, Store as ClipStore};
 use concourse_core::config::Config;
 use concourse_core::docs::{self, Doc};
-use concourse_core::files::Indexed;
+use concourse_core::files::FileIndex;
 use concourse_core::hypr::{self, Client, RawBind};
 use concourse_core::item::Item;
 use concourse_core::lamps::{
@@ -15,12 +16,21 @@ use concourse_core::protocol::{Request, State};
 use concourse_core::repos::Repo;
 use concourse_core::symbols::Symbol;
 use concourse_core::{desktop, files, paths, proc, repos, rows};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How long a lamp's CLI may take before the box goes on without it.
 const LIMIT: Duration = Duration::from_secs(4);
+/// Maximum bytes read per text clipboard blob for in-memory search.
+pub const CLIP_SEARCH_BYTES: usize = 64 * 1024;
+
+pub struct ClipCache {
+    pub mtime: Option<SystemTime>,
+    pub entries: Vec<ClipEntry>,
+    pub excerpts: HashMap<String, String>,
+}
 
 pub enum Part {
     Apps(Vec<Item>),
@@ -33,7 +43,8 @@ pub enum Part {
     Tannoy(Option<Tannoy>),
     Tablet(Option<Tablet>),
     Layover(power::Layover),
-    Files(Arc<Vec<Indexed>>),
+    Files(Arc<FileIndex>),
+    Clips(ClipCache),
     Docs(Arc<Vec<Doc>>),
     Symbols(Arc<Vec<Symbol>>),
     Notifs(Result<Vec<Notif>, String>),
@@ -125,19 +136,27 @@ pub fn binds() -> Part {
 }
 
 pub fn yard() -> Vec<Part> {
-    let mut out = vec![];
-    // One task in a shape this does not know is skipped, not the list.
-    if let Some(v) = json::<Vec<serde_json::Value>>("yard", &["ls", "--json"]) {
-        let tasks: Vec<YardTask> = v
-            .into_iter()
-            .filter_map(|t| serde_json::from_value(t).ok())
-            .collect();
-        out.push(Part::Yard(tasks));
-    }
-    if let Some(s) = json::<YardSummary>("yard", &["summary"]) {
-        out.push(Part::Summary(s));
-    }
-    out
+    std::thread::scope(|s| {
+        let ls_h = s.spawn(|| {
+            // One task in a shape this does not know is skipped, not the list.
+            json::<Vec<serde_json::Value>>("yard", &["ls", "--json"]).map(|v| {
+                let tasks: Vec<YardTask> = v
+                    .into_iter()
+                    .filter_map(|t| serde_json::from_value(t).ok())
+                    .collect();
+                Part::Yard(tasks)
+            })
+        });
+        let sum_h = s.spawn(|| json::<YardSummary>("yard", &["summary"]).map(Part::Summary));
+        let mut out = vec![];
+        if let Ok(Some(p)) = ls_h.join() {
+            out.push(p);
+        }
+        if let Ok(Some(p)) = sum_h.join() {
+            out.push(p);
+        }
+        out
+    })
 }
 
 pub fn cards() -> Option<Part> {
@@ -172,6 +191,28 @@ pub fn layover() -> Part {
 
 pub fn files() -> Part {
     Part::Files(Arc::new(files::read_index(&paths::files_index())))
+}
+
+pub fn clips_if_changed(prev_mtime: Option<SystemTime>, force: bool) -> Option<Part> {
+    let store = ClipStore::new(paths::clip_dir());
+    let mtime = store.index_mtime();
+    if !force && mtime == prev_mtime {
+        return None;
+    }
+    let entries = store.list(concourse_core::time::now());
+    let mut excerpts = HashMap::new();
+    for e in &entries {
+        if e.kind == ClipKind::Text
+            && let Some(t) = store.excerpt(e, CLIP_SEARCH_BYTES)
+        {
+            excerpts.insert(e.hash.clone(), t);
+        }
+    }
+    Some(Part::Clips(ClipCache {
+        mtime,
+        entries,
+        excerpts,
+    }))
 }
 
 pub fn docs(cfg: &Config) -> Part {

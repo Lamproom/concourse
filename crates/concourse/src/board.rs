@@ -20,8 +20,14 @@ pub fn connect_or_start() -> Result<UnixStream, String> {
     let board = paths::sibling("concourse-board");
     concourse_core::proc::detach(&[board.display().to_string()], None)
         .map_err(|e| format!("{}: {e}", board.display()))?;
-    for _ in 0..100 {
-        std::thread::sleep(Duration::from_millis(30));
+    const BACKOFF_MS: [u64; 5] = [2, 4, 8, 15, 20];
+    let mut waited_ms = 0u64;
+    let mut step = 0usize;
+    while waited_ms < 3000 {
+        let ms = BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)];
+        std::thread::sleep(Duration::from_millis(ms));
+        waited_ms += ms;
+        step += 1;
         if let Some(s) = connect() {
             return Ok(s);
         }

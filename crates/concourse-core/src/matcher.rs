@@ -88,10 +88,35 @@ impl Ranker {
 /// ("Voxtype Configuration" for `concourse`) are left out: history must not
 /// lift them over the row that was meant.
 pub fn rank(items: &[Item], query: &str, seen: impl Fn(&Item) -> f64) -> Vec<usize> {
+    rank_iter(items, items.iter().enumerate(), query, seen)
+}
+
+/// Ranks only the subset of `items` named by `indices`, returning matched
+/// indices into `items`, best first.
+pub fn rank_indices(
+    items: &[Item],
+    indices: &[usize],
+    query: &str,
+    seen: impl Fn(&Item) -> f64,
+) -> Vec<usize> {
+    rank_iter(
+        items,
+        indices
+            .iter()
+            .filter_map(|&i| items.get(i).map(|it| (i, it))),
+        query,
+        seen,
+    )
+}
+
+fn rank_iter<'a>(
+    items: &[Item],
+    iter: impl Iterator<Item = (usize, &'a Item)>,
+    query: &str,
+    seen: impl Fn(&Item) -> f64,
+) -> Vec<usize> {
     let mut r = Ranker::new(query);
-    let rated: Vec<(usize, f64)> = items
-        .iter()
-        .enumerate()
+    let rated: Vec<(usize, f64)> = iter
         .filter_map(|(i, it)| r.rate(&it.title, &it.hay).map(|m| (i, m)))
         .collect();
     let best = rated.iter().map(|(_, m)| *m).fold(0.0, f64::max);
@@ -127,25 +152,76 @@ pub fn rank(items: &[Item], query: &str, seen: impl Fn(&Item) -> f64) -> Vec<usi
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
+/// Reusable matcher and pattern buffers for highlighting matched characters
+/// across many rows for a single query.
+pub struct Highlighter {
+    matcher: Matcher,
+    pattern: Pattern,
+    empty: bool,
+    buf: Vec<char>,
+    raw: Vec<u32>,
+}
+
+impl Highlighter {
+    pub fn new(query: &str) -> Highlighter {
+        let q = query.trim();
+        Highlighter {
+            matcher: Matcher::new(Config::DEFAULT),
+            pattern: Pattern::parse(q, CaseMatching::Smart, Normalization::Smart),
+            empty: q.is_empty(),
+            buf: vec![],
+            raw: vec![],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    /// Writes sorted, deduplicated matched character indices into `out`.
+    pub fn indices(&mut self, title: &str, out: &mut Vec<usize>) {
+        out.clear();
+        if self.empty || title.is_empty() {
+            return;
+        }
+        self.raw.clear();
+        if self
+            .pattern
+            .indices(
+                Utf32Str::new(title, &mut self.buf),
+                &mut self.matcher,
+                &mut self.raw,
+            )
+            .is_none()
+        {
+            return;
+        }
+        self.raw.sort_unstable();
+        self.raw.dedup();
+        out.extend(self.raw.iter().map(|&i| i as usize));
+    }
+}
+
+/// Merges sorted, deduplicated character indices into inclusive-exclusive
+/// `(start, end)` runs.
+pub fn merge_runs(indices: &[usize]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for &i in indices {
+        match runs.last_mut() {
+            Some((_, end)) if i == *end => *end = i + 1,
+            Some((_, end)) if i < *end => {}
+            _ => runs.push((i, i + 1)),
+        }
+    }
+    runs
+}
+
 /// Character indexes in `title` matched by `query`, sorted and deduplicated.
 pub fn match_indices(title: &str, query: &str) -> Vec<usize> {
-    let q = query.trim();
-    if q.is_empty() || title.is_empty() {
-        return vec![];
-    }
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let pattern = Pattern::parse(q, CaseMatching::Smart, Normalization::Smart);
-    let mut buf = vec![];
-    let mut raw = vec![];
-    if pattern
-        .indices(Utf32Str::new(title, &mut buf), &mut matcher, &mut raw)
-        .is_none()
-    {
-        return vec![];
-    }
-    raw.sort_unstable();
-    raw.dedup();
-    raw.into_iter().map(|i| i as usize).collect()
+    let mut h = Highlighter::new(query);
+    let mut out = vec![];
+    h.indices(title, &mut out);
+    out
 }
 
 /// A match this good (the query as a word in the title, about) is strong.
@@ -217,6 +293,25 @@ mod tests {
         assert_eq!(match_indices("concourse-board", "conc"), vec![0, 1, 2, 3]);
         assert!(match_indices("concourse", "").is_empty());
         assert!(match_indices("concourse", "zzz").is_empty());
+
+        let mut hl = Highlighter::new("cb");
+        let mut buf = vec![];
+        hl.indices("concourse-board", &mut buf);
+        assert_eq!(buf, match_indices("concourse-board", "cb"));
+        hl.indices("clipboard", &mut buf);
+        assert_eq!(buf, match_indices("clipboard", "cb"));
+        assert_eq!(merge_runs(&[]), vec![]);
+        assert_eq!(
+            merge_runs(&[0, 1, 2, 5, 6, 9]),
+            vec![(0, 3), (5, 7), (9, 10)]
+        );
+        assert_eq!(merge_runs(&[2, 2, 3]), vec![(2, 4)]);
+    }
+
+    #[test]
+    fn rank_indices_filters_without_reindexing() {
+        let items = vec![app("alpha"), app("beta"), app("alphabet")];
+        assert_eq!(rank_indices(&items, &[1, 2], "alp", |_| 0.0), vec![2]);
     }
 
     #[test]

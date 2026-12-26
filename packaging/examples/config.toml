@@ -26,7 +26,9 @@ exclude = ["go/pkg", "Android/Sdk", "Rime/backups", "node_modules", "target", ".
 # Rebuild when file search opens and the index is older than this (seconds).
 fresh = 60
 # And in the background this often (minutes, 0 for never).
-every = 10
+every = 60
+# Stay on each root's filesystem (skips mounted network shares).
+one_file_system = true
 
 [notes]
 # Root folder for Markdown notes (`;` searches, `++` / `;+` captures).

@@ -23,6 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 const MAX_TEXT_CHARS: usize = 4000;
 const MAX_TEXT_LINES: usize = 80;
@@ -67,9 +68,120 @@ pub struct PreviewCtx<'a> {
     pub workspace: i64,
 }
 
+pub struct DecodedThumb {
+    pub width: i32,
+    pub height: i32,
+    pub rowstride: usize,
+    pub has_alpha: bool,
+    pub data: Vec<u8>,
+}
+
+pub fn to_texture(img: DecodedThumb) -> gdk::Texture {
+    let fmt = if img.has_alpha {
+        gdk::MemoryFormat::R8g8b8a8
+    } else {
+        gdk::MemoryFormat::R8g8b8
+    };
+    gdk::MemoryTexture::new(
+        img.width,
+        img.height,
+        fmt,
+        &glib::Bytes::from_owned(img.data),
+        img.rowstride,
+    )
+    .upcast()
+}
+
+pub fn decode_thumb(path: &Path, w: i32, h: i32) -> Option<DecodedThumb> {
+    #[allow(deprecated)]
+    let p = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, w, h, true).ok()?;
+    let has_alpha = p.has_alpha();
+    let expected = if has_alpha { 4 } else { 3 };
+    let width = p.width();
+    let height = p.height();
+    let rowstride = p.rowstride();
+    let min_stride = width.checked_mul(expected)?;
+    if p.bits_per_sample() != 8
+        || p.n_channels() != expected
+        || width <= 0
+        || height <= 0
+        || rowstride < min_stride
+    {
+        return None;
+    }
+    Some(DecodedThumb {
+        width,
+        height,
+        rowstride: rowstride as usize,
+        has_alpha,
+        data: p.read_pixel_bytes().to_vec(),
+    })
+}
+
+struct ThumbReq {
+    path: PathBuf,
+    w: i32,
+    h: i32,
+    epoch: u64,
+    preview: bool,
+}
+
+/// Shared single-thread thumbnail decoder so gdk-pixbuf loaders never race
+/// and PNG decoding never blocks the GTK main thread.
+pub struct ThumbLoader {
+    tx_msg: async_channel::Sender<crate::board::Msg>,
+    worker: RefCell<Option<std::sync::mpsc::Sender<ThumbReq>>>,
+}
+
+impl ThumbLoader {
+    pub fn new(tx_msg: async_channel::Sender<crate::board::Msg>) -> ThumbLoader {
+        ThumbLoader {
+            tx_msg,
+            worker: RefCell::new(None),
+        }
+    }
+
+    pub fn request(&self, path: PathBuf, w: i32, h: i32, epoch: u64, preview: bool) {
+        let mut slot = self.worker.borrow_mut();
+        if slot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<ThumbReq>();
+            let tx_msg = self.tx_msg.clone();
+            std::thread::spawn(move || {
+                while let Ok(req) = rx.recv() {
+                    let img = decode_thumb(&req.path, req.w, req.h);
+                    if tx_msg
+                        .send_blocking(crate::board::Msg::ThumbReady {
+                            epoch: req.epoch,
+                            path: req.path,
+                            preview: req.preview,
+                            img,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            *slot = Some(tx);
+        }
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(ThumbReq {
+                path,
+                w,
+                h,
+                epoch,
+                preview,
+            });
+        }
+    }
+}
+
 pub struct Preview {
     root: gtk::Box,
+    loader: Rc<ThumbLoader>,
+    thumb_gen: Cell<u64>,
     thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
+    pending: RefCell<HashMap<PathBuf, Vec<glib::WeakRef<gtk::Picture>>>>,
     revealed_hash: RefCell<Option<String>>,
     logbook_tab: Cell<LogbookTab>,
     doc_focus: RefCell<Option<(String, usize)>>,
@@ -114,7 +226,7 @@ pub fn color_swatch(r: u8, g: u8, b: u8, width: i32, height: i32, radius: f64) -
 }
 
 impl Preview {
-    pub fn new() -> Preview {
+    pub fn new(loader: Rc<ThumbLoader>) -> Preview {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.add_css_class("preview");
         root.set_size_request(440, -1);
@@ -122,11 +234,37 @@ impl Preview {
         root.set_vexpand(true);
         Preview {
             root,
+            loader,
+            thumb_gen: Cell::new(0),
             thumbs: RefCell::new(HashMap::new()),
+            pending: RefCell::new(HashMap::new()),
             revealed_hash: RefCell::new(None),
             logbook_tab: Cell::new(LogbookTab::Brief),
             doc_focus: RefCell::new(None),
             last_item_id: RefCell::new(String::new()),
+        }
+    }
+
+    pub fn clear_thumbs(&self) {
+        self.thumb_gen.set(self.thumb_gen.get().wrapping_add(1));
+        self.thumbs.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
+    }
+
+    pub fn apply_thumb(&self, epoch: u64, path: PathBuf, img: Option<DecodedThumb>) {
+        if epoch != self.thumb_gen.get() {
+            return;
+        }
+        let tex = img.map(to_texture);
+        self.thumbs.borrow_mut().insert(path.clone(), tex.clone());
+        if let Some(waiters) = self.pending.borrow_mut().remove(&path)
+            && let Some(tex) = tex
+        {
+            for w in waiters {
+                if let Some(pic) = w.upgrade() {
+                    pic.set_paintable(Some(&tex));
+                }
+            }
         }
     }
 
@@ -289,23 +427,12 @@ impl Preview {
                 let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
                 frame.add_css_class("preview-canvas");
                 frame.set_vexpand(true);
-                match self.load_image(&blob, PREVIEW_IMG_W, PREVIEW_IMG_H) {
-                    Some(tex) => {
-                        let pic = gtk::Picture::for_paintable(&tex);
-                        pic.set_content_fit(gtk::ContentFit::Contain);
-                        pic.set_can_shrink(true);
-                        pic.set_hexpand(true);
-                        pic.set_vexpand(true);
-                        frame.append(&pic);
-                    }
-                    None => {
-                        let missing = label("Image blob unavailable", &["pk"]);
-                        missing.set_margin_top(24);
-                        missing.set_margin_bottom(24);
-                        missing.set_halign(gtk::Align::Center);
-                        frame.append(&missing);
-                    }
-                }
+                frame.append(&self.image_widget(
+                    &blob,
+                    PREVIEW_IMG_W,
+                    PREVIEW_IMG_H,
+                    "Image blob unavailable",
+                ));
                 self.root.append(&frame);
                 let dims = e
                     .dims
@@ -505,16 +632,12 @@ impl Preview {
             let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
             frame.add_css_class("preview-canvas");
             frame.set_vexpand(true);
-            if let Some(tex) = self.load_image(path, PREVIEW_IMG_W, PREVIEW_IMG_H) {
-                let pic = gtk::Picture::for_paintable(&tex);
-                pic.set_content_fit(gtk::ContentFit::Contain);
-                pic.set_can_shrink(true);
-                pic.set_hexpand(true);
-                pic.set_vexpand(true);
-                frame.append(&pic);
-            } else {
-                frame.append(&label("Cannot preview image", &["pk"]));
-            }
+            frame.append(&self.image_widget(
+                path,
+                PREVIEW_IMG_W,
+                PREVIEW_IMG_H,
+                "Cannot preview image",
+            ));
             self.root.append(&frame);
         } else {
             let snippet = read_file_snippet(path);
@@ -1234,17 +1357,43 @@ impl Preview {
         self.root.append(&sp);
     }
 
-    fn load_image(&self, path: &Path, w: i32, h: i32) -> Option<gdk::Texture> {
+    fn image_widget(&self, path: &Path, w: i32, h: i32, missing_text: &str) -> gtk::Widget {
         let key = path.to_path_buf();
-        if let Some(cached) = self.thumbs.borrow().get(&key) {
-            return cached.clone();
+        match self.thumbs.borrow().get(&key) {
+            Some(Some(tex)) => {
+                let pic = gtk::Picture::for_paintable(tex);
+                pic.set_content_fit(gtk::ContentFit::Contain);
+                pic.set_can_shrink(true);
+                pic.set_hexpand(true);
+                pic.set_vexpand(true);
+                pic.upcast()
+            }
+            Some(None) => {
+                let missing = label(missing_text, &["pk"]);
+                missing.set_margin_top(24);
+                missing.set_margin_bottom(24);
+                missing.set_halign(gtk::Align::Center);
+                missing.upcast()
+            }
+            None => {
+                let pic = gtk::Picture::new();
+                pic.set_content_fit(gtk::ContentFit::Contain);
+                pic.set_can_shrink(true);
+                pic.set_hexpand(true);
+                pic.set_vexpand(true);
+                let mut pending = self.pending.borrow_mut();
+                let first = !pending.contains_key(&key);
+                pending
+                    .entry(key.clone())
+                    .or_default()
+                    .push(pic.downgrade());
+                drop(pending);
+                if first {
+                    self.loader.request(key, w, h, self.thumb_gen.get(), true);
+                }
+                pic.upcast()
+            }
         }
-        #[allow(deprecated)]
-        let tex = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, w, h, true)
-            .ok()
-            .map(|p| gdk::Texture::for_pixbuf(&p));
-        self.thumbs.borrow_mut().insert(key, tex.clone());
-        tex
     }
 }
 

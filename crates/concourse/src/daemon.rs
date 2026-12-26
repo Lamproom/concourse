@@ -22,7 +22,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Exit code when another daemon holds the lock.
@@ -99,11 +99,20 @@ struct Inner {
     indexing: bool,
     files: usize,
     indexed_at: Option<f64>,
+    last_scan_at: Option<f64>,
+    clips: usize,
+    next_expiry: Option<f64>,
     subscribers: Vec<Sender<String>>,
     last_sent: String,
+    last_pause_min: Option<u64>,
 }
 
-type Shared = Arc<Mutex<Inner>>;
+struct SharedState {
+    inner: Mutex<Inner>,
+    wake: Condvar,
+}
+
+type Shared = Arc<SharedState>;
 
 fn state(i: &Inner, now: f64) -> State {
     let recording = if !i.record {
@@ -120,7 +129,7 @@ fn state(i: &Inner, now: f64) -> State {
         recording,
         paused_until: i.paused_until.filter(|t| *t == 0.0 || *t > now),
         share: i.shares.verdict(now),
-        clips: Store::new(paths::clip_dir()).list(now).len(),
+        clips: i.clips,
         files: i.files,
         indexed_at: i.indexed_at,
         indexing: i.indexing,
@@ -128,15 +137,22 @@ fn state(i: &Inner, now: f64) -> State {
     }
 }
 
-/// Sends the state to every subscriber when it changed.
+/// Sends the state to every subscriber when it changed (or when the pause
+/// countdown crossed a minute boundary). Never touches disk under the lock.
 fn publish(d: &Shared) {
-    let mut i = d.lock().unwrap();
-    let s = state(&i, time::now());
+    let now = time::now();
+    let mut i = d.inner.lock().unwrap();
+    let s = state(&i, now);
+    let pause_min = s
+        .paused_until
+        .filter(|t| *t > now)
+        .map(|t| ((t - now) / 60.0).ceil() as u64);
     let line = serde_json::to_string(&s).unwrap();
-    if line == i.last_sent {
+    if line == i.last_sent && pause_min == i.last_pause_min {
         return;
     }
     i.last_sent = line.clone();
+    i.last_pause_min = pause_min;
     i.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
 }
 
@@ -175,19 +191,32 @@ pub fn run() -> i32 {
         eprintln!("concourse: {p}; using the defaults");
     }
     ensure_wayland_display();
-    let d: Shared = Arc::new(Mutex::new(Inner {
-        paused_until: read_pause(),
-        config_problem: problem,
-        record: cfg.clip.record,
-        indexed_at: index_time(),
-        files: count_lines(&paths::files_index()),
-        ..Inner::default()
-    }));
+    let now = time::now();
+    let indexed_at = index_time();
+    let (clips, next_expiry) = Store::new(paths::clip_dir()).summary(now);
+    let d: Shared = Arc::new(SharedState {
+        inner: Mutex::new(Inner {
+            paused_until: read_pause(),
+            config_problem: problem,
+            record: cfg.clip.record,
+            indexed_at,
+            last_scan_at: indexed_at,
+            files: count_lines(&paths::files_index()),
+            clips,
+            next_expiry,
+            ..Inner::default()
+        }),
+        wake: Condvar::new(),
+    });
     if cfg.clip.record {
         for kind in ["text", "image"] {
             let d = d.clone();
             std::thread::spawn(move || watch_clipboard(d, kind));
         }
+    }
+    {
+        let d = d.clone();
+        std::thread::spawn(move || watch_clip_dir(d));
     }
     {
         let d = d.clone();
@@ -245,12 +274,14 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
         Request::State | Request::Subscribe | Request::Quit => {}
         Request::Pause { secs } => {
             let until = if *secs == 0 { 0.0 } else { now + *secs as f64 };
-            d.lock().unwrap().paused_until = Some(until);
             write_pause(Some(until));
+            d.inner.lock().unwrap().paused_until = Some(until);
+            d.wake.notify_all();
         }
         Request::Resume => {
-            d.lock().unwrap().paused_until = None;
             write_pause(None);
+            d.inner.lock().unwrap().paused_until = None;
+            d.wake.notify_all();
         }
         Request::Reindex { fresh } => {
             let _ = index.send(*fresh);
@@ -259,7 +290,7 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
     if matches!(req, Request::Pause { .. } | Request::Resume) {
         publish(&d);
     }
-    let reply = serde_json::to_string(&state(&d.lock().unwrap(), now)).unwrap();
+    let reply = serde_json::to_string(&state(&d.inner.lock().unwrap(), now)).unwrap();
     let mut s = &stream;
     if writeln!(s, "{reply}").is_err() {
         return;
@@ -268,7 +299,7 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
         Request::Quit => std::process::exit(0),
         Request::Subscribe => {
             let (tx, rx) = mpsc::channel();
-            d.lock().unwrap().subscribers.push(tx);
+            d.inner.lock().unwrap().subscribers.push(tx);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             for line in rx {
                 if writeln!(s, "{line}").is_err() {
@@ -306,9 +337,20 @@ fn index_time() -> Option<f64> {
 }
 
 fn count_lines(p: &std::path::Path) -> usize {
-    std::fs::read(p)
-        .map(|b| b.iter().filter(|c| **c == b'\n').count())
-        .unwrap_or(0)
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(p) else {
+        return 0;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut count = 0usize;
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => return count,
+            Ok(n) => count += buf[..n].iter().filter(|&&c| c == b'\n').count(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return 0,
+        }
+    }
 }
 
 /// Under systemd the session's WAYLAND_DISPLAY may not be imported yet;
@@ -356,7 +398,7 @@ fn watch_clipboard(d: Shared, kind: &'static str) {
         }
         let why = match c.spawn() {
             Ok(mut child) => {
-                if d.lock().unwrap().watcher.take().is_some() {
+                if d.inner.lock().unwrap().watcher.take().is_some() {
                     publish(&d);
                 }
                 match child.wait() {
@@ -367,7 +409,7 @@ fn watch_clipboard(d: Shared, kind: &'static str) {
             Err(e) => format!("wl-paste: {e}"),
         };
         eprintln!("concourse: {why}");
-        d.lock().unwrap().watcher = Some(why);
+        d.inner.lock().unwrap().watcher = Some(why);
         publish(&d);
         if start.elapsed() > Duration::from_secs(60) {
             backoff = 1;
@@ -406,13 +448,15 @@ fn watch_screencast(d: Shared) {
         {
             if !first {
                 // What happened while we were away is unknown.
-                d.lock().unwrap().shares = Shares::unsure(time::now());
+                d.inner.lock().unwrap().shares = Shares::unsure(time::now());
+                d.wake.notify_all();
                 publish(&d);
             }
             first = false;
             for line in BufReader::new(s).lines() {
                 let Ok(line) = line else { break };
-                if d.lock().unwrap().shares.feed(&line, time::now()) {
+                if d.inner.lock().unwrap().shares.feed(&line, time::now()) {
+                    d.wake.notify_all();
                     publish(&d);
                 }
             }
@@ -424,23 +468,36 @@ fn watch_screencast(d: Shared) {
 fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
     while let Ok(fresh) = rx.recv() {
         let now = time::now();
-        let age = files::age(&paths::files_index(), now);
+        let idx_path = paths::files_index();
+        let age = if idx_path.exists() {
+            let last_scan = d.inner.lock().unwrap().last_scan_at;
+            last_scan
+                .map(|t| (now - t).max(0.0))
+                .or_else(|| files::age(&idx_path, now))
+        } else {
+            None
+        };
         if age.is_some_and(|a| a < fresh as f64) {
             continue;
         }
-        d.lock().unwrap().indexing = true;
+        d.inner.lock().unwrap().indexing = true;
         publish(&d);
         let started = std::time::Instant::now();
         let result = build_index(&cfg);
         {
-            let mut i = d.lock().unwrap();
+            let mut i = d.inner.lock().unwrap();
             i.indexing = false;
             match result {
-                Ok(n) => {
+                Ok((n, changed)) => {
+                    let finished = time::now();
                     i.files = n;
-                    i.indexed_at = Some(time::now());
+                    i.last_scan_at = Some(finished);
+                    if changed {
+                        i.indexed_at = Some(finished);
+                    }
                     eprintln!(
-                        "concourse: indexed {n} paths in {:.1} s",
+                        "concourse: indexed {n} paths{} in {:.1} s",
+                        if changed { "" } else { " (unchanged)" },
                         started.elapsed().as_secs_f64()
                     );
                 }
@@ -453,7 +510,7 @@ fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
     }
 }
 
-fn build_index(cfg: &Config) -> Result<usize, String> {
+fn build_index(cfg: &Config) -> Result<(usize, bool), String> {
     let mut args = files::fd_args(&cfg.files);
     args.insert(0, "2".into());
     args.insert(0, "--threads".into());
@@ -471,22 +528,218 @@ fn build_index(cfg: &Config) -> Result<usize, String> {
     let mut child = c.spawn().map_err(|e| format!("fd: {e}"))?;
     let out = child.stdout.take().unwrap();
     let lines = BufReader::new(out).lines().map_while(Result::ok);
-    let n = files::write_index(&paths::files_index(), lines).map_err(|e| e.to_string())?;
+    let res =
+        files::write_index_if_changed(&paths::files_index(), lines).map_err(|e| e.to_string())?;
     let _ = child.wait();
-    Ok(n)
+    Ok(res)
 }
 
-/// Once a second: time moves the share verdict and ends pauses; once a
-/// minute, expired clipboard entries leave the disk.
+fn refresh_clips(d: &Shared, store: &Store) {
+    let now = time::now();
+    let (clips, next_expiry) = store.summary(now);
+    {
+        let mut i = d.inner.lock().unwrap();
+        i.clips = clips;
+        i.next_expiry = next_expiry;
+    }
+    d.wake.notify_all();
+    publish(d);
+}
+
+#[cfg(target_os = "linux")]
+fn watch_clip_dir(d: Shared) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct Fd(libc::c_int);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned file descriptor returned by inotify_init1.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    let dir = paths::clip_dir();
+    let store = Store::new(&dir);
+    let mask = libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+
+    loop {
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(cdir) = CString::new(dir.as_os_str().as_bytes()) else {
+            std::thread::sleep(Duration::from_secs(5));
+            refresh_clips(&d, &store);
+            continue;
+        };
+        // SAFETY: creating an inotify fd with IN_CLOEXEC is safe.
+        let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if raw < 0 {
+            std::thread::sleep(Duration::from_secs(5));
+            refresh_clips(&d, &store);
+            continue;
+        }
+        let fd = Fd(raw);
+        // SAFETY: `cdir` is NUL-terminated and `fd.0` is a valid inotify fd.
+        let wd = unsafe { libc::inotify_add_watch(fd.0, cdir.as_ptr(), mask) };
+        if wd < 0 {
+            std::thread::sleep(Duration::from_secs(5));
+            refresh_clips(&d, &store);
+            continue;
+        }
+        // Catch any update written between startup and watch registration.
+        refresh_clips(&d, &store);
+        let mut buf = [0u8; 4096];
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        loop {
+            // SAFETY: `buf` is a valid writable byte buffer of length `buf.len()`.
+            let n = unsafe { libc::read(fd.0, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            let n = n as usize;
+            let mut off = 0usize;
+            let mut changed = false;
+            let mut rewatch = false;
+            while off + hdr_size <= n {
+                // SAFETY: `off + hdr_size <= n` and `read_unaligned` handles arbitrary alignment.
+                let ev = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+                };
+                let name_start = off + hdr_size;
+                let name_end = (name_start + ev.len as usize).min(n);
+                if (ev.mask
+                    & (libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF
+                        | libc::IN_IGNORED
+                        | libc::IN_UNMOUNT))
+                    != 0
+                {
+                    rewatch = true;
+                } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    changed = true;
+                } else if ev.len > 0 {
+                    let raw_name = &buf[name_start..name_end];
+                    let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                    if name == b"index.json" {
+                        changed = true;
+                    }
+                }
+                off = name_end;
+            }
+            if changed {
+                refresh_clips(&d, &store);
+            }
+            if rewatch {
+                std::thread::sleep(Duration::from_millis(200));
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_clip_dir(d: Shared) {
+    let store = Store::new(paths::clip_dir());
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        refresh_clips(&d, &store);
+    }
+}
+
+fn next_deadline(i: &Inner, now: f64) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    let mut consider = |t: f64| {
+        best = Some(match best {
+            Some(b) => b.min(t),
+            None => t,
+        });
+    };
+    if let Some(until) = i.paused_until
+        && until > now
+    {
+        let rem = until - now;
+        let next_min = ((rem - 1e-6).max(0.0) / 60.0).floor() * 60.0;
+        consider(until - next_min);
+    }
+    if let Some(t) = i.shares.next_transition(now) {
+        consider(t);
+    }
+    if let Some(t) = i.next_expiry {
+        consider(t);
+    }
+    best
+}
+
+/// Sleeps until the next real state or clipboard-expiry deadline instead of
+/// polling every second. Sleeps indefinitely when idle.
 fn ticker(d: Shared) {
     let store = Store::new(paths::clip_dir());
-    let mut n = 0u64;
+    let mut retry_after: Option<f64> = None;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
-        publish(&d);
-        n += 1;
-        if n.is_multiple_of(60) {
-            let _ = store.expire(time::now());
+        let do_expire = {
+            let mut guard = d.inner.lock().unwrap();
+            loop {
+                let now = time::now();
+                let expired = guard.next_expiry.is_some_and(|t| t <= now);
+                if expired && retry_after.is_none_or(|r| now >= r) {
+                    break true;
+                }
+                let next = next_deadline(&guard, now);
+                let wait_until = match (next, retry_after) {
+                    (Some(a), Some(b)) if expired => Some(a.max(b)),
+                    (Some(a), _) => Some(a),
+                    (None, _) => None,
+                };
+                match wait_until {
+                    Some(t) if t <= now => {
+                        if expired {
+                            guard = d
+                                .wake
+                                .wait_timeout(guard, Duration::from_millis(50))
+                                .unwrap()
+                                .0;
+                        } else {
+                            break false;
+                        }
+                    }
+                    Some(t) => {
+                        let dur = Duration::from_secs_f64((t - now).clamp(0.01, 24.0 * 3600.0));
+                        let (g, res) = d.wake.wait_timeout(guard, dur).unwrap();
+                        guard = g;
+                        if res.timed_out() {
+                            let after = time::now();
+                            break guard.next_expiry.is_some_and(|e| e <= after)
+                                && retry_after.is_none_or(|r| after >= r);
+                        }
+                    }
+                    None => {
+                        guard = d.wake.wait(guard).unwrap();
+                    }
+                }
+            }
+        };
+        if do_expire {
+            let now = time::now();
+            match store.expire(now) {
+                Ok(()) => {
+                    retry_after = None;
+                    refresh_clips(&d, &store);
+                }
+                Err(_) => {
+                    retry_after = Some(now + 5.0);
+                }
+            }
+        } else {
+            publish(&d);
         }
     }
 }
@@ -508,5 +761,49 @@ fn watch_own_binary() {
             eprintln!("concourse: the binary changed; leaving for the new one");
             std::process::exit(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_lines_streams_across_buffer_boundaries() {
+        let p = std::env::temp_dir().join(format!(
+            "cc-lines-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        assert_eq!(count_lines(&p), 0);
+        std::fs::write(&p, b"").unwrap();
+        assert_eq!(count_lines(&p), 0);
+        // Span multiple 64 KB reads with known newline positions.
+        let mut data = vec![b'a'; 64 * 1024 * 2 + 123];
+        data[0] = b'\n';
+        data[64 * 1024 - 1] = b'\n';
+        data[64 * 1024] = b'\n';
+        data[64 * 1024 * 2] = b'\n';
+        let last = data.len() - 1;
+        data[last] = b'\n';
+        std::fs::write(&p, &data).unwrap();
+        assert_eq!(count_lines(&p), 5);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn next_deadline_picks_earliest_or_none_when_idle() {
+        let mut i = Inner::default();
+        assert_eq!(next_deadline(&i, 100.0), None);
+        i.paused_until = Some(225.0);
+        // 125s left => ceil 3 min => next drop to 2 min at rem=120s (t=105.0).
+        assert_eq!(next_deadline(&i, 100.0), Some(105.0));
+        i.next_expiry = Some(102.0);
+        assert_eq!(next_deadline(&i, 100.0), Some(102.0));
+        i.shares.feed("screencast>>0,0", 100.0);
+        // Grace ends at 100 + 2.0 = 102.0; stop at 99.5 ends at 101.5.
+        i.shares.feed("screencast>>0,0", 99.5);
+        assert_eq!(next_deadline(&i, 100.0), Some(101.5));
     }
 }

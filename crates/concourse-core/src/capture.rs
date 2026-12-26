@@ -50,10 +50,13 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
             .unwrap_or_else(|| "Note".into());
         let text = body.to_string();
         let tags = docs::extract_hashtags(&text);
-        let exists = target.exists();
-        if exists {
+        let existing = docs
+            .iter()
+            .find(|d| d.path == target)
+            .map(|d| d.body.as_str());
+        if existing.is_some() || target.exists() {
             let line = format!("- {clock} {text}").trim_end().to_string();
-            return Some(plan_append(target, rel, None, text, tags, line));
+            return Some(plan_append(target, rel, None, text, tags, line, existing));
         }
         let body_text = if text.is_empty() {
             format!("# {title}\n")
@@ -97,6 +100,7 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
             text,
             tags,
             line,
+            Some(&doc.body),
         ));
     }
 
@@ -106,7 +110,19 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
     let text = trimmed.to_string();
     let tags = docs::extract_hashtags(&text);
     let line = format!("- {clock} {text}");
-    Some(plan_append(target, rel, Some(today), text, tags, line))
+    let existing = docs
+        .iter()
+        .find(|d| d.path == target)
+        .map(|d| d.body.as_str());
+    Some(plan_append(
+        target,
+        rel,
+        Some(today),
+        text,
+        tags,
+        line,
+        existing,
+    ))
 }
 
 fn split_target_body(s: &str) -> (&str, &str) {
@@ -151,7 +167,8 @@ fn resolve_doc<'a>(q: &str, docs: &'a [Doc]) -> Option<&'a Doc> {
         })
 }
 
-/// Computes preview metadata for appending `formatted_line` to `target`.
+/// Computes preview metadata for appending `formatted_line` to `target`,
+/// reusing `existing` when already loaded in memory.
 pub fn plan_append(
     target: PathBuf,
     rel: String,
@@ -159,9 +176,17 @@ pub fn plan_append(
     body: String,
     tags: Vec<String>,
     formatted_line: String,
+    existing: Option<&str>,
 ) -> CapturePlan {
-    let existing = std::fs::read_to_string(&target).unwrap_or_default();
-    let lines: Vec<&str> = existing.lines().collect();
+    let owned;
+    let text = match existing {
+        Some(s) => s,
+        None => {
+            owned = std::fs::read_to_string(&target).unwrap_or_default();
+            &owned
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
     let (insert_at, adds_heading) = placement(&lines, heading.as_deref());
     let start = insert_at.saturating_sub(3);
     let context_before = lines[start..insert_at]

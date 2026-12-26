@@ -196,12 +196,39 @@ impl Store {
         Ok(f)
     }
 
-    /// The entries, newest first, without the expired ones.
-    pub fn list(&self, now: f64) -> Vec<Entry> {
-        let mut v: Vec<Entry> = std::fs::read(self.index())
+    fn read_raw(&self) -> Vec<Entry> {
+        std::fs::read(self.index())
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub fn index_mtime(&self) -> Option<std::time::SystemTime> {
+        std::fs::metadata(self.index()).ok()?.modified().ok()
+    }
+
+    /// Returns `(active_count, earliest_expiry)` without rewriting disk.
+    pub fn summary(&self, now: f64) -> (usize, Option<f64>) {
+        let entries = self.read_raw();
+        let mut active = 0usize;
+        let mut next_expiry: Option<f64> = None;
+        for e in entries {
+            if e.expires.is_none_or(|t| t > now) {
+                active += 1;
+            }
+            if let Some(t) = e.expires {
+                next_expiry = Some(match next_expiry {
+                    Some(b) => b.min(t),
+                    None => t,
+                });
+            }
+        }
+        (active, next_expiry)
+    }
+
+    /// The entries, newest first, without the expired ones.
+    pub fn list(&self, now: f64) -> Vec<Entry> {
+        let mut v = self.read_raw();
         v.retain(|e| e.expires.is_none_or(|t| t > now));
         v
     }
@@ -214,6 +241,15 @@ impl Store {
 
     pub fn text(&self, e: &Entry) -> Option<String> {
         std::fs::read_to_string(self.blob(e)).ok()
+    }
+
+    /// Reads at most `max_bytes` from a text blob for search indexing.
+    pub fn excerpt(&self, e: &Entry, max_bytes: usize) -> Option<String> {
+        use std::io::Read;
+        let f = File::open(self.blob(e)).ok()?;
+        let mut buf = Vec::new();
+        f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 
     /// Stores what was copied. Returns the entry, or `None` when it was
@@ -326,8 +362,16 @@ impl Store {
     /// Drops expired entries and their blobs (the daemon calls it now and
     /// then, so a token's bytes leave the disk on time).
     pub fn expire(&self, now: f64) -> std::io::Result<()> {
+        if !self.index().exists() {
+            return Ok(());
+        }
         let _lock = self.lock()?;
-        let entries = self.list(now);
+        let mut entries = self.read_raw();
+        let before = entries.len();
+        entries.retain(|e| e.expires.is_none_or(|t| t > now));
+        if entries.len() == before {
+            return Ok(());
+        }
         self.write(&entries)?;
         self.sweep(&entries);
         Ok(())
@@ -508,6 +552,55 @@ mod tests {
         .unwrap();
         assert_eq!(s.list(599.0).len(), 1);
         assert_eq!(s.list(601.0).len(), 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn expire_skips_rewrite_when_nothing_expired() {
+        let (s, d) = store();
+        // No index file at all: expire is a no-op and creates nothing.
+        s.expire(100.0).unwrap();
+        assert!(!d.join("index.json").exists());
+
+        s.add(
+            Copied {
+                data: b"plain text",
+                from: "",
+                at: 0.0,
+            },
+            10,
+            10,
+        )
+        .unwrap();
+        s.add(
+            Copied {
+                data: b"ghp_a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuV",
+                from: "",
+                at: 0.0,
+            },
+            10,
+            10,
+        )
+        .unwrap();
+        let idx = d.join("index.json");
+        let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&idx)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        assert_eq!(s.summary(500.0), (2, Some(600.0)));
+        // Before expiry: file mtime stays untouched.
+        s.expire(500.0).unwrap();
+        assert_eq!(
+            std::fs::metadata(&idx).unwrap().modified().unwrap(),
+            old_time
+        );
+        // After expiry: expired entry is removed and summary clears.
+        s.expire(601.0).unwrap();
+        assert_eq!(s.summary(601.0), (1, None));
+        assert_eq!(std::fs::read_dir(d.join("blobs")).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(d);
     }
 

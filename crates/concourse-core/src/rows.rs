@@ -5,8 +5,8 @@ use crate::capture::CapturePlan;
 use crate::clip::{self, ClipKind, Entry};
 use crate::config::Config;
 use crate::desktop;
-use crate::docs::{self, Doc, DocHit};
-use crate::files::Indexed;
+use crate::docs::{Doc, DocHit};
+use crate::files::FileIndex;
 use crate::hypr::{Bind, Client};
 use crate::item::{Action, Icon, Item, Key, Source, Tone};
 use crate::lamps::NewTask;
@@ -439,19 +439,22 @@ pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Conf
         .collect()
 }
 
-pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
+pub fn files(index: &FileIndex, order: &[usize], ctx: &Ctx) -> Vec<Item> {
     let notes_root = paths::expand(&ctx.config.notes.root);
     let meetings_root = paths::expand("~/Audio/meetings");
     order
         .iter()
-        .filter_map(|&i| index.get(i))
-        .map(|f| {
-            let p = PathBuf::from(&f.path);
+        .filter_map(|&i| {
+            let e = index.entry(i)?;
+            Some((e, index.path_of(e)))
+        })
+        .map(|(f, path)| {
+            let p = PathBuf::from(path);
             let is_private = (ctx.config.notes.private && p.starts_with(&notes_root))
                 || p.starts_with(&meetings_root);
             let name = p
                 .file_name()
-                .map_or(f.path.clone(), |n| n.to_string_lossy().into_owned());
+                .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
             let parent = p.parent().map(paths::tilde).unwrap_or_default();
             let ext = if f.dir {
                 "▸".to_string()
@@ -470,11 +473,11 @@ pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
             } else {
                 String::new()
             };
-            let mut it = Item::new(format!("file:{}", f.path), Source::File, name)
+            let mut it = Item::new(format!("file:{path}"), Source::File, name)
                 .sub(parent)
                 .meta(meta, None)
                 .text_icon(&ext, if f.dir { Tone::Go } else { Tone::Dim })
-                .act("open", Key::Enter, Action::spawn(&["xdg-open", &f.path]))
+                .act("open", Key::Enter, Action::spawn(&["xdg-open", path]))
                 .act(
                     "terminal there",
                     Key::CtrlEnter,
@@ -487,7 +490,7 @@ pub fn files(index: &[Indexed], order: &[usize], ctx: &Ctx) -> Vec<Item> {
                     "copy the path",
                     Key::ShiftEnter,
                     Action::Copy {
-                        text: f.path.clone(),
+                        text: path.to_string(),
                         paste: false,
                     },
                 );
@@ -751,7 +754,6 @@ pub fn docs(docs: &[Doc], hits: &[DocHit], cfg: &Config, now: f64) -> Vec<Item> 
             } else {
                 String::new()
             };
-            let agent_clip = docs::format_for_agent(d, h.matched_line, false);
             let mut it = Item::new(
                 format!(
                     "doc:{}{}",
@@ -787,16 +789,19 @@ pub fn docs(docs: &[Doc], hits: &[DocHit], cfg: &Config, now: f64) -> Vec<Item> 
             .act(
                 "send to agent",
                 Key::CtrlEnter,
-                Action::SendAgent {
-                    text: agent_clip.clone(),
+                Action::DocForAgent {
+                    path: d.path.clone(),
+                    line: h.matched_line,
+                    send: true,
                 },
             )
             .act(
                 "copy for agent",
                 Key::ShiftEnter,
-                Action::Copy {
-                    text: agent_clip,
-                    paste: false,
+                Action::DocForAgent {
+                    path: d.path.clone(),
+                    line: h.matched_line,
+                    send: false,
                 },
             )
             .act(
@@ -836,7 +841,6 @@ pub fn doc_mixed(docs: &[Doc], cfg: &Config, now: f64) -> Vec<Item> {
             } else {
                 String::new()
             };
-            let agent_clip = docs::format_for_agent(d, None, false);
             let mut it = Item::new(
                 format!("doc:{}", d.path.display()),
                 Source::Doc,
@@ -867,16 +871,19 @@ pub fn doc_mixed(docs: &[Doc], cfg: &Config, now: f64) -> Vec<Item> {
             .act(
                 "send to agent",
                 Key::CtrlEnter,
-                Action::SendAgent {
-                    text: agent_clip.clone(),
+                Action::DocForAgent {
+                    path: d.path.clone(),
+                    line: None,
+                    send: true,
                 },
             )
             .act(
                 "copy for agent",
                 Key::ShiftEnter,
-                Action::Copy {
-                    text: agent_clip,
-                    paste: false,
+                Action::DocForAgent {
+                    path: d.path.clone(),
+                    line: None,
+                    send: false,
                 },
             );
             if cfg.notes.private {
@@ -1249,37 +1256,23 @@ pub fn logbook_browse(
                 Action::spawn(&["xdg-open", &r.path]),
             );
         }
-        let marks = lamps::read_meeting_marks(Path::new(&r.path));
-        let brief_text = r
-            .brief_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        let tx_text = r
-            .transcript_path
-            .as_deref()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        let agent = lamps::format_meeting_for_agent(
-            &title,
-            r,
-            brief_text.as_deref(),
-            &marks,
-            tx_text.as_deref(),
-        );
         it = it.act(
             "copy for agent",
             Key::CtrlEnter,
-            Action::Copy {
-                text: agent,
-                paste: false,
+            Action::MeetingCopy {
+                recording: r.clone(),
+                title: title.clone(),
+                transcript_only: false,
             },
         );
-        if let Some(tx) = tx_text {
+        if r.transcript_path.is_some() {
             it = it.act(
                 "copy transcript",
                 Key::ShiftEnter,
-                Action::Copy {
-                    text: lamps::clean_transcript(&tx),
-                    paste: false,
+                Action::MeetingCopy {
+                    recording: r.clone(),
+                    title: title.clone(),
+                    transcript_only: true,
                 },
             );
         }
@@ -1292,7 +1285,7 @@ pub fn logbook_browse(
                 started: r.started,
                 brief_path: r.brief_path.as_ref().map(PathBuf::from),
                 transcript_path: r.transcript_path.as_ref().map(PathBuf::from),
-                marks,
+                marks: vec![],
             },
         );
         out.push(it.private());
@@ -1949,22 +1942,21 @@ mod tests {
     #[test]
     fn notes_and_audio_files_are_private() {
         let cfg = Config::default();
-        let idx = vec![
-            Indexed {
-                path: paths::expand("~/Sites/notes/signet.md")
-                    .display()
-                    .to_string(),
-                mtime: 990.0,
-                dir: false,
-            },
-            Indexed {
-                path: paths::expand("~/Sites/concourse/README.md")
-                    .display()
-                    .to_string(),
-                mtime: 990.0,
-                dir: false,
-            },
-        ];
+        let mut idx = FileIndex::default();
+        idx.push(
+            &paths::expand("~/Sites/notes/signet.md")
+                .display()
+                .to_string(),
+            990.0,
+            false,
+        );
+        idx.push(
+            &paths::expand("~/Sites/concourse/README.md")
+                .display()
+                .to_string(),
+            990.0,
+            false,
+        );
         let items = files(&idx, &[0, 1], &ctx(&cfg));
         assert!(items[0].private);
         assert!(!items[1].private);

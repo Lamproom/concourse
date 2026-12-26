@@ -4,8 +4,8 @@
 use crate::act;
 use crate::footer::KeyFooter;
 use crate::grid;
-use crate::preview::{self, Preview, PreviewCtx};
-use crate::sources::{self, Here, Part};
+use crate::preview::{self, DecodedThumb, Preview, PreviewCtx, ThumbLoader};
+use crate::sources::{self, ClipCache, Here, Part};
 use crate::tiles::{Head, Said, TileView, drawing};
 use bar_anchor::BarHint;
 use bar_anchor::drawer::{Close, Drawer, Options, ToggleAction};
@@ -14,7 +14,7 @@ use concourse_core::capture::{self, CapturePlan};
 use concourse_core::clip::{ClipFilter, Entry as ClipEntry, Kind, Store};
 use concourse_core::config::{Config, View};
 use concourse_core::docs::{self, Doc, DocHit};
-use concourse_core::files::Indexed;
+use concourse_core::files::FileIndex;
 use concourse_core::history::History;
 use concourse_core::item::{Action, Icon, Item, Key, Source, Tone};
 use concourse_core::lamps::{
@@ -39,6 +39,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub enum Msg {
@@ -48,11 +49,42 @@ pub enum Msg {
     /// it).
     Cmd(BoardCmd, UnixStream),
     Part(Part),
+    /// A background `files::search` finished.
+    FilesSearched {
+        epoch: u64,
+        mixed: bool,
+        index_ver: u64,
+        text: String,
+        limit: usize,
+        rows: Vec<Item>,
+    },
+    /// A background thumbnail decode finished.
+    ThumbReady {
+        epoch: u64,
+        path: PathBuf,
+        preview: bool,
+        img: Option<DecodedThumb>,
+    },
+    /// The focused window's working directory finished loading.
+    Cwd(u64, Option<PathBuf>),
     /// A `Run` row finished.
     Ran(Result<(), String>),
     /// The screen share check after an open.
     ShareCheck(Option<State>),
     ConfigChanged,
+}
+
+struct FileJob {
+    epoch: u64,
+    mixed: bool,
+    index: Arc<FileIndex>,
+    index_ver: u64,
+    text: String,
+    now: f64,
+    work: Vec<PathBuf>,
+    limit: usize,
+    cfg: Config,
+    workspace: i64,
 }
 
 const APP_CSS: &str = include_str!("style.css");
@@ -97,9 +129,12 @@ struct Data {
     tablet: Option<Tablet>,
     /// Unset until `layover status` has answered once.
     layover: Option<power::Layover>,
-    files: Option<Arc<Vec<Indexed>>>,
+    files: Option<Arc<FileIndex>>,
+    /// Monotonic counter incremented each time a fresh file index arrives.
+    files_ver: u64,
     /// The index's build time when it was read.
     files_built: Option<f64>,
+    clip_cache: Option<ClipCache>,
     docs: Option<Arc<Vec<Doc>>>,
     symbols: Option<Arc<Vec<Symbol>>>,
     symbol_rows: Option<Rc<Vec<Item>>>,
@@ -159,10 +194,22 @@ pub struct Board {
     enter_down: Cell<bool>,
     again: RefCell<Again>,
     linger: RefCell<Option<glib::SourceId>>,
+    thumb_loader: Rc<ThumbLoader>,
+    thumb_gen: Cell<u64>,
     thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
-    /// The mixed box's file rows and the text they answer.
-    mixed_files: RefCell<(String, Vec<Item>)>,
+    thumb_pending: RefCell<HashMap<PathBuf, Vec<glib::WeakRef<gtk::Picture>>>>,
+    files_gen: Arc<AtomicU64>,
+    files_worker: RefCell<Option<std::sync::mpsc::Sender<FileJob>>>,
+    /// `(index_ver, query, limit, rows)` for Mode::Files.
+    files_result: RefCell<(u64, String, usize, Vec<Item>)>,
+    /// The mixed box's file rows: `(index_ver, query, rows)`.
+    mixed_files: RefCell<(u64, String, Vec<Item>)>,
+    /// Currently dispatched file search `(mixed, index_ver, query, limit)`.
+    files_inflight: RefCell<Option<(bool, u64, String, usize)>>,
     files_timer: RefCell<Option<glib::SourceId>>,
+    cwd_gen: Cell<u64>,
+    render_queued: Cell<bool>,
+    suppress_changed: Cell<bool>,
     clip_filter: Cell<ClipFilter>,
     sym_group: Cell<SymbolGroup>,
     app_letter: RefCell<Option<String>>,
@@ -258,7 +305,8 @@ impl Board {
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
 
-        let preview = Rc::new(Preview::new());
+        let thumb_loader = Rc::new(ThumbLoader::new(tx.clone()));
+        let preview = Rc::new(Preview::new(thumb_loader.clone()));
         let content_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
         content_row.set_vexpand(true);
         content_row.append(&scroller);
@@ -331,9 +379,19 @@ impl Board {
             enter_down: Cell::new(false),
             again: RefCell::new(Again::default()),
             linger: RefCell::new(None),
+            thumb_loader,
+            thumb_gen: Cell::new(0),
             thumbs: RefCell::new(HashMap::new()),
-            mixed_files: RefCell::new((String::new(), vec![])),
+            thumb_pending: RefCell::new(HashMap::new()),
+            files_gen: Arc::new(AtomicU64::new(0)),
+            files_worker: RefCell::new(None),
+            files_result: RefCell::new((0, String::new(), 0, vec![])),
+            mixed_files: RefCell::new((0, String::new(), vec![])),
+            files_inflight: RefCell::new(None),
             files_timer: RefCell::new(None),
+            cwd_gen: Cell::new(0),
+            render_queued: Cell::new(false),
+            suppress_changed: Cell::new(false),
             clip_filter: Cell::new(ClipFilter::All),
             sym_group: Cell::new(SymbolGroup::All),
             app_letter: RefCell::new(None),
@@ -360,7 +418,7 @@ impl Board {
             footer,
         });
         d.connect();
-        d.refresh(true);
+        d.refresh_for(Mode::All, true);
         d
     }
 
@@ -372,6 +430,9 @@ impl Board {
         let w = Rc::downgrade(self);
         self.entry.connect_changed(move |_| {
             if let Some(d) = w.upgrade() {
+                if d.suppress_changed.get() {
+                    return;
+                }
                 if d.view() == View::List {
                     d.selected.set(0);
                 }
@@ -446,6 +507,63 @@ impl Board {
             }
             Msg::Cmd(cmd, stream) => self.command(cmd, stream),
             Msg::Part(p) => self.part(p),
+            Msg::FilesSearched {
+                epoch,
+                mixed,
+                index_ver,
+                text,
+                limit,
+                rows,
+            } => {
+                if epoch != self.files_gen.load(Ordering::Acquire) {
+                    return;
+                }
+                self.files_inflight.borrow_mut().take();
+                if mixed {
+                    *self.mixed_files.borrow_mut() = (index_ver, text, rows);
+                } else {
+                    *self.files_result.borrow_mut() = (index_ver, text, limit, rows);
+                }
+                if self.drawer.is_open()
+                    && ((mixed && self.cur_mode.get() == Mode::All)
+                        || (!mixed && self.cur_mode.get() == Mode::Files))
+                {
+                    self.schedule_render();
+                }
+            }
+            Msg::ThumbReady {
+                epoch,
+                path,
+                preview,
+                img,
+            } => {
+                if preview {
+                    self.preview.apply_thumb(epoch, path, img);
+                } else {
+                    self.apply_thumb(epoch, path, img);
+                }
+            }
+            Msg::Cwd(epoch, cwd) => {
+                if epoch != self.cwd_gen.get() {
+                    return;
+                }
+                let changed = self.open.borrow().cwd != cwd;
+                self.open.borrow_mut().cwd = cwd;
+                if changed {
+                    self.files_gen.fetch_add(1, Ordering::AcqRel);
+                    self.files_inflight.borrow_mut().take();
+                    self.files_result.borrow_mut().2 = 0;
+                    let mut mixed = self.mixed_files.borrow_mut();
+                    mixed.1.clear();
+                    mixed.2.clear();
+                }
+                if changed
+                    && self.drawer.is_open()
+                    && matches!(self.cur_mode.get(), Mode::Files | Mode::Add | Mode::All)
+                {
+                    self.schedule_render();
+                }
+            }
             Msg::Ran(r) => {
                 self.open.borrow_mut().busy = false;
                 match r {
@@ -499,7 +617,23 @@ impl Board {
         }
     }
 
+    fn schedule_render(self: &Rc<Self>) {
+        if self.render_queued.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(d) = w.upgrade() {
+                d.render_queued.set(false);
+                if d.drawer.is_open() {
+                    d.render();
+                }
+            }
+        });
+    }
+
     fn part(self: &Rc<Self>, p: Part) {
+        let used = part_used_in(&p, self.cur_mode.get());
         {
             let mut d = self.data.borrow_mut();
             match p {
@@ -518,8 +652,10 @@ impl Board {
                 Part::Layover(v) => d.layover = Some(v),
                 Part::Files(v) => {
                     d.files_built = d.state.as_ref().and_then(|s| s.indexed_at);
+                    d.files_ver = d.files_ver.wrapping_add(1);
                     d.files = Some(v);
                 }
+                Part::Clips(c) => d.clip_cache = Some(c),
                 Part::Docs(v) => d.docs = Some(v),
                 Part::Symbols(v) => {
                     d.symbols = Some(v);
@@ -530,6 +666,8 @@ impl Board {
                 Part::Daemon(s) => {
                     let rebuilt =
                         s.as_ref().and_then(|s| s.indexed_at) != d.files_built && d.files.is_some();
+                    let clips_changed =
+                        s.as_ref().map(|x| x.clips) != d.state.as_ref().map(|x| x.clips);
                     if s.as_ref().is_some_and(|s| s.share == Verdict::Sharing) {
                         self.open.borrow_mut().hidden = true;
                     }
@@ -537,11 +675,14 @@ impl Board {
                     if rebuilt {
                         d.asked.remove("files");
                     }
+                    if clips_changed {
+                        d.asked.remove("clips");
+                    }
                 }
             }
         }
-        if self.drawer.is_open() {
-            self.render();
+        if used && self.drawer.is_open() {
+            self.schedule_render();
         }
     }
 
@@ -614,6 +755,7 @@ impl Board {
             d.notifs_since.clear();
             d.asked.remove("logbook");
             d.asked.remove("docs");
+            d.asked.remove("clips");
             d.transcripts.clear();
         }
         // Asked now, before anything is drawn: the last open's answer may be
@@ -622,15 +764,13 @@ impl Board {
             sources::daemon_state_within(&Request::State, Duration::from_millis(SHARE_WAIT_MS));
         let share = state.as_ref().map_or(Verdict::Probe, |s| s.share);
         if state.is_some() {
-            self.data.borrow_mut().state = state;
+            let mut d = self.data.borrow_mut();
+            d.state = state;
+            d.asked.insert("daemon", Instant::now());
         }
         {
             let mut o = self.open.borrow_mut();
-            let cwd = if fresh {
-                sources::leaf_cwd(self.here.borrow().pid)
-            } else {
-                o.cwd.take()
-            };
+            let cwd = if fresh { None } else { o.cwd.take() };
             *o = Open {
                 base: mode,
                 alt_tab,
@@ -640,6 +780,18 @@ impl Board {
                 busy: false,
                 cwd,
             };
+        }
+        if fresh {
+            let epoch = self.cwd_gen.get().wrapping_add(1);
+            self.cwd_gen.set(epoch);
+            let pid = self.here.borrow().pid;
+            if pid > 0 {
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let cwd = sources::leaf_cwd(pid);
+                    let _ = tx.send_blocking(Msg::Cwd(epoch, cwd));
+                });
+            }
         }
         let placeholder = match &self.open.borrow().dmenu {
             Some((dm, _)) if !dm.placeholder.is_empty() => dm.placeholder.clone(),
@@ -655,13 +807,16 @@ impl Board {
         self.logbook_filter.set(LogbookFilter::All);
         self.preview.reset();
         self.scroller.vadjustment().set_value(0.0);
-        // Setting the text renders (and selects the first row); the open
-        // renders again in case it did not change.
+        // Suppress the changed signal so open renders once instead of twice.
+        self.suppress_changed.set(true);
         self.entry.set_text(text);
         self.entry.set_position(-1);
+        self.suppress_changed.set(false);
         // Alt+Tab starts on the window before this one.
         self.selected.set(usize::from(alt_tab));
-        self.refresh(false);
+        let start_mode = query::parse(text, mode).mode;
+        self.cur_mode.set(start_mode);
+        self.refresh_for(start_mode, false);
         let anchor = bar_anchor::anchor("waybar", BarHint::default(), true);
         self.drawer.open(anchor, |_| self.render());
         self.entry.grab_focus();
@@ -703,10 +858,24 @@ impl Board {
 
     fn closed(&self) {
         self.preview.reset();
+        self.clear_thumbs();
+        self.cwd_gen.set(self.cwd_gen.get().wrapping_add(1));
+        self.files_gen.fetch_add(1, Ordering::AcqRel);
+        self.files_inflight.borrow_mut().take();
+        if let Some(id) = self.files_timer.borrow_mut().take() {
+            id.remove();
+        }
         self.answer(None);
         let mut o = self.open.borrow_mut();
         o.alt_tab = false;
         o.acts_of = None;
+    }
+
+    fn clear_thumbs(&self) {
+        self.thumb_gen.set(self.thumb_gen.get().wrapping_add(1));
+        self.thumbs.borrow_mut().clear();
+        self.thumb_pending.borrow_mut().clear();
+        self.preview.clear_thumbs();
     }
 
     /// Answers a waiting dmenu: the picked line, or nothing.
@@ -767,9 +936,8 @@ impl Board {
         });
     }
 
-    /// Asks each source again when its last answer is old enough. `all`
-    /// also asks the ones only some modes need.
-    fn refresh(self: &Rc<Self>, startup: bool) {
+    /// Asks only the sources required by `mode` when their last answer is old enough.
+    fn refresh_for(self: &Rc<Self>, mode: Mode, startup: bool) {
         let cfg = self.cfg.borrow().clone();
         let due = |name: &'static str, secs: u64| -> bool {
             let mut d = self.data.borrow_mut();
@@ -782,42 +950,64 @@ impl Board {
             }
             due
         };
-        if due("daemon", 0) {
+        if startup {
+            if due("daemon", 0) {
+                ask(&self.tx, || vec![sources::daemon()]);
+            }
+            if due("apps", 300) {
+                ask(&self.tx, || vec![sources::apps()]);
+            }
+            if due("binds", 300) {
+                ask(&self.tx, || vec![sources::binds()]);
+            }
+            if due("repos", 120) {
+                let c = cfg.clone();
+                ask(&self.tx, move || vec![sources::repos(&c)]);
+            }
+            return;
+        }
+        if matches!(mode, Mode::Calc | Mode::Run | Mode::Dmenu) {
+            return;
+        }
+        if due("daemon", 1) {
             ask(&self.tx, || vec![sources::daemon()]);
         }
-        if due("apps", 300) {
+        if matches!(mode, Mode::All | Mode::Apps) && due("apps", 300) {
             ask(&self.tx, || vec![sources::apps()]);
         }
-        if due("binds", 300) {
+        if mode == Mode::All && due("binds", 300) {
             ask(&self.tx, || vec![sources::binds()]);
         }
-        if due("repos", 120) {
+        if matches!(mode, Mode::All | Mode::Files) && due("repos", 120) {
             let c = cfg.clone();
             ask(&self.tx, move || vec![sources::repos(&c)]);
         }
-        if startup {
-            return;
-        }
         let l = &cfg.lamps;
-        if l.switchyard && due("yard", 2) {
+        if l.switchyard && matches!(mode, Mode::All | Mode::Yard | Mode::Power) && due("yard", 2) {
             ask(&self.tx, sources::yard);
         }
-        if l.waybill && due("cards", 2) {
+        if l.waybill && matches!(mode, Mode::All | Mode::Add) && due("cards", 2) {
             ask(&self.tx, || sources::cards().into_iter().collect());
         }
-        if l.timetable && due("agenda", 120) {
+        if l.timetable
+            && matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote)
+            && due("agenda", 120)
+        {
             ask(&self.tx, || sources::agenda().into_iter().collect());
         }
-        if l.tannoy && due("tannoy", 2) {
+        if l.tannoy && mode == Mode::All && due("tannoy", 2) {
             ask(&self.tx, || vec![sources::tannoy()]);
         }
-        if l.tablet && due("tablet", 5) {
+        if l.tablet && mode == Mode::All && due("tablet", 5) {
             ask(&self.tx, || vec![sources::tablet()]);
         }
-        if l.layover && due("layover", 5) {
+        if l.layover && matches!(mode, Mode::All | Mode::Power) && due("layover", 5) {
             ask(&self.tx, || vec![sources::layover()]);
         }
-        if l.logbook && due("logbook", 2) {
+        if l.logbook
+            && matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote)
+            && due("logbook", 2)
+        {
             ask(&self.tx, || vec![sources::logbook()]);
         }
     }
@@ -857,6 +1047,9 @@ impl Board {
 
     /// The sources a mode needs that load only when asked.
     fn load_for(self: &Rc<Self>, mode: Mode, text: &str) {
+        if mode != self.cur_mode.get() {
+            self.refresh_for(mode, false);
+        }
         let cfg = self.cfg.borrow().clone();
         match mode {
             Mode::Files | Mode::All => {
@@ -883,9 +1076,22 @@ impl Board {
                     ask(&self.tx, move || vec![sources::docs(&c)]);
                 }
             }
+            Mode::Clip if self.first_ask("clips") => {
+                let (force, prev_mtime) = {
+                    let d = self.data.borrow();
+                    (
+                        d.clip_cache.is_none(),
+                        d.clip_cache.as_ref().and_then(|c| c.mtime),
+                    )
+                };
+                ask(&self.tx, move || {
+                    sources::clips_if_changed(prev_mtime, force)
+                        .into_iter()
+                        .collect()
+                });
+            }
             Mode::Symbols if self.first_ask("symbols") => {
-                let emoji = crate::emoji::load();
-                ask(&self.tx, move || vec![sources::symbols(emoji)]);
+                ask(&self.tx, || vec![sources::symbols(crate::emoji::load())]);
             }
             Mode::Notes | Mode::Capture if self.first_ask("docs") => {
                 let c = cfg.clone();
@@ -957,27 +1163,24 @@ impl Board {
             let out = match syms {
                 Some(syms) => {
                     let all = self.symbol_rows(syms.clone(), &ctx);
-                    let pairs: Vec<(Item, Symbol)> = all
+                    let visible: Vec<usize> = syms
                         .iter()
-                        .zip(syms.iter())
+                        .enumerate()
                         .filter(|(_, s)| grp == SymbolGroup::All || s.group() == grp)
-                        .map(|(it, s)| (it.clone(), s.clone()))
+                        .map(|(i, _)| i)
                         .collect();
-                    let items: Vec<Item> = pairs.iter().map(|(it, _)| it.clone()).collect();
-                    let filtered_syms: Vec<Symbol> = pairs.into_iter().map(|(_, s)| s).collect();
-                    if q.text.is_empty() {
-                        let take_n = max.max(64);
-                        *self.shown_symbols.borrow_mut() =
-                            filtered_syms.into_iter().take(take_n).collect();
-                        items.into_iter().take(take_n).collect()
+                    let take_n = max.max(64);
+                    let chosen: Vec<usize> = if q.text.is_empty() {
+                        visible.into_iter().take(take_n).collect()
                     } else {
-                        let order = matcher::rank(&items, &q.text, |_| 0.0);
-                        let take_n = max.max(64);
-                        let chosen: Vec<usize> = order.into_iter().take(take_n).collect();
-                        *self.shown_symbols.borrow_mut() =
-                            chosen.iter().map(|&i| filtered_syms[i].clone()).collect();
-                        chosen.into_iter().map(|i| items[i].clone()).collect()
-                    }
+                        matcher::rank_indices(&all, &visible, &q.text, |_| 0.0)
+                            .into_iter()
+                            .take(take_n)
+                            .collect()
+                    };
+                    *self.shown_symbols.borrow_mut() =
+                        chosen.iter().map(|&i| syms[i].clone()).collect();
+                    chosen.into_iter().map(|i| all[i].clone()).collect()
                 }
                 None => {
                     self.shown_symbols.borrow_mut().clear();
@@ -1124,11 +1327,10 @@ impl Board {
                         }
                         out.extend(ranked(pool, &q.text, true));
                         if q.text.chars().count() >= 3 && d.files.is_some() {
-                            // A search of the whole index takes tens of ms:
-                            // it runs once typing pauses, not per key.
+                            // Search runs off-thread once typing pauses.
                             let hits = self.mixed_files.borrow();
-                            if hits.0 == q.text {
-                                out.extend(hits.1.iter().cloned());
+                            if hits.0 == d.files_ver && hits.1 == q.text {
+                                out.extend(hits.2.iter().cloned());
                             } else {
                                 drop(hits);
                                 self.search_files_later(q.text.clone());
@@ -1151,10 +1353,31 @@ impl Board {
             Mode::Apps => ranked(d.apps.clone(), &q.text, true),
             Mode::Files => match &d.files {
                 Some(index) if !index.is_empty() => {
-                    let work =
-                        sources::work_roots(&d.repos, self.open.borrow().cwd.as_deref(), now);
-                    let order = files::search(index, &q.text, now, &work, max);
-                    rows::files(index, &order, &ctx)
+                    let cached = self.files_result.borrow();
+                    if cached.0 == d.files_ver && cached.1 == q.text && cached.2 == max {
+                        cached.3.clone()
+                    } else {
+                        let fallback = if cached.0 == d.files_ver && !cached.3.is_empty() {
+                            cached.3.clone()
+                        } else {
+                            vec![say("Searching files…", "")]
+                        };
+                        drop(cached);
+                        let work =
+                            sources::work_roots(&d.repos, self.open.borrow().cwd.as_deref(), now);
+                        self.submit_file_search(FileJobSpec {
+                            mixed: false,
+                            index: index.clone(),
+                            index_ver: d.files_ver,
+                            text: q.text.clone(),
+                            now,
+                            work,
+                            limit: max,
+                            cfg: cfg.clone(),
+                            workspace: here.workspace,
+                        });
+                        fallback
+                    }
                 }
                 Some(_) => vec![say(
                     "The file index is empty",
@@ -1162,56 +1385,67 @@ impl Board {
                 )],
                 None => vec![say("Reading the file index…", "")],
             },
-            Mode::Clip => {
-                let store = Store::new(paths::clip_dir());
-                let entries = store.list(now);
-                let filter = self.clip_filter.get();
-                if entries.is_empty() {
+            Mode::Clip => match &d.clip_cache {
+                None => {
                     self.clip_entries.borrow_mut().clear();
-                    let why = match d.state.as_ref().map(|s| s.recording) {
-                        Some(concourse_core::protocol::Recording::Paused) => {
-                            "History is paused; concourse clip resume records again"
-                        }
-                        Some(concourse_core::protocol::Recording::Off) => {
-                            "History is off in the config"
-                        }
-                        _ => "What you copy shows up here",
-                    };
-                    vec![say("Nothing in clipboard history", why)]
-                } else {
-                    *self.clip_entries.borrow_mut() = entries.clone();
-                    let filtered: Vec<ClipEntry> = entries
+                    vec![say("Loading clipboard history…", "")]
+                }
+                Some(cache) => {
+                    let clip_dir = paths::clip_dir();
+                    let entries: Vec<ClipEntry> = cache
+                        .entries
                         .iter()
-                        .filter(|e| filter.matches(e))
+                        .filter(|e| e.expires.is_none_or(|t| t > now))
                         .cloned()
                         .collect();
-                    if filtered.is_empty() {
-                        vec![say(
-                            "No entries match this filter",
-                            "Pick All or clear the filter pill above",
-                        )]
-                    } else {
-                        let items = rows::clips(&filtered, store.dir(), &ctx);
-                        if q.text.is_empty() {
-                            let mut v = items;
-                            v.sort_by(|a, b| b.boost.total_cmp(&a.boost));
-                            v.truncate(max);
-                            v
-                        } else {
-                            // Search the whole text, not only the preview.
-                            let mut v = items;
-                            for (it, e) in v.iter_mut().zip(&filtered) {
-                                if e.kind == Kind::Text
-                                    && let Some(t) = store.text(e)
-                                {
-                                    it.hay = format!("{} {}", it.hay, t);
-                                }
+                    let filter = self.clip_filter.get();
+                    if entries.is_empty() {
+                        self.clip_entries.borrow_mut().clear();
+                        let why = match d.state.as_ref().map(|s| s.recording) {
+                            Some(concourse_core::protocol::Recording::Paused) => {
+                                "History is paused; concourse clip resume records again"
                             }
-                            ranked(v, &q.text, false)
+                            Some(concourse_core::protocol::Recording::Off) => {
+                                "History is off in the config"
+                            }
+                            _ => "What you copy shows up here",
+                        };
+                        vec![say("Nothing in clipboard history", why)]
+                    } else {
+                        *self.clip_entries.borrow_mut() = entries.clone();
+                        let filtered: Vec<ClipEntry> = entries
+                            .iter()
+                            .filter(|e| filter.matches(e))
+                            .cloned()
+                            .collect();
+                        if filtered.is_empty() {
+                            vec![say(
+                                "No entries match this filter",
+                                "Pick All or clear the filter pill above",
+                            )]
+                        } else {
+                            let items = rows::clips(&filtered, &clip_dir, &ctx);
+                            if q.text.is_empty() {
+                                let mut v = items;
+                                v.sort_by(|a, b| b.boost.total_cmp(&a.boost));
+                                v.truncate(max);
+                                v
+                            } else {
+                                // Search cached 64 KB excerpts without touching disk.
+                                let mut v = items;
+                                for (it, e) in v.iter_mut().zip(&filtered) {
+                                    if e.kind == Kind::Text
+                                        && let Some(t) = cache.excerpts.get(&e.hash)
+                                    {
+                                        it.hay = format!("{} {}", it.hay, t);
+                                    }
+                                }
+                                ranked(v, &q.text, false)
+                            }
                         }
                     }
                 }
-            }
+            },
             Mode::Windows => {
                 if self.open.borrow().alt_tab || !q.text.is_empty() {
                     let v: Vec<Item> = here
@@ -1362,6 +1596,70 @@ impl Board {
         (out, q.mode)
     }
 
+    fn submit_file_search(&self, spec: FileJobSpec) {
+        let key = (spec.mixed, spec.index_ver, spec.text.clone(), spec.limit);
+        if self.files_inflight.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        let epoch = self.files_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.files_inflight.borrow_mut() = Some(key);
+        let mut slot = self.files_worker.borrow_mut();
+        if slot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<FileJob>();
+            let tx_msg = self.tx.clone();
+            let latest = self.files_gen.clone();
+            std::thread::spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        job = newer;
+                    }
+                    if job.epoch != latest.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let order = files::search(&job.index, &job.text, job.now, &job.work, job.limit);
+                    if job.epoch != latest.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let ctx = Ctx {
+                        now: job.now,
+                        config: &job.cfg,
+                        workspace: job.workspace,
+                        paste: job.cfg.clip.paste,
+                    };
+                    let rows = rows::files(&job.index, &order, &ctx);
+                    if tx_msg
+                        .send_blocking(Msg::FilesSearched {
+                            epoch: job.epoch,
+                            mixed: job.mixed,
+                            index_ver: job.index_ver,
+                            text: job.text,
+                            limit: job.limit,
+                            rows,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            *slot = Some(tx);
+        }
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(FileJob {
+                epoch,
+                mixed: spec.mixed,
+                index: spec.index,
+                index_ver: spec.index_ver,
+                text: spec.text,
+                now: spec.now,
+                work: spec.work,
+                limit: spec.limit,
+                cfg: spec.cfg,
+                workspace: spec.workspace,
+            });
+        }
+    }
+
     fn search_files_later(self: &Rc<Self>, text: String) {
         if let Some(id) = self.files_timer.borrow_mut().take() {
             id.remove();
@@ -1372,25 +1670,26 @@ impl Board {
             d.files_timer.borrow_mut().take();
             let now = time::now();
             let cfg = d.cfg.borrow().clone();
-            let ctx = Ctx {
-                now,
-                config: &cfg,
-                workspace: d.here.borrow().workspace,
-                paste: cfg.clip.paste,
-            };
-            let rows = {
+            let workspace = d.here.borrow().workspace;
+            let (index, index_ver, work) = {
                 let data = d.data.borrow();
                 let Some(index) = data.files.clone() else {
                     return;
                 };
                 let work = sources::work_roots(&data.repos, d.open.borrow().cwd.as_deref(), now);
-                let order = files::search(&index, &text, now, &work, MIXED_FILES);
-                rows::files(&index, &order, &ctx)
+                (index, data.files_ver, work)
             };
-            *d.mixed_files.borrow_mut() = (text, rows);
-            if d.drawer.is_open() {
-                d.render();
-            }
+            d.submit_file_search(FileJobSpec {
+                mixed: true,
+                index,
+                index_ver,
+                text,
+                now,
+                work,
+                limit: MIXED_FILES,
+                cfg,
+                workspace,
+            });
         });
         *self.files_timer.borrow_mut() = Some(id);
     }
@@ -1643,6 +1942,20 @@ impl Board {
                 },
             )
         } else {
+            let q = self.cur_query.borrow().clone();
+            let mut highlighter = (!q.is_empty()).then(|| matcher::Highlighter::new(&q));
+            let accent_hex = if highlighter.is_some() {
+                let (ar, ag, ab) = bar_anchor::look::Ink::of(&self.list).accent;
+                format!(
+                    "#{:02x}{:02x}{:02x}",
+                    (ar * 255.0).round() as u8,
+                    (ag * 255.0).round() as u8,
+                    (ab * 255.0).round() as u8
+                )
+            } else {
+                String::new()
+            };
+            let mut idx_buf = Vec::new();
             let mut ws = vec![];
             let mut section: Option<String> = None;
             for (i, it) in items.iter().enumerate() {
@@ -1653,7 +1966,7 @@ impl Board {
                     }
                     section = it.section.clone();
                 }
-                let row = self.row(it, i);
+                let row = self.row(it, i, highlighter.as_mut(), &mut idx_buf, &accent_hex);
                 self.list.append(&row);
                 ws.push(row);
             }
@@ -2363,7 +2676,14 @@ impl Board {
         }
     }
 
-    fn row(self: &Rc<Self>, it: &Item, i: usize) -> gtk::Box {
+    fn row(
+        self: &Rc<Self>,
+        it: &Item,
+        i: usize,
+        highlighter: Option<&mut matcher::Highlighter>,
+        idx_buf: &mut Vec<usize>,
+        accent_hex: &str,
+    ) -> gtk::Box {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.add_css_class("row");
         row.add_css_class("item");
@@ -2381,33 +2701,15 @@ impl Board {
             (it.title.clone(), it.sub.clone())
         };
         let shown_title = concourse_core::text::one_line(&title, 200);
-        let q = self.cur_query.borrow().clone();
         let title_lbl = label("", &["name"]);
-        if !veiled && !q.is_empty() {
-            let idx = matcher::match_indices(&shown_title, &q);
-            if !idx.is_empty() {
-                let (ar, ag, ab) = bar_anchor::look::Ink::of(&self.list).accent;
-                let hex = format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (ar * 255.0).round() as u8,
-                    (ag * 255.0).round() as u8,
-                    (ab * 255.0).round() as u8
-                );
-                let mut markup = String::new();
-                for (ci, ch) in shown_title.chars().enumerate() {
-                    let esc = glib::markup_escape_text(&ch.to_string());
-                    if idx.contains(&ci) {
-                        markup.push_str(&format!(
-                            "<span weight=\"heavy\" underline=\"single\" foreground=\"{hex}\">{esc}</span>"
-                        ));
-                    } else {
-                        markup.push_str(&esc);
-                    }
-                }
-                title_lbl.set_markup(&markup);
-            } else {
-                title_lbl.set_text(&shown_title);
+        if !veiled
+            && let Some(hl) = highlighter
+            && {
+                hl.indices(&shown_title, idx_buf);
+                !idx_buf.is_empty()
             }
+        {
+            title_lbl.set_markup(&highlight_markup(&shown_title, idx_buf, accent_hex));
         } else {
             title_lbl.set_text(&shown_title);
         }
@@ -2509,17 +2811,37 @@ impl Board {
                 wrap.add_css_class("plain");
                 drawing(*art, *tone, 26).upcast()
             }
-            Icon::Image(path) => match self.thumb(path) {
-                Some(tex) => {
-                    let p = gtk::Picture::for_paintable(&tex);
+            Icon::Image(path) => match self.thumbs.borrow().get(path) {
+                Some(Some(tex)) => {
+                    let p = gtk::Picture::for_paintable(tex);
                     p.set_content_fit(gtk::ContentFit::Cover);
                     p.set_can_shrink(true);
                     p.set_size_request(46, 46);
                     p.upcast()
                 }
-                None => {
+                Some(None) => {
                     wrap.add_css_class("plain");
                     text("Im", Tone::Dim)
+                }
+                None => {
+                    let p = gtk::Picture::new();
+                    p.set_content_fit(gtk::ContentFit::Cover);
+                    p.set_can_shrink(true);
+                    p.set_size_request(46, 46);
+                    let mut pending = self.thumb_pending.borrow_mut();
+                    let first = !pending.contains_key(path);
+                    pending.entry(path.clone()).or_default().push(p.downgrade());
+                    drop(pending);
+                    if first {
+                        self.thumb_loader.request(
+                            path.clone(),
+                            96,
+                            96,
+                            self.thumb_gen.get(),
+                            false,
+                        );
+                    }
+                    p.upcast()
                 }
             },
             Icon::Swatch(r, g, b) => preview::color_swatch(*r, *g, *b, 46, 46, 10.0).upcast(),
@@ -2532,16 +2854,21 @@ impl Board {
         wrap.upcast()
     }
 
-    fn thumb(&self, path: &PathBuf) -> Option<gdk::Texture> {
-        if let Some(t) = self.thumbs.borrow().get(path) {
-            return t.clone();
+    fn apply_thumb(&self, epoch: u64, path: PathBuf, img: Option<DecodedThumb>) {
+        if epoch != self.thumb_gen.get() {
+            return;
         }
-        #[allow(deprecated)]
-        let t = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(path, 96, 96, true)
-            .ok()
-            .map(|p| gdk::Texture::for_pixbuf(&p));
-        self.thumbs.borrow_mut().insert(path.clone(), t.clone());
-        t
+        let tex = img.map(preview::to_texture);
+        self.thumbs.borrow_mut().insert(path.clone(), tex.clone());
+        if let Some(waiters) = self.thumb_pending.borrow_mut().remove(&path)
+            && let Some(tex) = tex
+        {
+            for w in waiters {
+                if let Some(pic) = w.upgrade() {
+                    pic.set_paintable(Some(&tex));
+                }
+            }
+        }
     }
 
     fn mark_selected(&self) {
@@ -2870,7 +3197,11 @@ impl Board {
         self.again.borrow_mut().reset();
         self.entry.set_placeholder_text(Some(mode.placeholder()));
         self.selected.set(0);
+        self.suppress_changed.set(true);
         self.entry.set_text("");
+        self.suppress_changed.set(false);
+        self.cur_mode.set(mode);
+        self.refresh_for(mode, false);
         self.render();
         self.scroller.vadjustment().set_value(0.0);
         if mode == Mode::Yard {
@@ -3043,7 +3374,15 @@ impl Board {
             Action::ClipPin(hash) => {
                 let r = Store::new(paths::clip_dir())
                     .set_pinned(&hash, None, time::now())
-                    .map(|_| ())
+                    .map(|to| {
+                        let mut d = self.data.borrow_mut();
+                        if let Some(cache) = d.clip_cache.as_mut() {
+                            for e in cache.entries.iter_mut().filter(|e| e.hash == hash) {
+                                e.pinned = to;
+                            }
+                        }
+                        d.asked.remove("clips");
+                    })
                     .map_err(|e| e.to_string());
                 self.render();
                 r
@@ -3051,7 +3390,17 @@ impl Board {
             Action::ClipForget(hash) => {
                 let r = Store::new(paths::clip_dir())
                     .forget(&hash, time::now())
+                    .map(|()| {
+                        let mut d = self.data.borrow_mut();
+                        if let Some(cache) = d.clip_cache.as_mut() {
+                            cache.entries.retain(|e| e.hash != hash);
+                            cache.excerpts.remove(&hash);
+                        }
+                        d.asked.remove("clips");
+                    })
                     .map_err(|e| e.to_string());
+                self.clip_entries.borrow_mut().retain(|e| e.hash != hash);
+                self.clear_thumbs();
                 self.render();
                 r
             }
@@ -3099,6 +3448,57 @@ impl Board {
                 paste = act::is_agent_window(&cfg, &self.here.borrow().class);
                 act::copy(text.as_bytes(), None)
             }
+            Action::DocForAgent { path, line, send } => {
+                let cached =
+                    self.data.borrow().docs.as_ref().and_then(|docs| {
+                        docs.iter().find(|d| d.path == path).map(|d| d.body.clone())
+                    });
+                let body = cached.or_else(|| std::fs::read_to_string(&path).ok());
+                match body {
+                    Some(b) => {
+                        let text = docs::format_body_for_agent(&path, &b, line, false);
+                        if send {
+                            paste = act::is_agent_window(&cfg, &self.here.borrow().class);
+                        }
+                        act::copy(text.as_bytes(), None)
+                    }
+                    None => Err(format!("{}: cannot read note", path.display())),
+                }
+            }
+            Action::MeetingCopy {
+                recording,
+                title,
+                transcript_only,
+            } => {
+                if transcript_only {
+                    match recording
+                        .transcript_path
+                        .as_deref()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                    {
+                        Some(tx) => act::copy(lamps::clean_transcript(&tx).as_bytes(), None),
+                        None => Err("transcript unavailable".into()),
+                    }
+                } else {
+                    let marks = lamps::read_meeting_marks(std::path::Path::new(&recording.path));
+                    let brief = recording
+                        .brief_path
+                        .as_deref()
+                        .and_then(|p| std::fs::read_to_string(p).ok());
+                    let tx = recording
+                        .transcript_path
+                        .as_deref()
+                        .and_then(|p| std::fs::read_to_string(p).ok());
+                    let text = lamps::format_meeting_for_agent(
+                        &title,
+                        &recording,
+                        brief.as_deref(),
+                        &marks,
+                        tx.as_deref(),
+                    );
+                    act::copy(text.as_bytes(), None)
+                }
+            }
             Action::CaptureNote {
                 target,
                 heading,
@@ -3126,13 +3526,18 @@ impl Board {
                 Err(e) => Err(format!("capture: {e}")),
             },
             Action::SaveMeetingNote {
-                recording_path: _,
+                recording_path,
                 title,
                 started,
                 brief_path,
                 transcript_path,
                 marks,
             } => {
+                let marks = if marks.is_empty() {
+                    lamps::read_meeting_marks(&recording_path)
+                } else {
+                    marks
+                };
                 let root = paths::expand(&cfg.notes.root);
                 match capture::save_meeting_note(
                     &root,
@@ -3172,6 +3577,79 @@ impl Board {
             Ok(()) => {}
         }
     }
+}
+
+struct FileJobSpec {
+    mixed: bool,
+    index: Arc<FileIndex>,
+    index_ver: u64,
+    text: String,
+    now: f64,
+    work: Vec<PathBuf>,
+    limit: usize,
+    cfg: Config,
+    workspace: i64,
+}
+
+fn part_used_in(part: &Part, mode: Mode) -> bool {
+    match part {
+        Part::Daemon(_) => true,
+        Part::Apps(_) => matches!(mode, Mode::All | Mode::Apps),
+        Part::Binds(_) => mode == Mode::All,
+        Part::Yard(_) | Part::Summary(_) => matches!(mode, Mode::All | Mode::Yard | Mode::Power),
+        Part::Cards(_) => matches!(mode, Mode::All | Mode::Add),
+        Part::Repos(_) => matches!(mode, Mode::All | Mode::Files),
+        Part::Agenda(_) => matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote),
+        Part::Tannoy(_) | Part::Tablet(_) => mode == Mode::All,
+        Part::Layover(_) => matches!(mode, Mode::All | Mode::Power),
+        Part::Files(_) => matches!(mode, Mode::All | Mode::Files),
+        Part::Clips(_) => mode == Mode::Clip,
+        Part::Docs(_) => matches!(mode, Mode::All | Mode::Notes | Mode::Capture),
+        Part::Symbols(_) => mode == Mode::Symbols,
+        Part::Notifs(_) => mode == Mode::Notifs,
+        Part::Logbook(_) => matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote),
+    }
+}
+
+fn highlight_markup(title: &str, indices: &[usize], hex: &str) -> String {
+    let runs = matcher::merge_runs(indices);
+    let mut out = String::with_capacity(title.len() + runs.len() * 64);
+    let mut char_pos = 0usize;
+    let mut byte_pos = 0usize;
+    let mut chars = title.char_indices();
+    let advance_to = |target: usize,
+                      char_pos: &mut usize,
+                      byte_pos: &mut usize,
+                      chars: &mut std::str::CharIndices<'_>| {
+        while *char_pos < target {
+            let Some((_, ch)) = chars.next() else {
+                break;
+            };
+            *byte_pos += ch.len_utf8();
+            *char_pos += 1;
+        }
+        *byte_pos
+    };
+    for (start, end) in runs {
+        let plain_from = byte_pos;
+        let plain_to = advance_to(start, &mut char_pos, &mut byte_pos, &mut chars);
+        if plain_to > plain_from {
+            out.push_str(&glib::markup_escape_text(&title[plain_from..plain_to]));
+        }
+        let hi_from = byte_pos;
+        let hi_to = advance_to(end, &mut char_pos, &mut byte_pos, &mut chars);
+        if hi_to > hi_from {
+            out.push_str("<span weight=\"heavy\" underline=\"single\" foreground=\"");
+            out.push_str(hex);
+            out.push_str("\">");
+            out.push_str(&glib::markup_escape_text(&title[hi_from..hi_to]));
+            out.push_str("</span>");
+        }
+    }
+    if byte_pos < title.len() {
+        out.push_str(&glib::markup_escape_text(&title[byte_pos..]));
+    }
+    out
 }
 
 /// What a first press is remembered by.
