@@ -162,11 +162,17 @@ while a screen share hides previews or you paused it, red when the watcher
 is down. A click opens the history; a right click pauses it for 30
 minutes or resumes it. Its tooltip also says which keys open the launcher.
 
-While Hyprland reports a screen capture, clipboard, window and notification
+While the screen is shared or recorded, clipboard, window and notification
 rows are blurred, and what is blurred is stand-in text, so a recording has
 nothing to recover. Their keys still work. After a share in the last four
 hours, each open blurs them for a moment until the daemon says no share
 started. Apps, binds, tasks, repos and files are never blurred.
+
+The daemon hears of a share from PipeWire (portal casts: a call, OBS), from
+[Logbook](https://github.com/Lamproom/logbook) (its screen recordings) and
+from the compositor (programs that copy the screen themselves, on Hyprland
+and niri). When PipeWire does not answer, `concourse doctor` fails, the log
+says why, and each open blurs those rows for a moment, as after a share.
 
 ## Scripts
 
@@ -185,7 +191,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-concourse-bin
 systemctl --user enable --now concourse.service
 ```
 
-    sudo pacman -S --needed gtk4 gtk4-layer-shell wl-clipboard wtype fd
+    sudo pacman -S --needed gtk4 gtk4-layer-shell libpipewire clang wl-clipboard wtype fd
     git clone https://github.com/Lamproom/concourse.git ~/Sites/concourse
     cd ~/Sites/concourse && cargo build --release
     install -Dm755 target/release/concourse target/release/concourse-board -t ~/.local/bin/

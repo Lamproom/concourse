@@ -18,7 +18,7 @@ the clipboard daemon and the waybar lamp.
   (`lamps.rs`), the share verdict (`share.rs`), the socket protocol and the
   bar line. No UI. `proc.rs` is the one place that starts processes.
 - `concourse`: the CLI, the daemon (`daemon.rs`: wl-paste watchers, the
-  Hyprland event socket, the fd indexer) and the waybar module. `__store` is
+  screen share watch, the fd indexer) and the waybar module. `__store` is
   what wl-paste runs for each copy.
 - `concourse-board`: the GTK4 box. `sources.rs` reads each source on a
   thread; `board.rs` draws rows and handles keys; `tiles.rs` draws the tile

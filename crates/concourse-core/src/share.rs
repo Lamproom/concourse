@@ -1,16 +1,23 @@
-//! Screen shares, from Hyprland's event socket: `screencast>>1,KIND` when a
-//! client starts copying the screen, `screencast>>0,KIND` when it stops or
-//! copies no frame for half a second. A share of a screen that stands still
-//! therefore looks stopped until something moves, so a stop is only trusted
-//! after the box has opened (which moves something) and no start followed.
+//! Screen shares, from two sources that each see what the other cannot.
 //!
-//! [`Shares`] counts starts and stops and remembers when the screen was last
-//! copied. The box asks [`Shares::verdict`] as it opens:
+//! PipeWire's graph and Logbook ([`Shares::live`]) say outright whether a
+//! portal cast or a recording runs, a still screen included.
+//!
+//! The compositor also sees clients that copy the screen themselves, but
+//! says less about them. Hyprland's event socket has `screencast>>1,KIND`
+//! when a client starts copying the screen, `screencast>>0,KIND` when it
+//! stops or copies no frame for half a second. A share of a screen that
+//! stands still therefore looks stopped until something moves, so a stop is
+//! only trusted after the box has opened (which moves something) and no
+//! start followed.
+//!
+//! [`Shares`] keeps both and remembers when the screen was last copied. The
+//! box asks [`Shares::verdict`] as it opens:
 //!
 //! - `Sharing`: hide private text.
-//! - `Probe`: a share ended recently, so it may only be standing still.
-//!   Open with private text hidden; if no start arrives within
-//!   [`PROBE_SECS`] of the box appearing, show it.
+//! - `Probe`: a share ended recently, so it may only be standing still, or
+//!   PipeWire does not answer. Open with private text hidden; if no start
+//!   arrives within [`PROBE_SECS`] of the box appearing, show it.
 //! - `Clear`: show everything.
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +41,12 @@ pub enum Verdict {
 
 #[derive(Debug, Default)]
 pub struct Shares {
+    /// The compositor's running copies, by kind.
     running: BTreeMap<String, u32>,
+    /// PipeWire or Logbook says the screen is cast or recorded now.
+    live: bool,
+    /// PipeWire does not answer, so `live` may be missing a share.
+    blind: bool,
     /// The last stop or start.
     last_seen: Option<f64>,
     last_stop: Option<f64>,
@@ -58,15 +70,32 @@ impl Shares {
         true
     }
 
+    /// Takes what PipeWire and Logbook say: whether the screen is cast or
+    /// recorded, and whether PipeWire answers at all. One that goes away
+    /// during a share counts as a share that just ended.
+    pub fn live(&mut self, active: bool, connected: bool, now: f64) {
+        if self.live && !active {
+            self.last_stop = Some(now);
+        }
+        if self.live || active {
+            self.last_seen = Some(now);
+        }
+        self.live = active;
+        self.blind = !connected;
+    }
+
+    fn running(&self) -> bool {
+        self.live || self.running.values().any(|n| *n > 0)
+    }
+
     pub fn busy(&self, now: f64) -> bool {
-        self.running.values().any(|n| *n > 0)
-            || self.last_stop.is_some_and(|t| now - t < GRACE_SECS)
+        self.running() || self.last_stop.is_some_and(|t| now - t < GRACE_SECS)
     }
 
     pub fn verdict(&self, now: f64) -> Verdict {
         if self.busy(now) {
             Verdict::Sharing
-        } else if self.last_seen.is_some_and(|t| now - t < RECENT_SECS) {
+        } else if self.blind || self.last_seen.is_some_and(|t| now - t < RECENT_SECS) {
             Verdict::Probe
         } else {
             Verdict::Clear
@@ -80,7 +109,7 @@ impl Shares {
 
     /// Next timestamp when `verdict(now)` can change without new events.
     pub fn next_transition(&self, now: f64) -> Option<f64> {
-        if self.running.values().any(|n| *n > 0) {
+        if self.running() {
             return None;
         }
         if let Some(stop) = self.last_stop {
@@ -98,13 +127,12 @@ impl Shares {
         None
     }
 
-    /// Takes over from a daemon that restarted without knowing what came
-    /// before: probe for the next few hours.
-    pub fn unsure(now: f64) -> Shares {
-        Shares {
-            last_seen: Some(now),
-            ..Shares::default()
-        }
+    /// The compositor was not heard for a while, so what it said no longer
+    /// counts: probe for the next few hours. PipeWire's word stands.
+    pub fn unsure(&mut self, now: f64) {
+        self.running.clear();
+        self.last_stop = None;
+        self.last_seen = Some(now);
     }
 }
 
@@ -156,6 +184,38 @@ mod tests {
         assert_eq!(s.next_transition(30.0), Some(20.0 + RECENT_SECS));
         assert_eq!(s.verdict(20.0 + RECENT_SECS + 1.0), Verdict::Clear);
         assert_eq!(s.next_transition(20.0 + RECENT_SECS + 1.0), None);
+    }
+
+    #[test]
+    fn a_live_share_needs_no_probe() {
+        let mut s = Shares::default();
+        s.live(false, true, 0.0);
+        assert_eq!(s.verdict(0.0), Verdict::Clear);
+        s.live(true, true, 10.0);
+        assert_eq!(s.verdict(10.0), Verdict::Sharing);
+        // Hyprland calls a still screen stopped, and may restart: PipeWire
+        // knows better.
+        s.feed("screencast>>1,0", 11.0);
+        s.feed("screencast>>0,0", 12.0);
+        s.unsure(13.0);
+        assert_eq!(s.verdict(1000.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(1000.0), None);
+        s.live(false, true, 1000.0);
+        assert_eq!(s.verdict(1001.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(1001.0), Some(1000.0 + GRACE_SECS));
+        assert_eq!(s.verdict(1003.0), Verdict::Probe);
+    }
+
+    #[test]
+    fn a_pipewire_that_is_gone_is_never_clear() {
+        let mut s = Shares::default();
+        s.live(false, false, 0.0);
+        assert_eq!(s.verdict(2.0 * RECENT_SECS), Verdict::Probe);
+        // Logbook still says what it knows.
+        s.live(true, false, 1.0);
+        assert_eq!(s.verdict(1.0), Verdict::Sharing);
+        s.live(false, true, 2.0);
+        assert_eq!(s.verdict(3.0 + RECENT_SECS), Verdict::Clear);
     }
 
     #[test]

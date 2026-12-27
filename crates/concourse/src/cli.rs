@@ -224,6 +224,8 @@ pub fn status(json: bool) -> i32 {
                     "screen: {}",
                     match s.share {
                         Verdict::Clear => "not shared",
+                        Verdict::Probe if !s.screen.pipewire =>
+                            "maybe shared (previews hide until a check passes)",
                         Verdict::Probe =>
                             "shared earlier today (previews hide until a check passes)",
                         Verdict::Sharing => "shared now (previews hidden)",
@@ -238,7 +240,7 @@ pub fn status(json: bool) -> i32 {
                     s.files,
                     if s.indexing { " (rebuilding now)" } else { "" }
                 );
-                if let Some(p) = &s.problem {
+                for p in s.problem.iter().chain(&s.screen.problem()) {
                     println!("problem: {p}");
                 }
             }
@@ -325,6 +327,15 @@ pub fn doctor() -> i32 {
                 s.recording != Recording::Broken,
                 "daemon and clipboard watcher",
                 s.problem.as_deref().unwrap_or("not recording"),
+            );
+            let blind = s.screen.problem();
+            check(
+                blind.is_none(),
+                "screen share watch (PipeWire)",
+                &format!(
+                    "{}: systemctl --user status pipewire",
+                    blind.as_deref().unwrap_or_default()
+                ),
             );
             if s.version != concourse_core::VERSION {
                 check(

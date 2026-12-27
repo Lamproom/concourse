@@ -101,6 +101,7 @@ mod tests {
             recording,
             paused_until: Some(1800.0),
             share,
+            screen: Default::default(),
             clips: 7,
             files: 0,
             indexed_at: None,

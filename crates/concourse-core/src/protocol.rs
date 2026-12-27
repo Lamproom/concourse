@@ -41,6 +41,30 @@ pub enum Recording {
     Broken,
 }
 
+/// The PipeWire and Logbook half of the screen share watch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ScreenWatch {
+    /// PipeWire answers. Without it a share may go unseen.
+    pub pipewire: bool,
+    /// The nodes that cast the screen now.
+    pub sources: Vec<String>,
+    /// Logbook records the screen.
+    pub logbook: bool,
+    /// Why PipeWire does not answer; None until it was first heard from.
+    pub error: Option<String>,
+}
+
+impl ScreenWatch {
+    /// What is wrong with it, or nothing.
+    pub fn problem(&self) -> Option<String> {
+        (!self.pipewire).then(|| {
+            let why = self.error.as_deref().unwrap_or("no answer yet");
+            format!("PipeWire is not watched ({why}), so a screen share may go unseen")
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct State {
     pub version: String,
@@ -48,6 +72,8 @@ pub struct State {
     /// Seconds since 1970; 0 for "until resumed".
     pub paused_until: Option<f64>,
     pub share: Verdict,
+    #[serde(default)]
+    pub screen: ScreenWatch,
     /// Entries in clipboard history.
     pub clips: usize,
     /// Paths in the file index, and when it was written.

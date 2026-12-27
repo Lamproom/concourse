@@ -2,7 +2,8 @@
 //!
 //! - clipboard history: two `wl-paste --watch` children (text and images)
 //!   hand each copy to `concourse __store`;
-//! - the screen share watch, from Hyprland's event socket;
+//! - the screen share watch, from PipeWire and Logbook, and from the
+//!   compositor for clients that copy the screen themselves;
 //! - the file index, rebuilt with `fd` when the box asks and every few
 //!   minutes;
 //!
@@ -10,10 +11,11 @@
 //! folder: a second exits with 75. When its binary is replaced it exits
 //! 0, and systemd (or the next `concourse bar`) starts the new one.
 
+use bar_anchor::screencast::{self, WatchHandle, WatchUpdate};
 use concourse_core::clip::Store;
 use concourse_core::config::Config;
 use concourse_core::proc;
-use concourse_core::protocol::{Recording, Request, State};
+use concourse_core::protocol::{Recording, Request, ScreenWatch, State};
 use concourse_core::share::Shares;
 use concourse_core::{files, paths, time};
 use std::fs::OpenOptions;
@@ -92,6 +94,7 @@ pub fn unit(verb: &str) -> bool {
 struct Inner {
     paused_until: Option<f64>,
     shares: Shares,
+    screen: ScreenWatch,
     /// Why the clipboard watcher is down, while it is.
     watcher: Option<String>,
     config_problem: Option<String>,
@@ -110,6 +113,9 @@ struct Inner {
 struct SharedState {
     inner: Mutex<Inner>,
     wake: Condvar,
+    /// The PipeWire and Logbook watch, until [`leave`] stops it. Its callback
+    /// takes `inner`, so never drop it with that locked.
+    screen: Mutex<Option<WatchHandle>>,
 }
 
 type Shared = Arc<SharedState>;
@@ -129,6 +135,7 @@ fn state(i: &Inner, now: f64) -> State {
         recording,
         paused_until: i.paused_until.filter(|t| *t == 0.0 || *t > now),
         share: i.shares.verdict(now),
+        screen: i.screen.clone(),
         clips: i.clips,
         files: i.files,
         indexed_at: i.indexed_at,
@@ -207,6 +214,7 @@ pub fn run() -> i32 {
             ..Inner::default()
         }),
         wake: Condvar::new(),
+        screen: Mutex::new(None),
     });
     if cfg.clip.record {
         for kind in ["text", "image"] {
@@ -219,8 +227,13 @@ pub fn run() -> i32 {
         std::thread::spawn(move || watch_clip_dir(d));
     }
     {
+        let shared = d.clone();
+        let watch = screencast::watch(move |u| hear_screen(&shared, u));
+        *d.screen.lock().unwrap() = Some(watch);
+    }
+    {
         let d = d.clone();
-        std::thread::spawn(move || watch_screencast(d));
+        std::thread::spawn(move || watch_compositor_screencast(d));
     }
     let (index_tx, index_rx) = mpsc::channel::<u64>();
     {
@@ -244,7 +257,10 @@ pub fn run() -> i32 {
         let d = d.clone();
         std::thread::spawn(move || ticker(d));
     }
-    std::thread::spawn(watch_own_binary);
+    {
+        let d = d.clone();
+        std::thread::spawn(move || watch_own_binary(d));
+    }
     eprintln!("concourse {}: daemon up", concourse_core::VERSION);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -296,7 +312,7 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
         return;
     }
     match req {
-        Request::Quit => std::process::exit(0),
+        Request::Quit => leave(&d),
         Request::Subscribe => {
             let (tx, rx) = mpsc::channel();
             d.inner.lock().unwrap().subscribers.push(tx);
@@ -309,6 +325,14 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
         }
         _ => {}
     }
+}
+
+/// Stops the screen watch, so PipeWire and Logbook see their client go
+/// properly, and exits.
+fn leave(d: &Shared) -> ! {
+    let watch = d.screen.lock().unwrap().take();
+    drop(watch);
+    std::process::exit(0)
 }
 
 fn read_pause() -> Option<f64> {
@@ -419,7 +443,40 @@ fn watch_clipboard(d: Shared, kind: &'static str) {
     }
 }
 
-fn watch_screencast(d: Shared) {
+/// Takes one report of the PipeWire and Logbook watch, on its thread.
+fn hear_screen(d: &Shared, u: WatchUpdate) {
+    let said = d.inner.lock().unwrap().hear_screen(u, time::now());
+    if let Some(line) = said {
+        eprintln!("concourse: {line}");
+    }
+    d.wake.notify_all();
+    publish(d);
+}
+
+impl Inner {
+    /// Returns what to log: PipeWire going away, and coming back.
+    fn hear_screen(&mut self, u: WatchUpdate, now: f64) -> Option<String> {
+        self.shares.live(u.is_active(), u.pw_connected, now);
+        let new = ScreenWatch {
+            pipewire: u.pw_connected,
+            sources: u.pw_sources,
+            logbook: u.logbook_active,
+            error: u.error,
+        };
+        let old = std::mem::replace(&mut self.screen, new);
+        if self.screen.error.is_some() && self.screen.error != old.error {
+            self.screen.problem()
+        } else if self.screen.pipewire && old.error.is_some() {
+            Some("PipeWire is watched for screen shares again".into())
+        } else {
+            None
+        }
+    }
+}
+
+/// What the compositor says of screen copies: PipeWire never sees a client
+/// that copies the screen through a Wayland protocol.
+fn watch_compositor_screencast(d: Shared) {
     let mut first = true;
     let mut logged_unsupported = false;
     loop {
@@ -430,7 +487,7 @@ fn watch_screencast(d: Shared) {
                 {
                     if !first {
                         // What happened while we were away is unknown.
-                        d.inner.lock().unwrap().shares = Shares::unsure(time::now());
+                        d.inner.lock().unwrap().shares.unsure(time::now());
                         d.wake.notify_all();
                         publish(&d);
                     }
@@ -490,10 +547,11 @@ fn watch_screencast(d: Shared) {
                 if !logged_unsupported {
                     logged_unsupported = true;
                     eprintln!(
-                        "concourse: screen-share detection unsupported on {compositor}: {reason}"
+                        "concourse: {compositor} does not report screen copies ({reason}); \
+                         only PipeWire and Logbook are watched"
                     );
                 }
-                d.inner.lock().unwrap().shares = Shares::unsure(time::now());
+                d.inner.lock().unwrap().shares.unsure(time::now());
                 d.wake.notify_all();
                 publish(&d);
                 std::thread::sleep(Duration::from_secs(30));
@@ -785,7 +843,7 @@ fn ticker(d: Shared) {
 }
 
 /// Leaves when the binary is replaced (an upgrade), so the new one runs.
-fn watch_own_binary() {
+fn watch_own_binary(d: Shared) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
@@ -799,7 +857,7 @@ fn watch_own_binary() {
             .unwrap_or(false);
         if gone || stamp(&exe) != first {
             eprintln!("concourse: the binary changed; leaving for the new one");
-            std::process::exit(0);
+            leave(&d);
         }
     }
 }
@@ -830,6 +888,42 @@ mod tests {
         std::fs::write(&p, &data).unwrap();
         assert_eq!(count_lines(&p), 5);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn losing_pipewire_is_said_and_never_looks_clear() {
+        use concourse_core::share::Verdict;
+        let up = WatchUpdate {
+            pw_connected: true,
+            ..Default::default()
+        };
+        let down = |why: &str| WatchUpdate {
+            error: Some(why.into()),
+            ..Default::default()
+        };
+        let mut i = Inner::default();
+        assert_eq!(i.hear_screen(up.clone(), 0.0), None);
+        assert_eq!(state(&i, 0.0).share, Verdict::Clear);
+        assert_eq!(state(&i, 0.0).screen.problem(), None);
+
+        let said = i.hear_screen(down("gone"), 1.0).unwrap();
+        assert!(said.contains("gone"), "{said}");
+        assert_eq!(i.hear_screen(down("gone"), 2.0), None);
+        let s = state(&i, 2.0);
+        assert_eq!(s.share, Verdict::Probe);
+        assert_eq!(s.screen.problem(), Some(said));
+
+        assert!(i.hear_screen(up, 3.0).is_some());
+        assert_eq!(state(&i, 3.0).share, Verdict::Clear);
+
+        let cast = WatchUpdate {
+            pw_connected: true,
+            pw_active: true,
+            pw_sources: vec!["xdph".into()],
+            ..Default::default()
+        };
+        assert_eq!(i.hear_screen(cast, 4.0), None);
+        assert_eq!(state(&i, 4.0).share, Verdict::Sharing);
     }
 
     #[test]
