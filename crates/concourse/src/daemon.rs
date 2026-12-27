@@ -211,7 +211,7 @@ pub fn run() -> i32 {
             files: count_lines(&paths::files_index()),
             clips,
             next_expiry,
-            ..Inner::default()
+            ..Inner::starting(now)
         }),
         wake: Condvar::new(),
         screen: Mutex::new(None),
@@ -454,6 +454,13 @@ fn hear_screen(d: &Shared, u: WatchUpdate) {
 }
 
 impl Inner {
+    /// A daemon that has not heard from PipeWire yet, so a share may run.
+    fn starting(now: f64) -> Inner {
+        let mut i = Inner::default();
+        i.shares.live(false, false, now);
+        i
+    }
+
     /// Returns what to log: PipeWire going away, and coming back.
     fn hear_screen(&mut self, u: WatchUpdate, now: f64) -> Option<String> {
         self.shares.live(u.is_active(), u.pw_connected, now);
@@ -886,6 +893,22 @@ mod tests {
         std::fs::write(&p, &data).unwrap();
         assert_eq!(count_lines(&p), 5);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_starting_daemon_is_not_clear_until_pipewire_answers() {
+        use concourse_core::share::Verdict;
+        let mut i = Inner::starting(0.0);
+        assert_eq!(state(&i, 0.0).share, Verdict::Probe);
+        // Logbook answering first settles nothing.
+        i.hear_screen(WatchUpdate::default(), 1.0);
+        assert_eq!(state(&i, 1.0).share, Verdict::Probe);
+        let up = WatchUpdate {
+            pw_connected: true,
+            ..Default::default()
+        };
+        assert_eq!(i.hear_screen(up, 2.0), None);
+        assert_eq!(state(&i, 2.0).share, Verdict::Clear);
     }
 
     #[test]
