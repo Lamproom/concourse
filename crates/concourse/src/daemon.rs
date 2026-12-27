@@ -474,6 +474,21 @@ impl Inner {
     }
 }
 
+/// Takes niri's answer to whether the screen is cast.
+fn hear_niri(d: &Shared, status: &bar_anchor::ScreencastStatus) {
+    let active = matches!(status, bar_anchor::ScreencastStatus::Active { .. });
+    let changed = d
+        .inner
+        .lock()
+        .unwrap()
+        .shares
+        .set_compositor("niri", active, time::now());
+    if changed {
+        d.wake.notify_all();
+        publish(d);
+    }
+}
+
 /// What the compositor says of screen copies: PipeWire never sees a client
 /// that copies the screen through a Wayland protocol.
 fn watch_compositor_screencast(d: Shared) {
@@ -505,17 +520,7 @@ fn watch_compositor_screencast(d: Shared) {
                 status @ (bar_anchor::ScreencastStatus::Active { .. }
                 | bar_anchor::ScreencastStatus::Inactive),
             ) => {
-                let mut was_active = matches!(status, bar_anchor::ScreencastStatus::Active { .. });
-                if was_active
-                    && d.inner
-                        .lock()
-                        .unwrap()
-                        .shares
-                        .feed("screencast>>1,niri", time::now())
-                {
-                    d.wake.notify_all();
-                    publish(&d);
-                }
+                hear_niri(&d, &status);
                 if let Some(sock) = bar_anchor::niri::socket()
                     && let Ok(mut s) = UnixStream::connect(&sock)
                     && std::io::Write::write_all(&mut s, b"\"EventStream\"\n").is_ok()
@@ -525,23 +530,12 @@ fn watch_compositor_screencast(d: Shared) {
                         if line.contains("Cast")
                             && let Ok(st) = bar_anchor::screencasting()
                         {
-                            let now_active =
-                                matches!(st, bar_anchor::ScreencastStatus::Active { .. });
-                            if now_active != was_active {
-                                was_active = now_active;
-                                let ev = if now_active {
-                                    "screencast>>1,niri"
-                                } else {
-                                    "screencast>>0,niri"
-                                };
-                                if d.inner.lock().unwrap().shares.feed(ev, time::now()) {
-                                    d.wake.notify_all();
-                                    publish(&d);
-                                }
-                            }
+                            hear_niri(&d, &st);
                         }
                     }
                 }
+                // The stream ended. The last word stands for the 2 s until
+                // niri is asked again, so a cast that goes on never blinks.
             }
             Ok(bar_anchor::ScreencastStatus::Unsupported { compositor, reason }) => {
                 if !logged_unsupported {
@@ -560,7 +554,8 @@ fn watch_compositor_screencast(d: Shared) {
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }
-            Err(_) => {}
+            // Nothing says a niri cast still runs, and niri may be gone.
+            Err(_) => hear_niri(&d, &bar_anchor::ScreencastStatus::Inactive),
         }
         std::thread::sleep(Duration::from_secs(2));
     }

@@ -70,6 +70,22 @@ impl Shares {
         true
     }
 
+    /// Takes whether a compositor that can be asked (niri) says the screen is
+    /// copied now. Saying the same again changes nothing, so it can be asked
+    /// after every reconnect. Returns whether anything changed.
+    pub fn set_compositor(&mut self, kind: &str, active: bool, now: f64) -> bool {
+        let was = self.running.get(kind).is_some_and(|n| *n > 0);
+        if was == active {
+            return false;
+        }
+        self.running.insert(kind.to_string(), u32::from(active));
+        if !active {
+            self.last_stop = Some(now);
+        }
+        self.last_seen = Some(now);
+        true
+    }
+
     /// Takes what PipeWire and Logbook say: whether the screen is cast or
     /// recorded, and whether PipeWire answers at all. One that goes away
     /// during a share counts as a share that just ended.
@@ -225,6 +241,32 @@ mod tests {
         assert_eq!(s.verdict(1.0), Verdict::Sharing);
         s.live(false, true, 2.0);
         assert_eq!(s.verdict(3.0 + RECENT_SECS), Verdict::Clear);
+    }
+
+    #[test]
+    fn a_compositor_asked_twice_counts_once() {
+        let mut s = Shares::default();
+        assert!(!s.set_compositor("niri", false, 0.0));
+        assert_eq!(s.verdict(0.0), Verdict::Clear);
+        assert_eq!(s.last_seen(), None);
+        // Asked again after each reconnect while one cast runs.
+        assert!(s.set_compositor("niri", true, 10.0));
+        assert!(!s.set_compositor("niri", true, 20.0));
+        assert!(!s.set_compositor("niri", true, 30.0));
+        assert_eq!(s.verdict(1000.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(1000.0), None);
+        // One stop ends it, and only the first counts as the stop.
+        assert!(s.set_compositor("niri", false, 1000.0));
+        assert!(!s.set_compositor("niri", false, 1010.0));
+        assert_eq!(s.verdict(1001.0), Verdict::Sharing);
+        assert_eq!(s.next_transition(1001.0), Some(1000.0 + GRACE_SECS));
+        assert_eq!(s.verdict(1003.0), Verdict::Probe);
+        assert_eq!(s.verdict(1000.0 + RECENT_SECS), Verdict::Clear);
+        // Dropped with the compositor, it starts over.
+        assert!(s.set_compositor("niri", true, 20_000.0));
+        assert!(s.forget_compositor());
+        assert!(!s.set_compositor("niri", false, 20_001.0));
+        assert!(!s.busy(20_001.0));
     }
 
     /// Sway reports no copies, and the daemon asks it again and again.
