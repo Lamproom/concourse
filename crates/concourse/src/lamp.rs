@@ -3,7 +3,7 @@
 //! tries again.
 
 use concourse_core::protocol::{Request, State};
-use concourse_core::{bar, hypr, paths, proc, time};
+use concourse_core::{bar, hypr, paths, time};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -58,11 +58,28 @@ pub fn run() -> i32 {
     }
 }
 
-/// The keys Hyprland opens the launcher with, or none when it has no such
-/// bind (or the config builds it from variables).
+/// The keys the compositor opens the launcher with, or none when unsupported
+/// or when no such plain bind exists.
 fn launcher_keys() -> Option<String> {
-    let json = proc::output(&["hyprctl", "binds", "-j"], Duration::from_secs(2)).ok()?;
-    let raw: Vec<hypr::RawBind> = serde_json::from_str(&json).ok()?;
-    let lua = hypr::read_lua_binds(&paths::expand("~/.config/hypr"));
+    let list = bar_anchor::binds().ok()?;
+    let mut lua = std::collections::BTreeMap::new();
+    let raw: Vec<hypr::RawBind> = list
+        .into_iter()
+        .map(|b| {
+            if let Some(expr) = b.lua_dispatch {
+                lua.insert(b.description.clone(), expr);
+            }
+            hypr::RawBind {
+                modmask: b.modmask,
+                key: b.key,
+                keycode: b.keycode,
+                description: b.description,
+                has_description: b.has_description,
+                mouse: b.mouse,
+                release: b.release,
+                submap: b.submap,
+            }
+        })
+        .collect();
     hypr::launcher_keys(&hypr::binds(&raw, &lua))
 }

@@ -6,7 +6,7 @@ use concourse_core::clip::{Entry as ClipEntry, Kind as ClipKind, Store as ClipSt
 use concourse_core::config::Config;
 use concourse_core::docs::{self, Doc};
 use concourse_core::files::FileIndex;
-use concourse_core::hypr::{self, Client, RawBind};
+use concourse_core::hypr::{self, Client, RawBind, Workspace};
 use concourse_core::item::Item;
 use concourse_core::lamps::{
     Card, Day, LogbookStatus, Notif, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
@@ -63,26 +63,39 @@ pub struct Here {
 }
 
 pub fn here() -> Here {
-    let json = |cmd: &str| -> Option<serde_json::Value> {
-        serde_json::from_str(&bar_anchor::hypr::query(cmd).ok()?).ok()
-    };
-    let windows = bar_anchor::hypr::query("j/clients")
+    let windows = bar_anchor::windows()
         .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Client>>(&s).ok())
-        .map(hypr::windows)
+        .map(|list| {
+            let clients = list
+                .into_iter()
+                .map(|w| Client {
+                    address: w.id,
+                    mapped: w.mapped,
+                    hidden: w.hidden,
+                    workspace: Workspace {
+                        id: w.workspace_id,
+                        name: w.workspace_name,
+                    },
+                    class: w.app_id,
+                    title: w.title,
+                    initial_class: w.initial_app_id,
+                    pid: w.pid.unwrap_or(0),
+                    focus_history_id: w.focus_history_id.unwrap_or(i64::MAX),
+                })
+                .collect();
+            hypr::windows(clients)
+        })
         .unwrap_or_default();
-    let workspace = json("j/activeworkspace")
-        .and_then(|v| v.get("id")?.as_i64())
-        .unwrap_or(1);
-    let active = json("j/activewindow");
+    let workspace = bar_anchor::active_workspace()
+        .ok()
+        .flatten()
+        .map_or(1, |w| w.id);
+    let active = bar_anchor::active_window().ok().flatten();
     let class = active
         .as_ref()
-        .and_then(|v| v.get("class")?.as_str().map(String::from))
+        .map(|w| w.app_id.clone())
         .unwrap_or_default();
-    let pid = active
-        .as_ref()
-        .and_then(|v| v.get("pid")?.as_i64())
-        .unwrap_or(0);
+    let pid = active.and_then(|w| w.pid).unwrap_or(0);
     Here {
         windows,
         workspace,
@@ -124,15 +137,39 @@ pub fn apps() -> Part {
     Part::Apps(rows::apps(&entries))
 }
 
-/// Hyprland's binds with their descriptions, and the dispatch each runs
+/// Compositor binds with their descriptions, and the dispatch each runs
 /// where the Lua config says it plainly.
 pub fn binds() -> Part {
-    let raw: Vec<RawBind> = bar_anchor::hypr::query("j/binds")
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let lua = hypr::read_lua_binds(&paths::expand("~/.config/hypr"));
-    Part::Binds(rows::binds(&hypr::binds(&raw, &lua)))
+    match bar_anchor::binds() {
+        Ok(list) => {
+            let mut lua = std::collections::BTreeMap::new();
+            let raw: Vec<RawBind> = list
+                .into_iter()
+                .map(|b| {
+                    if let Some(expr) = b.lua_dispatch {
+                        lua.insert(b.description.clone(), expr);
+                    }
+                    RawBind {
+                        modmask: b.modmask,
+                        key: b.key,
+                        keycode: b.keycode,
+                        description: b.description,
+                        has_description: b.has_description,
+                        mouse: b.mouse,
+                        release: b.release,
+                        submap: b.submap,
+                    }
+                })
+                .collect();
+            Part::Binds(rows::binds(&hypr::binds(&raw, &lua)))
+        }
+        Err(e) => {
+            if e.is_unsupported() {
+                eprintln!("concourse-board: binds unavailable: {e}");
+            }
+            Part::Binds(vec![])
+        }
+    }
 }
 
 pub fn yard() -> Vec<Part> {

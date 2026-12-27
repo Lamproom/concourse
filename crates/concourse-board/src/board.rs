@@ -3404,9 +3404,9 @@ impl Board {
                 self.render();
                 r
             }
-            Action::Focus(addr) => act::dispatch(&concourse_core::hypr::focus_expr(&addr)),
+            Action::Focus(addr) => act::focus_window(&addr),
             Action::CloseWindow(addr) => {
-                let r = act::dispatch(&concourse_core::hypr::close_expr(&addr));
+                let r = act::close_window(&addr);
                 // The list catches up once the window is gone.
                 let w = Rc::downgrade(self);
                 glib::timeout_add_local_once(Duration::from_millis(250), move || {
@@ -3419,7 +3419,7 @@ impl Board {
             }
             Action::Bring(addr) => {
                 let ws = self.here.borrow().workspace;
-                act::dispatch(&concourse_core::hypr::bring_expr(&addr, ws))
+                act::bring_window(&addr, ws)
             }
             Action::Pick(i) => {
                 self.answer(Some(i));

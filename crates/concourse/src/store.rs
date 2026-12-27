@@ -75,11 +75,9 @@ fn paused() -> bool {
 
 /// The class of the focused window: where the copy most likely came from.
 fn active_class() -> String {
-    let Ok(out) = bar_anchor::hypr::query("j/activewindow") else {
-        return String::new();
-    };
-    serde_json::from_str::<serde_json::Value>(&out)
+    bar_anchor::active_window()
         .ok()
-        .and_then(|v| v.get("class").and_then(|c| c.as_str()).map(String::from))
+        .flatten()
+        .map(|w| w.app_id)
         .unwrap_or_default()
 }

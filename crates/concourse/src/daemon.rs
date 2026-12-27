@@ -419,47 +419,87 @@ fn watch_clipboard(d: Shared, kind: &'static str) {
     }
 }
 
-fn hypr_event_socket() -> Option<std::path::PathBuf> {
-    let base = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("hypr");
-    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE") {
-        let p = base.join(sig).join(".socket2.sock");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let mut found: Vec<_> = std::fs::read_dir(&base)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path().join(".socket2.sock");
-            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
-            Some((t, p))
-        })
-        .collect();
-    found.sort_by_key(|f| std::cmp::Reverse(f.0));
-    found.into_iter().map(|f| f.1).next()
-}
-
 fn watch_screencast(d: Shared) {
     let mut first = true;
+    let mut logged_unsupported = false;
     loop {
-        if let Some(sock) = hypr_event_socket()
-            && let Ok(s) = UnixStream::connect(&sock)
-        {
-            if !first {
-                // What happened while we were away is unknown.
-                d.inner.lock().unwrap().shares = Shares::unsure(time::now());
-                d.wake.notify_all();
-                publish(&d);
+        match bar_anchor::screencasting() {
+            Ok(bar_anchor::ScreencastStatus::EventStreamOnly { .. }) => {
+                if let Some(sock) = bar_anchor::hypr::event_socket()
+                    && let Ok(s) = UnixStream::connect(&sock)
+                {
+                    if !first {
+                        // What happened while we were away is unknown.
+                        d.inner.lock().unwrap().shares = Shares::unsure(time::now());
+                        d.wake.notify_all();
+                        publish(&d);
+                    }
+                    first = false;
+                    for line in BufReader::new(s).lines() {
+                        let Ok(line) = line else { break };
+                        if d.inner.lock().unwrap().shares.feed(&line, time::now()) {
+                            d.wake.notify_all();
+                            publish(&d);
+                        }
+                    }
+                }
             }
-            first = false;
-            for line in BufReader::new(s).lines() {
-                let Ok(line) = line else { break };
-                if d.inner.lock().unwrap().shares.feed(&line, time::now()) {
+            Ok(
+                status @ (bar_anchor::ScreencastStatus::Active { .. }
+                | bar_anchor::ScreencastStatus::Inactive),
+            ) => {
+                let mut was_active = matches!(status, bar_anchor::ScreencastStatus::Active { .. });
+                if was_active
+                    && d.inner
+                        .lock()
+                        .unwrap()
+                        .shares
+                        .feed("screencast>>1,niri", time::now())
+                {
                     d.wake.notify_all();
                     publish(&d);
                 }
+                if let Some(sock) = bar_anchor::niri::socket()
+                    && let Ok(mut s) = UnixStream::connect(&sock)
+                    && std::io::Write::write_all(&mut s, b"\"EventStream\"\n").is_ok()
+                {
+                    for line in BufReader::new(s).lines() {
+                        let Ok(line) = line else { break };
+                        if line.contains("Cast")
+                            && let Ok(st) = bar_anchor::screencasting()
+                        {
+                            let now_active =
+                                matches!(st, bar_anchor::ScreencastStatus::Active { .. });
+                            if now_active != was_active {
+                                was_active = now_active;
+                                let ev = if now_active {
+                                    "screencast>>1,niri"
+                                } else {
+                                    "screencast>>0,niri"
+                                };
+                                if d.inner.lock().unwrap().shares.feed(ev, time::now()) {
+                                    d.wake.notify_all();
+                                    publish(&d);
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            Ok(bar_anchor::ScreencastStatus::Unsupported { compositor, reason }) => {
+                if !logged_unsupported {
+                    logged_unsupported = true;
+                    eprintln!(
+                        "concourse: screen-share detection unsupported on {compositor}: {reason}"
+                    );
+                }
+                d.inner.lock().unwrap().shares = Shares::unsure(time::now());
+                d.wake.notify_all();
+                publish(&d);
+                std::thread::sleep(Duration::from_secs(30));
+                continue;
+            }
+            Err(_) => {}
         }
         std::thread::sleep(Duration::from_secs(2));
     }

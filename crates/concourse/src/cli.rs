@@ -287,7 +287,6 @@ pub fn doctor() -> i32 {
     for (p, why) in [
         ("wl-paste", "clipboard history needs wl-clipboard"),
         ("wl-copy", "pasting from history needs wl-clipboard"),
-        ("hyprctl", "windows, binds and dispatch need Hyprland"),
         ("fd", "file search needs fd"),
         ("wtype", "pasting into the window you came from needs wtype"),
         (
@@ -297,6 +296,14 @@ pub fn doctor() -> i32 {
         ("xdg-open", "files and links open with xdg-open"),
     ] {
         check(paths::have_program(p), p, why);
+    }
+    match bar_anchor::compositor() {
+        Some(name) => check(true, &format!("compositor IPC ({name})"), ""),
+        None => check(
+            false,
+            "compositor IPC",
+            "no Hyprland, sway, or niri socket answered",
+        ),
     }
     let board = paths::sibling("concourse-board");
     check(

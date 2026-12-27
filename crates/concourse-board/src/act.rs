@@ -2,7 +2,7 @@
 //! the clipboard and pasting, Hyprland dispatches.
 
 use concourse_core::config::Config;
-use concourse_core::hypr::{self, Client};
+use concourse_core::hypr::Client;
 use concourse_core::paths;
 use concourse_core::proc;
 use std::io::Write;
@@ -121,13 +121,29 @@ pub fn paste(cfg: &Config, class: &str) -> Result<(), String> {
 
 /// A Hyprland dispatch (a Lua expression).
 pub fn dispatch(expr: &str) -> Result<(), String> {
-    let out = bar_anchor::hypr::query(&format!("dispatch {expr}")).map_err(|e| format!("{e:#}"))?;
-    let out = out.trim();
-    if out.is_empty() || out == "ok" {
-        Ok(())
-    } else {
-        Err(format!("Hyprland: {out}"))
-    }
+    bar_anchor::dispatch_bind(expr).map_err(|e| e.to_string())
+}
+
+pub fn focus_window(id: &str) -> Result<(), String> {
+    bar_anchor::focus(&bar_anchor::WindowTarget::Id(id.to_owned())).map_err(|e| e.to_string())
+}
+
+pub fn close_window(id: &str) -> Result<(), String> {
+    bar_anchor::close(&bar_anchor::WindowTarget::Id(id.to_owned())).map_err(|e| e.to_string())
+}
+
+pub fn bring_window(id: &str, workspace: i64) -> Result<(), String> {
+    bar_anchor::move_window(
+        &bar_anchor::WindowTarget::Id(id.to_owned()),
+        &bar_anchor::WorkspaceRef::Id(workspace),
+        true,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn switch_workspace(workspace: i64) -> Result<(), String> {
+    bar_anchor::switch_workspace(&bar_anchor::WorkspaceRef::Id(workspace))
+        .map_err(|e| e.to_string())
 }
 
 /// Whether `class` is a window where pasting sends text straight into an agent
@@ -176,13 +192,13 @@ pub fn open_editor(
         }
         argv.push(path_s.as_str());
         if proc::output(&argv, Duration::from_secs(3)).is_ok() {
-            let _ = dispatch(&hypr::focus_expr(&client.address));
+            let _ = focus_window(&client.address);
             return Ok(());
         }
     }
 
     if let Some(ws) = workspace {
-        let _ = dispatch(&format!("hl.dsp.focus({{ workspace = {ws} }})"));
+        let _ = switch_workspace(ws);
     }
     if paths::have_program("neovide") {
         let mut argv = vec!["neovide".to_string(), "--no-fork".to_string()];
