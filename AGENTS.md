@@ -58,7 +58,8 @@ screen:
 PNG and quits. The CLI talks to a broadway box the same way
 (`concourse open`, `concourse hide`, `concourse --dmenu`). Before pressing
 anything on the power screen of a dev box, put stubs of `systemctl`,
-`loginctl`, `hyprctl` and `layover` first in its `PATH`: they are real.
+`loginctl` and `layover` first in its `PATH`: they are real. No stub stops
+Log out: it asks the compositor on its socket, so never confirm it there.
 
 ## The installed copy
 

@@ -50,20 +50,20 @@ fn again(what: &str, running: &[String], then: Action) -> Action {
 }
 
 pub fn items(p: &Power) -> Vec<Item> {
-    let sh = |line: &str| Action::spawn(&["sh", "-c", line]);
     let mut v = vec![];
-    // Only a running Layover answers logind; without it nothing would lock.
+    // Only a running Layover answers logind; without it nothing would lock,
+    // so Layover's own command does.
     let lock = if p.layover == Layover::Running {
         Action::spawn(&["loginctl", "lock-session"])
     } else {
-        Action::spawn(&["hyprlock"])
+        Action::spawn(&["layover", "lock"])
     };
     v.push(
         Item::new("power:lock", Source::Power, "Lock")
             .sub("Lock the session now")
             .drawn(Art::Lock, Tone::Frost)
             .tile("Lock", "now")
-            .hay("hyprlock away")
+            .hay("away")
             .act("Lock", Key::Enter, lock),
     );
     // Wait for the Enter that picked this to be released, or its release
@@ -77,7 +77,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Turn off",
                 Key::Enter,
-                sh("sleep 0.6; hyprctl dispatch 'hl.dsp.dpms({ action = \"off\" })'"),
+                Action::spawn(&["layover", "dark", "--delay", "600ms"]),
             ),
     );
     if p.layover != Layover::Away {
@@ -129,18 +129,14 @@ pub fn items(p: &Power) -> Vec<Item> {
     );
     v.push(
         Item::new("power:logout", Source::Power, "Log out")
-            .sub("End the Hyprland session")
+            .sub("End the session")
             .drawn(Art::LogOut, Tone::Caution)
-            .tile("Log out", "ends Hyprland")
+            .tile("Log out", "ends the session")
             .hay("exit quit session logout")
             .act(
                 "Log out",
                 Key::Enter,
-                again(
-                    "log out",
-                    p.running,
-                    Action::Dispatch("hl.dsp.exit()".into()),
-                ),
+                again("log out", p.running, Action::ExitSession),
             ),
     );
     v.push(
@@ -221,26 +217,38 @@ mod tests {
         assert!(rows.iter().all(|r| r.id != "power:hold"));
     }
 
-    fn lock_of(layover: Layover) -> Action {
-        items(&Power {
+    fn enter_of(id: &str, layover: Layover) -> Action {
+        let rows = items(&Power {
             layover,
             running: &[],
-        })[0]
-            .acts[0]
-            .action
-            .clone()
+        });
+        let row = rows.iter().find(|r| r.id == id).unwrap();
+        row.action_for(Key::Enter).unwrap().action.clone()
     }
 
     /// Nothing but a running Layover answers `loginctl lock-session`.
     #[test]
-    fn lock_goes_through_layover_only_when_it_runs() {
-        let hyprlock = Action::spawn(&["hyprlock"]);
-        assert_eq!(lock_of(Layover::Away), hyprlock);
-        assert_eq!(lock_of(Layover::Asked), hyprlock);
+    fn lock_asks_logind_only_when_layover_runs() {
+        let own = Action::spawn(&["layover", "lock"]);
+        assert_eq!(enter_of("power:lock", Layover::Away), own);
+        assert_eq!(enter_of("power:lock", Layover::Asked), own);
         assert_eq!(
-            lock_of(Layover::Running),
+            enter_of("power:lock", Layover::Running),
             Action::spawn(&["loginctl", "lock-session"])
         );
+    }
+
+    /// Neither may depend on which compositor runs.
+    #[test]
+    fn dark_and_log_out_are_no_compositor_s_own() {
+        assert_eq!(
+            enter_of("power:screens-off", Layover::Away),
+            Action::spawn(&["layover", "dark", "--delay", "600ms"])
+        );
+        match enter_of("power:logout", Layover::Away) {
+            Action::Again { then, .. } => assert_eq!(*then, Action::ExitSession),
+            a => panic!("log out does not ask twice: {a:?}"),
+        }
     }
 
     #[test]

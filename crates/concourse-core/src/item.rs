@@ -179,6 +179,8 @@ pub enum Action {
     Terminal { line: String, dir: Option<PathBuf> },
     /// A Hyprland dispatch: a Lua expression for 0.55's Lua config.
     Dispatch(String),
+    /// End the compositor's session, whichever compositor it is.
+    ExitSession,
     /// Put text on the clipboard, then paste it into the window the box
     /// opened over when `paste` is set.
     Copy { text: String, paste: bool },

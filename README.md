@@ -116,8 +116,10 @@ the second press.
 
 The arrows go between tiles. Letters pick the best match and dim the rest,
 and no tile moves. Hold and the screensaver are there while
-[Layover](https://github.com/Lamproom/layover) runs; Lock goes through it
-then, and through `hyprlock` otherwise.
+[Layover](https://github.com/Lamproom/layover) runs. Lock and Screens off use
+its `layover lock` and `layover dark` commands, so they need a Layover that
+has them. Log out ends the session of whichever compositor runs (Hyprland,
+sway or niri).
 
 Put it on a key or a bar button with `concourse toggle power`. For rows
 instead, set `view = "list"` under `[screens.power]` in the config.

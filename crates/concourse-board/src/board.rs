@@ -3354,6 +3354,7 @@ impl Board {
             Action::Launch { argv, terminal, .. } => act::launch(&cfg, &argv, terminal, None),
             Action::Terminal { line, dir } => act::terminal(&cfg, &line, dir.as_deref()),
             Action::Dispatch(expr) => act::dispatch(&expr),
+            Action::ExitSession => act::exit_session(),
             Action::Copy { text, paste: p } => {
                 paste = p;
                 act::copy(text.as_bytes(), None)

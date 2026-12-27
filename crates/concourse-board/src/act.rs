@@ -124,6 +124,11 @@ pub fn dispatch(expr: &str) -> Result<(), String> {
     bar_anchor::dispatch_bind(expr).map_err(|e| e.to_string())
 }
 
+/// Ends the compositor's session, and everything in it.
+pub fn exit_session() -> Result<(), String> {
+    bar_anchor::wm::exit_session().map_err(|e| e.to_string())
+}
+
 pub fn focus_window(id: &str) -> Result<(), String> {
     bar_anchor::focus(&bar_anchor::WindowTarget::Id(id.to_owned())).map_err(|e| e.to_string())
 }
