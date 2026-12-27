@@ -551,9 +551,12 @@ fn watch_compositor_screencast(d: Shared) {
                          only PipeWire and Logbook are watched"
                     );
                 }
-                d.inner.lock().unwrap().shares.unsure(time::now());
-                d.wake.notify_all();
-                publish(&d);
+                // Not `unsure`: asked every 30 s, that would probe for good.
+                let dropped = d.inner.lock().unwrap().shares.forget_compositor();
+                if dropped {
+                    d.wake.notify_all();
+                    publish(&d);
+                }
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }

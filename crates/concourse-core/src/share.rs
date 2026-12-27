@@ -127,6 +127,15 @@ impl Shares {
         None
     }
 
+    /// Drops the compositor's copies, for one that does not report them: what
+    /// an earlier one said must not stay up. This is no news of a share, so
+    /// the times stand. Returns whether there was anything to drop.
+    pub fn forget_compositor(&mut self) -> bool {
+        let had = self.running.values().any(|n| *n > 0);
+        self.running.clear();
+        had
+    }
+
     /// The compositor was not heard for a while, so what it said no longer
     /// counts: probe for the next few hours. PipeWire's word stands.
     pub fn unsure(&mut self, now: f64) {
@@ -216,6 +225,27 @@ mod tests {
         assert_eq!(s.verdict(1.0), Verdict::Sharing);
         s.live(false, true, 2.0);
         assert_eq!(s.verdict(3.0 + RECENT_SECS), Verdict::Clear);
+    }
+
+    /// Sway reports no copies, and the daemon asks it again and again.
+    #[test]
+    fn a_compositor_that_reports_nothing_is_no_reason_to_probe() {
+        let mut s = Shares::default();
+        s.live(false, true, 0.0);
+        assert!(!s.forget_compositor());
+        assert_eq!(s.verdict(0.0), Verdict::Clear);
+        assert_eq!(s.last_seen(), None);
+        // The grace after a share that PipeWire saw is kept too.
+        s.live(true, true, 10.0);
+        s.live(false, true, 20.0);
+        assert!(!s.forget_compositor());
+        assert_eq!(s.verdict(21.0), Verdict::Sharing);
+        assert_eq!(s.last_seen(), Some(20.0));
+        // A copy the last compositor never ended does not outlive it.
+        s.feed("screencast>>1,0", 30.0);
+        assert!(s.forget_compositor());
+        assert_eq!(s.verdict(31.0), Verdict::Probe);
+        assert_eq!(s.verdict(31.0 + RECENT_SECS), Verdict::Clear);
     }
 
     #[test]
