@@ -116,8 +116,9 @@ the second press.
 
 The arrows go between tiles. Letters pick the best match and dim the rest,
 and no tile moves. Hold and the screensaver are there while
-[Layover](https://github.com/Lamproom/layover) runs. Lock and Screens off use
-its `layover lock` and `layover dark` commands, so they need a Layover that
+[Layover](https://github.com/Lamproom/layover) runs. Lock uses
+`loginctl lock-session` while Layover runs and `layover lock` otherwise.
+Screens off uses `layover dark`. Both `layover` commands need a Layover that
 has them. Log out ends the session of whichever compositor runs (Hyprland,
 sway or niri).
 
