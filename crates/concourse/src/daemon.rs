@@ -328,10 +328,12 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
 }
 
 /// Stops the screen watch, so PipeWire and Logbook see their client go
-/// properly, and exits.
+/// properly, and exits. The lock is held to the end, so a second caller
+/// waits here instead of exiting before the watch has stopped. The watch's
+/// callback never takes it, so the join cannot deadlock.
 fn leave(d: &Shared) -> ! {
-    let watch = d.screen.lock().unwrap().take();
-    drop(watch);
+    let mut guard = d.screen.lock().unwrap();
+    drop(guard.take());
     std::process::exit(0)
 }
 
