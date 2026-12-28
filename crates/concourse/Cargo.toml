@@ -14,7 +14,6 @@ concourse-core = { path = "../concourse-core" }
 bar-anchor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-anyhow.workspace = true
 libc.workspace = true
 
 # The daemon follows PipeWire's graph for screen shares; elsewhere the watch

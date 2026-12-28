@@ -62,7 +62,6 @@ pub fn main() -> glib::ExitCode {
     let shoot_c = shoot.clone();
     boot::on_activate_once(&app, move |app| {
         let shoot = shoot_c;
-        let _lock = &lock;
         if !bar_anchor::drawer::layer_shell_available() {
             eprintln!("concourse-board: this compositor does not support wlr-layer-shell");
         }
@@ -75,8 +74,11 @@ pub fn main() -> glib::ExitCode {
             board.shoot(out, mode, &query);
         }
         boot::on_terminate({
-            let (drawer, app) = (board.drawer().clone(), app.clone());
-            move || drawer.quit(&app)
+            let (drawer, app, saver) = (board.drawer().clone(), app.clone(), board.history_saver());
+            move || {
+                saver.flush();
+                drawer.quit(&app);
+            }
         });
         let watches = {
             let tx = tx.clone();
@@ -87,11 +89,16 @@ pub fn main() -> glib::ExitCode {
         {
             let tx = tx.clone();
             std::thread::spawn(move || {
+                let mut line = String::with_capacity(256);
                 for stream in listener.incoming() {
                     let Ok(stream) = stream else { continue };
-                    let mut line = String::new();
+                    line.clear();
                     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                    if BufReader::with_capacity(1024, &stream)
+                        .read_line(&mut line)
+                        .unwrap_or(0)
+                        == 0
+                    {
                         continue;
                     }
                     let _ = stream.set_read_timeout(None);
@@ -106,7 +113,7 @@ pub fn main() -> glib::ExitCode {
                 }
             });
         }
-        boot::run_loop(rx, (drawers, watches), move |msg| board.handle(msg));
+        boot::run_loop(rx, (lock, drawers, watches), move |msg| board.handle(msg));
     });
     let code = app.run_with_args::<&str>(&[]);
     let _ = std::fs::remove_file(paths::board_socket());

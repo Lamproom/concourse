@@ -167,7 +167,6 @@ dependencies = [
 name = "concourse"
 version = "0.6.1"
 dependencies = [
- "anyhow",
  "bar-anchor",
  "concourse-core",
  "libc",

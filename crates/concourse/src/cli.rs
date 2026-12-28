@@ -3,11 +3,11 @@
 use crate::board;
 use crate::daemon;
 use concourse_core::clip::{Kind, Store};
-use concourse_core::protocol::{BoardCmd, Dmenu, Recording, Request};
+use concourse_core::protocol::{BoardCmd, Recording, Request};
 use concourse_core::query::Mode;
 use concourse_core::share::Verdict;
 use concourse_core::{paths, time};
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 
 /// `concourse [toggle|open] [MODE] [--query TEXT] [--alt-tab]`.
 pub fn open(args: &[String], toggle: bool) -> i32 {
@@ -72,15 +72,11 @@ pub fn dmenu(args: &[String]) -> i32 {
         eprintln!("concourse: stdin is not text");
         return 2;
     }
-    let lines: Vec<String> = input.lines().map(String::from).collect();
+    let lines: Vec<&str> = input.lines().collect();
     if lines.is_empty() {
         return 1;
     }
-    match board::dmenu(&BoardCmd::Dmenu(Dmenu {
-        lines: lines.clone(),
-        placeholder,
-        index,
-    })) {
+    match board::dmenu_stream(&lines, &placeholder, index) {
         Ok(p) => match (p.index, p.line) {
             (Some(i), _) if index => {
                 println!("{i}");
@@ -107,16 +103,7 @@ pub fn dmenu(args: &[String]) -> i32 {
 pub fn clip(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         // The lamp's right click: pause for 30 minutes, or resume.
-        Some("toggle") => match daemon::request(&Request::State, true) {
-            Ok(s) if s.recording == Recording::Paused => {
-                report(daemon::request(&Request::Resume, true))
-            }
-            Ok(_) => report(daemon::request(&Request::Pause { secs: 1800 }, true)),
-            Err(e) => {
-                eprintln!("concourse: {e}");
-                1
-            }
-        },
+        Some("toggle") => report(daemon::request_toggle(1800)),
         Some("pause") => {
             let secs = match args.get(1) {
                 Some(s) => match time::span(s) {
@@ -139,6 +126,7 @@ pub fn clip(args: &[String]) -> i32 {
                 return 0;
             }
             let now = time::now();
+            let mut out = BufWriter::new(std::io::stdout().lock());
             for e in entries {
                 let what = match e.kind {
                     Kind::Image => format!(
@@ -151,8 +139,9 @@ pub fn clip(args: &[String]) -> i32 {
                     Kind::Text => concourse_core::text::one_line(&e.preview, 80),
                 };
                 let pin = if e.pinned { " (pinned)" } else { "" };
-                println!("{:>12}  {what}{pin}", time::ago(e.at, now));
+                let _ = writeln!(out, "{:>12}  {what}{pin}", time::ago(e.at, now));
             }
+            let _ = out.flush();
             0
         }
         Some("clear") => match Store::new(paths::clip_dir()).clear(time::now()) {

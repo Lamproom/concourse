@@ -23,15 +23,20 @@ pub fn run() -> i32 {
         drain();
         return 0;
     }
-    let mut data = Vec::new();
-    if std::io::stdin()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut data)
-        .is_err()
-        || data.len() as u64 > MAX_BYTES
+    let mut data = Vec::with_capacity(4096);
     {
-        drain();
-        return 0;
+        let stdin = std::io::stdin();
+        let mut locked = stdin.lock();
+        if locked
+            .by_ref()
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut data)
+            .is_err()
+            || data.len() as u64 > MAX_BYTES
+        {
+            let _ = std::io::copy(&mut locked, &mut std::io::sink());
+            return 0;
+        }
     }
     if data.iter().all(u8::is_ascii_whitespace) {
         return 0;
@@ -40,6 +45,7 @@ pub fn run() -> i32 {
     if !cfg.clip.record {
         return 0;
     }
+    let (max_items, secret_minutes) = (cfg.clip.max_items, cfg.clip.secret_minutes);
     let from = active_class();
     let store = Store::new(paths::clip_dir());
     match store.add(
@@ -48,8 +54,8 @@ pub fn run() -> i32 {
             from: &from,
             at: time::now(),
         },
-        cfg.clip.max_items,
-        cfg.clip.secret_minutes,
+        max_items,
+        secret_minutes,
     ) {
         Ok(_) => 0,
         Err(e) => {

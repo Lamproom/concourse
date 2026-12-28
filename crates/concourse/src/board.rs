@@ -4,12 +4,19 @@
 
 use concourse_core::paths;
 use concourse_core::protocol::{BoardCmd, Picked};
-use std::io::{BufRead, BufReader, Write};
+use serde::Serialize;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 fn connect() -> Option<UnixStream> {
     UnixStream::connect(paths::board_socket()).ok()
+}
+
+fn write_json_line(s: &mut UnixStream, value: &impl Serialize) -> Result<(), String> {
+    let mut buf = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+    s.write_all(&buf).map_err(|e| e.to_string())
 }
 
 /// Connects, starting the box when nothing answers.
@@ -37,14 +44,23 @@ pub fn connect_or_start() -> Result<UnixStream, String> {
 
 pub fn send(cmd: &BoardCmd) -> Result<UnixStream, String> {
     let mut s = connect_or_start()?;
-    writeln!(s, "{}", serde_json::to_string(cmd).unwrap()).map_err(|e| e.to_string())?;
+    write_json_line(&mut s, cmd)?;
     Ok(s)
 }
 
 /// Sends a command that needs no answer. Exit code.
 pub fn send_simple(cmd: &BoardCmd) -> i32 {
-    if matches!(cmd, BoardCmd::Hide | BoardCmd::Quit) && connect().is_none() {
-        return 0;
+    if matches!(cmd, BoardCmd::Hide | BoardCmd::Quit) {
+        let Some(mut s) = connect() else {
+            return 0;
+        };
+        return match write_json_line(&mut s, cmd) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("concourse: {e}");
+                1
+            }
+        };
     }
     match send(cmd) {
         Ok(_) => 0,
@@ -55,10 +71,33 @@ pub fn send_simple(cmd: &BoardCmd) -> i32 {
     }
 }
 
-/// Sends a dmenu and waits for the pick.
-pub fn dmenu(cmd: &BoardCmd) -> Result<Picked, String> {
-    let s = send(cmd)?;
-    let mut r = BufReader::new(s);
+#[derive(Serialize)]
+struct DmenuWire<'a> {
+    cmd: &'static str,
+    lines: &'a [&'a str],
+    placeholder: &'a str,
+    index: bool,
+}
+
+/// Streams a dmenu request directly from borrowed line slices and waits for the pick.
+pub fn dmenu_stream(lines: &[&str], placeholder: &str, index: bool) -> Result<Picked, String> {
+    let mut s = connect_or_start()?;
+    {
+        let mut w = BufWriter::with_capacity(64 * 1024, &mut s);
+        serde_json::to_writer(
+            &mut w,
+            &DmenuWire {
+                cmd: "dmenu",
+                lines,
+                placeholder,
+                index,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        w.write_all(b"\n").map_err(|e| e.to_string())?;
+        w.flush().map_err(|e| e.to_string())?;
+    }
+    let mut r = BufReader::with_capacity(1024, s);
     let mut line = String::new();
     loop {
         line.clear();
@@ -78,6 +117,6 @@ pub fn dmenu(cmd: &BoardCmd) -> Result<Picked, String> {
 /// Asks a running box to leave (an upgrade). Nothing when none runs.
 pub fn quit() {
     if let Some(mut s) = connect() {
-        let _ = writeln!(s, "{}", serde_json::to_string(&BoardCmd::Quit).unwrap());
+        let _ = write_json_line(&mut s, &BoardCmd::Quit);
     }
 }

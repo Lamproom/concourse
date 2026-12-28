@@ -2,9 +2,11 @@
 //! tag, with what needs you (failed, missed, running, waiting) first.
 
 use crate::item::{Item, Progress, Tone};
-use crate::lamps::{YardSummary, YardTask};
+use crate::lamps::{YardJob, YardSummary, YardTask};
 use crate::rows::{self, Ctx};
 use crate::text::one_line;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// The first section: failed, missed, running and waiting tasks.
 pub const NOW: &str = "Now";
@@ -115,11 +117,11 @@ pub fn ago(t: f64, now: f64) -> String {
     if s < 45.0 {
         "just now".into()
     } else if s < 3600.0 {
-        format!("{}m ago", (s / 60.0).round().max(1.0))
+        format!("{}m ago", (s / 60.0).round().max(1.0) as u64)
     } else if s < 86400.0 {
-        format!("{}h ago", (s / 3600.0).floor())
+        format!("{}h ago", (s / 3600.0).floor() as u64)
     } else {
-        format!("{}d ago", (s / 86400.0).round())
+        format!("{}d ago", (s / 86400.0).round() as u64)
     }
 }
 
@@ -230,25 +232,23 @@ fn foot(t: &YardTask) -> (String, Option<Tone>) {
     let Some(g) = t.git.as_ref().filter(|g| !g.branch.is_empty()) else {
         return (String::new(), None);
     };
-    let mut s = g.branch.clone();
+    let mut s = String::with_capacity(g.branch.len() + 18);
+    s.push_str(&g.branch);
     if g.dirty > 0 {
-        s.push_str(&format!(" ●{}", g.dirty));
+        let _ = write!(s, " ●{}", g.dirty);
     }
     if g.ahead > 0 {
-        s.push_str(&format!(" ↑{}", g.ahead));
+        let _ = write!(s, " ↑{}", g.ahead);
     }
     if g.behind > 0 {
-        s.push_str(&format!(" ↓{}", g.behind));
+        let _ = write!(s, " ↓{}", g.behind);
     }
     (s, (g.dirty > 0).then_some(Tone::Caution))
 }
 
 /// The last runs as bars: taller took longer, against the longest shown.
-fn runs(id: &str, summary: Option<&YardSummary>) -> Vec<(f64, bool)> {
-    let Some(job) = summary
-        .and_then(|s| s.machines.first())
-        .and_then(|m| m.jobs.iter().find(|j| j.id == id))
-    else {
+fn runs_for_job(job: Option<&YardJob>) -> Vec<(f64, bool)> {
+    let Some(job) = job else {
         return vec![];
     };
     let last = &job.runs[job.runs.len().saturating_sub(RUNS)..];
@@ -332,7 +332,16 @@ pub fn note(tasks: &[YardTask]) -> (String, Tone) {
 /// The screen: [`NOW`] first, then a section per tag (those with number
 /// keys first, by their lowest key), [`OTHER`] and [`SHELF`] last.
 pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> Screen {
-    let base = rows::yard_tasks(tasks, None, ctx);
+    let mut base: Vec<Option<Item>> = rows::yard_tasks(tasks, None, ctx)
+        .into_iter()
+        .map(Some)
+        .collect();
+    let mut job_map: HashMap<&str, &YardJob> = HashMap::new();
+    if let Some(m) = summary.and_then(|s| s.machines.first()) {
+        for j in &m.jobs {
+            job_map.entry(j.id.as_str()).or_insert(j);
+        }
+    }
     let mut now_: Vec<(u8, usize)> = vec![];
     let mut groups: Vec<(String, Vec<usize>)> = vec![];
     for (i, t) in tasks.iter().enumerate() {
@@ -359,14 +368,18 @@ pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> S
     // Stable: tags keep Switchyard's order among equals.
     groups.sort_by_key(|(g, v)| (last(g), v.iter().map(key).min().unwrap_or(i64::MAX)));
 
-    let mut items = vec![];
-    let mut asides = vec![];
+    let mut items = Vec::with_capacity(tasks.len());
+    let mut asides = Vec::with_capacity(groups.len() + 1);
     let mut put = |section: &str, i: usize| {
         let t = &tasks[i];
         let (hint, hint_tone) = hint(t, ctx.now);
         let (foot, foot_tone) = foot(t);
         let tone = tone(t);
-        let mut it = base[i].clone().section(section).text_icon(glyph(t), tone);
+        let mut it = base[i]
+            .take()
+            .unwrap()
+            .section(section.to_string())
+            .text_icon(glyph(t), tone);
         if let Some(p) = t.pin.filter(|p| (1..=9).contains(p)) {
             it.keys = vec![p.to_string()];
         }
@@ -376,7 +389,7 @@ pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> S
             hint_tone,
             foot,
             foot_tone,
-            runs: runs(&t.id, summary),
+            runs: runs_for_job(job_map.get(t.id.as_str()).copied()),
             progress: progress(t, ctx.now),
             edge: match tone {
                 Tone::Dim => None,
@@ -386,21 +399,24 @@ pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> S
         items.push(it.small_tile(&name, &hint, more));
     };
     if !now_.is_empty() {
-        for (_, i) in &now_ {
-            put(NOW, *i);
+        let mut counts = [0usize; 4];
+        for &(u, i) in &now_ {
+            if (u as usize) < counts.len() {
+                counts[u as usize] += 1;
+            }
+            put(NOW, i);
         }
-        let count = |u: u8| now_.iter().filter(|(x, _)| *x == u).count();
-        let said: Vec<String> = [
-            (count(0), "failed"),
-            (count(1), "missed"),
-            (count(2), "running"),
-            (count(3), "waiting"),
-        ]
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, w)| format!("{n} {w}"))
-        .collect();
-        asides.push((NOW.to_string(), said.join(" · ")));
+        let labels = ["failed", "missed", "running", "waiting"];
+        let mut aside = String::new();
+        for (n, w) in counts.into_iter().zip(labels) {
+            if n > 0 {
+                if !aside.is_empty() {
+                    aside.push_str(" · ");
+                }
+                let _ = write!(aside, "{n} {w}");
+            }
+        }
+        asides.push((NOW.to_string(), aside));
     }
     for (g, v) in &groups {
         for i in v {

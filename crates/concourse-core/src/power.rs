@@ -38,8 +38,8 @@ pub fn busy(running: &[String]) -> Option<String> {
     }
 }
 
-fn again(what: &str, running: &[String], then: Action) -> Action {
-    let warn = match busy(running) {
+fn again(what: &str, busy_msg: Option<&str>, then: Action) -> Action {
+    let warn = match busy_msg {
         None => format!("Enter again to {what}"),
         Some(b) => format!("{b}. Enter again to {what} anyway"),
     };
@@ -50,7 +50,9 @@ fn again(what: &str, running: &[String], then: Action) -> Action {
 }
 
 pub fn items(p: &Power) -> Vec<Item> {
-    let mut v = vec![];
+    let mut v = Vec::with_capacity(8);
+    let busy_msg = busy(p.running);
+    let busy_ref = busy_msg.as_deref();
     // Only a running Layover answers logind; without it nothing would lock,
     // so Layover's own command does.
     let lock = if p.layover == Layover::Running {
@@ -122,7 +124,7 @@ pub fn items(p: &Power) -> Vec<Item> {
                 Key::Enter,
                 again(
                     "suspend",
-                    p.running,
+                    busy_ref,
                     Action::spawn(&["systemctl", "suspend"]),
                 ),
             ),
@@ -136,7 +138,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Log out",
                 Key::Enter,
-                again("log out", p.running, Action::ExitSession),
+                again("log out", busy_ref, Action::ExitSession),
             ),
     );
     v.push(
@@ -148,7 +150,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Reboot",
                 Key::Enter,
-                again("reboot", p.running, Action::spawn(&["systemctl", "reboot"])),
+                again("reboot", busy_ref, Action::spawn(&["systemctl", "reboot"])),
             ),
     );
     v.push(
@@ -162,7 +164,7 @@ pub fn items(p: &Power) -> Vec<Item> {
                 Key::Enter,
                 again(
                     "shut down",
-                    p.running,
+                    busy_ref,
                     Action::spawn(&["systemctl", "poweroff"]),
                 ),
             ),
@@ -259,7 +261,7 @@ mod tests {
                 running: &[],
             })
             .into_iter()
-            .map(|i| (i.id, i.section))
+            .map(|i| (i.id, i.section.map(std::borrow::Cow::into_owned)))
             .collect()
         };
         assert_eq!(ids(Layover::Asked), ids(Layover::Running));

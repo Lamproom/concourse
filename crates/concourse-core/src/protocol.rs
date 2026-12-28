@@ -18,6 +18,10 @@ pub enum Request {
     Pause {
         secs: u64,
     },
+    /// Pause for `secs` when recording, or resume when already paused.
+    TogglePause {
+        secs: u64,
+    },
     Resume,
     /// Rebuild the file index now (if it is older than `fresh` seconds).
     Reindex {
@@ -153,5 +157,7 @@ mod tests {
             d,
             r#"{"cmd":"dmenu","lines":["  a"],"placeholder":"P","index":true}"#
         );
+        let tp: Request = serde_json::from_str(r#"{"cmd":"toggle-pause","secs":1800}"#).unwrap();
+        assert_eq!(tp, Request::TogglePause { secs: 1800 });
     }
 }

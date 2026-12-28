@@ -39,6 +39,102 @@ pub enum Verdict {
     Sharing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckAction {
+    None,
+    Schedule,
+    Cancel,
+}
+
+/// Per-open privacy state matching the probe protocol: open blurred on `Probe`
+/// or missing daemon, reveal once `PROBE_SECS` elapses without a `Sharing`
+/// verdict, and stay revealed across subsequent unrelated `Probe` updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OpenPrivacy {
+    pub hidden: bool,
+    pub probed: bool,
+}
+
+impl OpenPrivacy {
+    pub fn on_open(verdict: Option<Verdict>) -> (Self, CheckAction) {
+        match verdict {
+            Some(Verdict::Clear) => (
+                Self {
+                    hidden: false,
+                    probed: true,
+                },
+                CheckAction::Cancel,
+            ),
+            Some(Verdict::Sharing) => (
+                Self {
+                    hidden: true,
+                    probed: false,
+                },
+                CheckAction::Cancel,
+            ),
+            Some(Verdict::Probe) | None => (
+                Self {
+                    hidden: true,
+                    probed: false,
+                },
+                CheckAction::Schedule,
+            ),
+        }
+    }
+
+    pub fn on_share_check(&mut self, verdict: Option<Verdict>) -> (bool, CheckAction) {
+        let prev = self.hidden;
+        let action = match verdict {
+            Some(Verdict::Clear) | Some(Verdict::Probe) => {
+                self.hidden = false;
+                self.probed = true;
+                CheckAction::Cancel
+            }
+            Some(Verdict::Sharing) => {
+                self.hidden = true;
+                self.probed = false;
+                CheckAction::Cancel
+            }
+            None => {
+                self.hidden = true;
+                self.probed = false;
+                CheckAction::Schedule
+            }
+        };
+        (self.hidden != prev, action)
+    }
+
+    pub fn on_daemon_event(&mut self, verdict: Option<Verdict>) -> (bool, CheckAction) {
+        let prev = self.hidden;
+        let action = match verdict {
+            Some(Verdict::Clear) => {
+                self.hidden = false;
+                self.probed = true;
+                CheckAction::Cancel
+            }
+            Some(Verdict::Sharing) => {
+                self.hidden = true;
+                self.probed = false;
+                CheckAction::Cancel
+            }
+            Some(Verdict::Probe) => {
+                if self.probed {
+                    CheckAction::None
+                } else {
+                    self.hidden = true;
+                    CheckAction::Schedule
+                }
+            }
+            None => {
+                self.hidden = true;
+                self.probed = false;
+                CheckAction::Schedule
+            }
+        };
+        (self.hidden != prev, action)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Shares {
     /// The compositor's running copies, by kind.
@@ -59,7 +155,10 @@ impl Shares {
             return false;
         };
         let (state, kind) = rest.split_once(',').unwrap_or((rest, ""));
-        let n = self.running.entry(kind.to_string()).or_insert(0);
+        let n = match self.running.get_mut(kind) {
+            Some(n) => n,
+            None => self.running.entry(kind.to_string()).or_insert(0),
+        };
         if state.trim() == "1" {
             *n += 1;
         } else {
@@ -299,5 +398,52 @@ mod tests {
         assert!(s.busy(100.0));
         s.feed("screencast>>0,0", 100.0);
         assert!(!s.busy(103.0));
+    }
+
+    #[test]
+    fn open_privacy_reveals_after_probe_and_fails_closed_on_disconnect() {
+        // Open under Probe -> hidden + Schedule; ShareCheck(Probe) reveals and
+        // marks probed so unrelated Probe events stay revealed until Sharing.
+        let (mut p, act) = OpenPrivacy::on_open(Some(Verdict::Probe));
+        assert!(p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Schedule);
+
+        let (changed, act) = p.on_share_check(Some(Verdict::Probe));
+        assert!(changed && !p.hidden && p.probed);
+        assert_eq!(act, CheckAction::Cancel);
+
+        let (changed, act) = p.on_daemon_event(Some(Verdict::Probe));
+        assert!(!changed && !p.hidden && p.probed);
+        assert_eq!(act, CheckAction::None);
+
+        let (changed, act) = p.on_daemon_event(Some(Verdict::Sharing));
+        assert!(changed && p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Cancel);
+
+        let (changed, act) = p.on_daemon_event(Some(Verdict::Probe));
+        assert!(!changed && p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Schedule);
+
+        let (changed, act) = p.on_share_check(Some(Verdict::Probe));
+        assert!(changed && !p.hidden && p.probed);
+        assert_eq!(act, CheckAction::Cancel);
+
+        // Open with daemon unreachable -> stays hidden and retries on None,
+        // reveals on Clear, and fails closed again on disconnect.
+        let (mut p, act) = OpenPrivacy::on_open(None);
+        assert!(p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Schedule);
+
+        let (changed, act) = p.on_share_check(None);
+        assert!(!changed && p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Schedule);
+
+        let (changed, act) = p.on_daemon_event(Some(Verdict::Clear));
+        assert!(changed && !p.hidden && p.probed);
+        assert_eq!(act, CheckAction::Cancel);
+
+        let (changed, act) = p.on_daemon_event(None);
+        assert!(changed && p.hidden && !p.probed);
+        assert_eq!(act, CheckAction::Schedule);
     }
 }

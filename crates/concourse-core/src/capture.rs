@@ -32,8 +32,7 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
         return None;
     }
     let root = paths::expand(&cfg.root);
-    let clock = time::clock(now);
-    let today = time::iso_date(now);
+    let (clock, today) = time::clock_and_iso_date(now);
 
     if let Some(rest) = trimmed.strip_prefix('/') {
         let (slug_raw, body) = split_target_body(rest);
@@ -152,19 +151,41 @@ fn title_from_slug(slug: &str) -> String {
         .join(" ")
 }
 
+fn eq_lower(a: &str, b_lower: &str) -> bool {
+    if a.is_ascii() && b_lower.is_ascii() {
+        a.eq_ignore_ascii_case(b_lower)
+    } else {
+        a.to_lowercase() == b_lower
+    }
+}
+
+fn starts_with_lower(a: &str, b_lower: &str) -> bool {
+    if a.is_ascii() && b_lower.is_ascii() {
+        a.len() >= b_lower.len()
+            && a.as_bytes()[..b_lower.len()].eq_ignore_ascii_case(b_lower.as_bytes())
+    } else {
+        a.to_lowercase().starts_with(b_lower)
+    }
+}
+
 fn resolve_doc<'a>(q: &str, docs: &'a [Doc]) -> Option<&'a Doc> {
     let ql = q.to_lowercase();
-    docs.iter()
-        .find(|d| d.stem.to_lowercase() == ql || d.rel.to_lowercase() == ql)
-        .or_else(|| {
-            docs.iter()
-                .find(|d| d.stem.to_lowercase().starts_with(&ql) || d.title.to_lowercase() == ql)
-        })
-        .or_else(|| {
-            docs.iter().find(|d| {
-                d.rel.to_lowercase().contains(&ql) || d.title.to_lowercase().contains(&ql)
-            })
-        })
+    let mut tier2: Option<&'a Doc> = None;
+    let mut tier3: Option<&'a Doc> = None;
+    for d in docs {
+        if eq_lower(&d.stem, &ql) || eq_lower(&d.rel, &ql) {
+            return Some(d);
+        }
+        if tier2.is_none() && (starts_with_lower(&d.stem, &ql) || eq_lower(&d.title, &ql)) {
+            tier2 = Some(d);
+        } else if tier2.is_none()
+            && tier3.is_none()
+            && (docs::contains_lower(&d.rel, &ql) || docs::contains_lower(&d.title, &ql))
+        {
+            tier3 = Some(d);
+        }
+    }
+    tier2.or(tier3)
 }
 
 /// Computes preview metadata for appending `formatted_line` to `target`,
@@ -186,15 +207,34 @@ pub fn plan_append(
             &owned
         }
     };
-    let lines: Vec<&str> = text.lines().collect();
-    let (insert_at, adds_heading) = placement(&lines, heading.as_deref());
-    let start = insert_at.saturating_sub(3);
-    let context_before = lines[start..insert_at]
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (start + i + 1, (*l).to_string()))
-        .collect();
-    let insert_line = insert_at + 1 + usize::from(adds_heading.is_some());
+    let (insert_line, context_before, adds_heading) =
+        if heading.as_deref().map(str::trim).is_none_or(str::is_empty) {
+            let mut count = 0usize;
+            let mut tail = [""; 3];
+            for line in text.lines() {
+                tail[count % 3] = line;
+                count += 1;
+            }
+            let keep = count.min(3);
+            let start = count - keep;
+            let mut ctx = Vec::with_capacity(keep);
+            for offset in 0..keep {
+                let idx = start + offset;
+                ctx.push((idx + 1, tail[idx % 3].to_string()));
+            }
+            (count + 1, ctx, None)
+        } else {
+            let lines: Vec<&str> = text.lines().collect();
+            let (insert_at, adds_heading) = placement(&lines, heading.as_deref());
+            let start = insert_at.saturating_sub(3);
+            let context_before = lines[start..insert_at]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| (start + i + 1, (*l).to_string()))
+                .collect();
+            let insert_line = insert_at + 1 + usize::from(adds_heading.is_some());
+            (insert_line, context_before, adds_heading)
+        };
     CapturePlan {
         target,
         rel,
@@ -216,14 +256,14 @@ fn placement(lines: &[&str], heading: Option<&str>) -> (usize, Option<String>) {
     };
     let hl = h.to_lowercase();
     for (idx, line) in lines.iter().enumerate() {
-        let Some((lvl, text)) = docs::parse_heading_line(line.trim()) else {
+        let Some((lvl, text)) = docs::parse_heading_slice(line.trim()) else {
             continue;
         };
-        if text.to_lowercase() == hl || text.to_lowercase().contains(&hl) {
+        if docs::contains_lower(text, &hl) {
             // Insert right before the next heading of equal or higher level.
             let mut end = lines.len();
             for (j, next) in lines.iter().enumerate().skip(idx + 1) {
-                if let Some((nlvl, _)) = docs::parse_heading_line(next.trim())
+                if let Some((nlvl, _)) = docs::parse_heading_slice(next.trim())
                     && nlvl <= lvl
                 {
                     end = j;
@@ -254,30 +294,27 @@ pub fn related_docs(body: &str, exclude: &Path, docs: &[Doc], limit: usize) -> V
         .enumerate()
         .filter(|(_, d)| d.path != exclude)
         .filter_map(|(i, d)| {
-            let t = d.title.to_lowercase();
-            let r = d.rel.to_lowercase();
-            let tags = d.tags.join(" ");
-            let score = words
-                .iter()
-                .map(|w| {
-                    let mut s = 0;
-                    if t.contains(w.as_str()) {
-                        s += 3;
-                    }
-                    if tags.contains(w.as_str()) {
-                        s += 2;
-                    }
-                    if r.contains(w.as_str()) {
-                        s += 1;
-                    }
-                    s
-                })
-                .sum::<usize>();
+            let mut score = 0usize;
+            for w in &words {
+                if docs::contains_lower(&d.title, w.as_str()) {
+                    score += 3;
+                }
+                if d.tags.iter().any(|t| docs::contains_lower(t, w.as_str())) {
+                    score += 2;
+                }
+                if docs::contains_lower(&d.rel, w.as_str()) {
+                    score += 1;
+                }
+            }
             (score > 0).then_some((i, score))
         })
         .collect();
-    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
-    scored.truncate(limit);
+    let cmp = |a: &(usize, usize), b: &(usize, usize)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if limit < scored.len() {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_unstable_by(cmp);
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
@@ -303,26 +340,30 @@ pub fn apply(
         return Ok(1);
     }
     let existing = std::fs::read_to_string(target).unwrap_or_default();
-    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let (at, new_head) = placement(&refs, heading);
+    let mut lines: Vec<&str> = existing.lines().collect();
+    let (at, new_head) = placement(&lines, heading);
     let mut line_no = at + 1;
+    let new_head_str;
     if let Some(h) = new_head {
+        new_head_str = h;
         if at > 0 && lines.get(at - 1).is_some_and(|l| !l.trim().is_empty()) {
-            lines.insert(at, String::new());
-            lines.insert(at + 1, h);
-            lines.insert(at + 2, formatted_line.to_string());
+            lines.insert(at, "");
+            lines.insert(at + 1, &new_head_str);
+            lines.insert(at + 2, formatted_line);
             line_no = at + 3;
         } else {
-            lines.insert(at, h);
-            lines.insert(at + 1, formatted_line.to_string());
+            lines.insert(at, &new_head_str);
+            lines.insert(at + 1, formatted_line);
             line_no = at + 2;
         }
     } else {
-        lines.insert(at, formatted_line.to_string());
+        lines.insert(at, formatted_line);
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
+    let mut out = String::with_capacity(existing.len() + formatted_line.len() + 32);
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
+    }
     write_atomic(target, out.as_bytes())?;
     Ok(line_no)
 }

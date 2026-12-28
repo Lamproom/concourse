@@ -47,80 +47,81 @@ pub enum Span {
     Highlight(String),
 }
 
+use crate::docs::{contains_lower, parse_heading_slice};
+use std::collections::VecDeque;
+
 /// Parses `md` into structured blocks, optionally centering around
 /// `focus_line` (1-based) so matched context is visible immediately.
 pub fn parse(md: &str, query: &str, focus_line: Option<usize>, max_blocks: usize) -> Vec<Block> {
+    if max_blocks == 0 {
+        return vec![];
+    }
     let words: Vec<String> = query
         .split_whitespace()
         .map(|w| w.trim_start_matches('#').to_lowercase())
         .filter(|w| w.len() >= 2)
         .collect();
-    let matches = |text: &str| {
-        let lower = text.to_lowercase();
-        !words.is_empty() && words.iter().any(|w| lower.contains(w.as_str()))
-    };
+    let matches = |text: &str| !words.is_empty() && words.iter().any(|w| contains_lower(text, w));
 
-    let all_lines: Vec<&str> = md.lines().collect();
-    let mut i = 0;
-    // Skip leading YAML frontmatter.
-    if all_lines.first().is_some_and(|l| l.trim() == "---")
-        && let Some(end) = all_lines.iter().skip(1).position(|l| l.trim() == "---")
-    {
-        i = end + 2;
+    let mut lines = md.lines().enumerate().peekable();
+    // Skip leading YAML frontmatter only when a closing `---` exists.
+    if lines.peek().is_some_and(|(_, l)| l.trim() == "---") {
+        let mut scan = lines.clone();
+        scan.next();
+        if let Some((end_idx, _)) = scan.find(|(_, l)| l.trim() == "---") {
+            while lines.peek().is_some_and(|(idx, _)| *idx <= end_idx) {
+                lines.next();
+            }
+        }
     }
 
-    let mut blocks = vec![];
-    while i < all_lines.len() {
-        let line_no = i + 1;
-        let trimmed = all_lines[i].trim();
+    let before = max_blocks / 3;
+    let mut ring: VecDeque<Block> = VecDeque::with_capacity(max_blocks.min(32));
+    let mut focus_seen = false;
+    let mut after_focus = 0usize;
+
+    while let Some((idx, raw)) = lines.next() {
+        let line_no = idx + 1;
+        let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "---" {
-            i += 1;
             continue;
         }
-        if let Some(fence) = trimmed
+        let block = if let Some(fence) = trimmed
             .strip_prefix("```")
             .or_else(|| trimmed.strip_prefix("~~~"))
         {
             let lang = fence.trim().to_string();
-            let mut body = vec![];
-            i += 1;
-            while i < all_lines.len() {
-                let t = all_lines[i].trim();
+            let mut text = String::new();
+            let mut first = true;
+            for (_, fl) in lines.by_ref() {
+                let t = fl.trim();
                 if t.starts_with("```") || t.starts_with("~~~") {
-                    i += 1;
                     break;
                 }
-                body.push(all_lines[i]);
-                i += 1;
+                if !first {
+                    text.push('\n');
+                }
+                first = false;
+                text.push_str(fl);
             }
-            let text = body.join("\n");
             let hit = matches(&text);
-            blocks.push(Block::Code {
+            Block::Code {
                 lang,
                 text,
                 line: line_no,
                 hit,
-            });
-            continue;
-        }
-        if let Some((level, text)) = crate::docs::parse_heading_line(trimmed) {
-            let hit = matches(&text);
-            blocks.push(Block::Heading {
+            }
+        } else if let Some((level, text)) = parse_heading_slice(trimmed) {
+            let hit = matches(text);
+            Block::Heading {
                 level,
-                text,
+                text: text.to_string(),
                 line: line_no,
                 hit,
-            });
-            i += 1;
-            continue;
-        }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            }
+        } else if trimmed.starts_with('|') && trimmed.ends_with('|') {
             let mut rows = vec![];
-            while i < all_lines.len() {
-                let t = all_lines[i].trim();
-                if !(t.starts_with('|') && t.ends_with('|')) {
-                    break;
-                }
+            let mut push_row = |t: &str| {
                 let cells: Vec<String> = t
                     .trim_matches('|')
                     .split('|')
@@ -128,90 +129,105 @@ pub fn parse(md: &str, query: &str, focus_line: Option<usize>, max_blocks: usize
                     .collect();
                 let is_sep = cells
                     .iter()
-                    .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')));
+                    .all(|c| !c.is_empty() && c.bytes().all(|ch| matches!(ch, b'-' | b':' | b' ')));
                 if !is_sep {
                     rows.push(cells);
                 }
-                i += 1;
+            };
+            push_row(trimmed);
+            while let Some(&(_, next_raw)) = lines.peek() {
+                let t = next_raw.trim();
+                if !(t.starts_with('|') && t.ends_with('|')) {
+                    break;
+                }
+                lines.next();
+                push_row(t);
             }
-            let flat = rows
-                .iter()
-                .flat_map(|r| r.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let hit = matches(&flat);
-            blocks.push(Block::Table {
+            let hit = !words.is_empty()
+                && rows
+                    .iter()
+                    .any(|r| r.iter().any(|c| words.iter().any(|w| contains_lower(c, w))));
+            Block::Table {
                 rows,
                 line: line_no,
                 hit,
-            });
-            continue;
-        }
-        if let Some(q) = trimmed.strip_prefix('>') {
-            let text = q.trim().to_string();
-            let hit = matches(&text);
-            blocks.push(Block::Quote {
-                text,
+            }
+        } else if let Some(q) = trimmed.strip_prefix('>') {
+            let text = q.trim();
+            let hit = matches(text);
+            Block::Quote {
+                text: text.to_string(),
                 line: line_no,
                 hit,
-            });
-            i += 1;
-            continue;
-        }
-        if let Some((marker, checked, text)) = parse_list_item(trimmed) {
+            }
+        } else if let Some((marker, checked, text)) = parse_list_item(trimmed) {
             let hit = matches(&text);
-            blocks.push(Block::ListItem {
+            Block::ListItem {
                 marker,
                 checked,
                 text,
                 line: line_no,
                 hit,
-            });
-            i += 1;
-            continue;
-        }
-        let mut para = vec![trimmed];
-        i += 1;
-        while i < all_lines.len() {
-            let t = all_lines[i].trim();
-            if t.is_empty()
-                || t == "---"
-                || t.starts_with("```")
-                || t.starts_with("~~~")
-                || t.starts_with('>')
-                || (t.starts_with('|') && t.ends_with('|'))
-                || crate::docs::parse_heading_line(t).is_some()
-                || parse_list_item(t).is_some()
-            {
+            }
+        } else {
+            let mut text = trimmed.to_string();
+            while let Some(&(_, next_raw)) = lines.peek() {
+                let t = next_raw.trim();
+                if t.is_empty()
+                    || t == "---"
+                    || t.starts_with("```")
+                    || t.starts_with("~~~")
+                    || t.starts_with('>')
+                    || (t.starts_with('|') && t.ends_with('|'))
+                    || parse_heading_slice(t).is_some()
+                    || is_list_item(t)
+                {
+                    break;
+                }
+                lines.next();
+                text.push(' ');
+                text.push_str(t);
+            }
+            let hit = matches(&text);
+            Block::Paragraph {
+                text,
+                line: line_no,
+                hit,
+            }
+        };
+
+        if let Some(fl) = focus_line {
+            let after_limit = max_blocks.saturating_sub(before);
+            if !focus_seen && block_line(&block) >= fl {
+                focus_seen = true;
+                after_focus = 0;
+            }
+            if focus_seen {
+                after_focus += 1;
+                if ring.len() < max_blocks {
+                    ring.push_back(block);
+                } else if after_focus <= after_limit {
+                    ring.pop_front();
+                    ring.push_back(block);
+                }
+                if after_focus >= after_limit && ring.len() == max_blocks {
+                    break;
+                }
+            } else {
+                if ring.len() == max_blocks {
+                    ring.pop_front();
+                }
+                ring.push_back(block);
+            }
+        } else {
+            ring.push_back(block);
+            if ring.len() >= max_blocks {
                 break;
             }
-            para.push(t);
-            i += 1;
         }
-        let text = para.join(" ");
-        let hit = matches(&text);
-        blocks.push(Block::Paragraph {
-            text,
-            line: line_no,
-            hit,
-        });
     }
 
-    if blocks.len() <= max_blocks {
-        return blocks;
-    }
-    if let Some(fl) = focus_line {
-        let pos = blocks
-            .iter()
-            .position(|b| block_line(b) >= fl)
-            .unwrap_or(blocks.len().saturating_sub(1));
-        let before = max_blocks / 3;
-        let start = pos.saturating_sub(before).min(blocks.len() - max_blocks);
-        blocks[start..start + max_blocks].to_vec()
-    } else {
-        blocks.truncate(max_blocks);
-        blocks
-    }
+    ring.into_iter().collect()
 }
 
 pub fn block_line(b: &Block) -> usize {
@@ -223,6 +239,14 @@ pub fn block_line(b: &Block) -> usize {
         | Block::Quote { line, .. }
         | Block::Table { line, .. } => *line,
     }
+}
+
+fn is_list_item(trimmed: &str) -> bool {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && trimmed[digits..].starts_with(". ")
 }
 
 fn parse_list_item(trimmed: &str) -> Option<(String, Option<bool>, String)> {
@@ -255,48 +279,75 @@ fn parse_list_item(trimmed: &str) -> Option<(String, Option<bool>, String)> {
     None
 }
 
-/// Splits inline markdown (`**bold**`, `` `code` ``) and query matches into
-/// typed spans so GTK can escape text safely into Pango markup.
-pub fn inline_spans(text: &str, query: &str) -> Vec<Span> {
-    let words: Vec<String> = query
+/// Parses query words for [`inline_spans_with_words`].
+pub fn query_words(query: &str) -> Vec<String> {
+    query
         .split_whitespace()
         .map(|w| w.trim_start_matches('#').to_lowercase())
         .filter(|w| w.len() >= 2)
-        .collect();
+        .collect()
+}
+
+/// Splits inline markdown (`**bold**`, `` `code` ``) and query matches into
+/// typed spans so GTK can escape text safely into Pango markup.
+pub fn inline_spans(text: &str, query: &str) -> Vec<Span> {
+    if query.trim().is_empty() {
+        return inline_spans_with_words(text, &[]);
+    }
+    let words = query_words(query);
+    inline_spans_with_words(text, &words)
+}
+
+/// Like [`inline_spans`], reusing pre-parsed `words` from [`query_words`].
+pub fn inline_spans_with_words(text: &str, words: &[String]) -> Vec<Span> {
+    let bytes = text.as_bytes();
+    let has_markup = bytes.iter().any(|&b| b == b'`' || b == b'*');
+    if !has_markup {
+        if words.is_empty() {
+            return if text.is_empty() {
+                vec![]
+            } else {
+                vec![Span::Plain(text.to_string())]
+            };
+        }
+        let mut out = vec![];
+        split_highlights(text, words, &mut out);
+        return out;
+    }
+
     let mut raw = vec![];
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    let mut buf = String::new();
-    while i < chars.len() {
-        if chars[i] == '`'
-            && let Some(end) = chars[i + 1..].iter().position(|&c| c == '`')
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`'
+            && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'`')
         {
-            if !buf.is_empty() {
-                raw.push(Span::Plain(std::mem::take(&mut buf)));
+            if i > plain_start {
+                raw.push(Span::Plain(text[plain_start..i].to_string()));
             }
-            let code: String = chars[i + 1..i + 1 + end].iter().collect();
-            raw.push(Span::Code(code));
-            i += end + 2;
+            let end = i + 1 + rel;
+            raw.push(Span::Code(text[i + 1..end].to_string()));
+            i = end + 1;
+            plain_start = i;
             continue;
         }
-        if chars[i] == '*'
-            && chars.get(i + 1) == Some(&'*')
-            && let Some(end) = (i + 2..chars.len().saturating_sub(1))
-                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
+        if bytes[i] == b'*'
+            && bytes.get(i + 1) == Some(&b'*')
+            && let Some(end) = (i + 2..bytes.len().saturating_sub(1))
+                .find(|&j| bytes[j] == b'*' && bytes[j + 1] == b'*')
         {
-            if !buf.is_empty() {
-                raw.push(Span::Plain(std::mem::take(&mut buf)));
+            if i > plain_start {
+                raw.push(Span::Plain(text[plain_start..i].to_string()));
             }
-            let bold: String = chars[i + 2..end].iter().collect();
-            raw.push(Span::Bold(bold));
+            raw.push(Span::Bold(text[i + 2..end].to_string()));
             i = end + 2;
+            plain_start = i;
             continue;
         }
-        buf.push(chars[i]);
         i += 1;
     }
-    if !buf.is_empty() {
-        raw.push(Span::Plain(buf));
+    if plain_start < bytes.len() {
+        raw.push(Span::Plain(text[plain_start..].to_string()));
     }
     if words.is_empty() {
         return raw;
@@ -304,39 +355,116 @@ pub fn inline_spans(text: &str, query: &str) -> Vec<Span> {
     let mut out = vec![];
     for span in raw {
         match span {
-            Span::Plain(s) => split_highlights(&s, &words, &mut out),
+            Span::Plain(s) => split_highlights(&s, words, &mut out),
             other => out.push(other),
         }
     }
     out
 }
 
+fn find_ci_span_ascii(text: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let hb = text.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.len() > hb.len() {
+        return None;
+    }
+    let first = nb[0];
+    let tail = &nb[1..];
+    let end = hb.len() - nb.len();
+    if first.is_ascii_lowercase() {
+        for i in 0..=end {
+            if (hb[i] | 0x20) == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return Some((i, nb.len()));
+            }
+        }
+    } else {
+        for i in 0..=end {
+            if hb[i] == first && hb[i + 1..i + nb.len()].eq_ignore_ascii_case(tail) {
+                return Some((i, nb.len()));
+            }
+        }
+    }
+    None
+}
+
 fn split_highlights(text: &str, words: &[String], out: &mut Vec<Span>) {
-    let lower = text.to_lowercase();
-    let mut pos = 0;
-    while pos < text.len() {
+    if text.is_ascii() && words.iter().all(|w| w.is_ascii()) {
+        let mut pos = 0;
+        while pos < text.len() {
+            let slice = &text[pos..];
+            let mut best: Option<(usize, usize)> = None;
+            for w in words {
+                if let Some((rel, len)) = find_ci_span_ascii(slice, w.as_str()) {
+                    let abs = pos + rel;
+                    if best.is_none_or(|(ba, bl)| abs < ba || (abs == ba && len > bl)) {
+                        best = Some((abs, len));
+                    }
+                }
+            }
+            let Some((start, len)) = best else {
+                out.push(Span::Plain(slice.to_string()));
+                break;
+            };
+            if start > pos {
+                out.push(Span::Plain(text[pos..start].to_string()));
+            }
+            out.push(Span::Highlight(text[start..start + len].to_string()));
+            pos = start + len;
+        }
+        return;
+    }
+    // Build the lowercased text and byte-offset map once so multi-hit non-ASCII
+    // highlighting stays linear in the input length.
+    let mut lower = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(text.len());
+    let mut ends = Vec::with_capacity(text.len());
+    for (byte_idx, c) in text.char_indices() {
+        let char_end = byte_idx + c.len_utf8();
+        for lc in c.to_lowercase() {
+            for _ in 0..lc.len_utf8() {
+                starts.push(byte_idx);
+                ends.push(char_end);
+            }
+            lower.push(lc);
+        }
+    }
+    let mut orig_pos = 0usize;
+    let mut lower_pos = 0usize;
+    while lower_pos < lower.len() {
+        let slice = &lower[lower_pos..];
         let mut best: Option<(usize, usize)> = None;
         for w in words {
-            if let Some(rel) = lower[pos..].find(w.as_str()) {
-                let abs = pos + rel;
-                // Ensure UTF-8 safety on case-folded match lengths.
-                if text.is_char_boundary(abs)
-                    && text.is_char_boundary(abs + w.len())
-                    && best.is_none_or(|(ba, bl)| abs < ba || (abs == ba && w.len() > bl))
-                {
-                    best = Some((abs, w.len()));
+            if w.is_empty() {
+                continue;
+            }
+            if let Some(rel) = slice.find(w.as_str()) {
+                let abs_l = lower_pos + rel;
+                let len_l = w.len();
+                if best.is_none_or(|(ba, bl)| abs_l < ba || (abs_l == ba && len_l > bl)) {
+                    best = Some((abs_l, len_l));
                 }
             }
         }
-        let Some((start, len)) = best else {
-            out.push(Span::Plain(text[pos..].to_string()));
+        let Some((abs_l, len_l)) = best else {
             break;
         };
-        if start > pos {
-            out.push(Span::Plain(text[pos..start].to_string()));
+        let orig_start = starts[abs_l];
+        let orig_end = ends[abs_l + len_l - 1];
+        if orig_start > orig_pos {
+            out.push(Span::Plain(text[orig_pos..orig_start].to_string()));
         }
-        out.push(Span::Highlight(text[start..start + len].to_string()));
-        pos = start + len;
+        out.push(Span::Highlight(text[orig_start..orig_end].to_string()));
+        orig_pos = orig_end;
+        lower_pos = abs_l + len_l;
+        while lower_pos < starts.len() && starts[lower_pos] < orig_end {
+            lower_pos += 1;
+        }
+    }
+    if orig_pos < text.len() {
+        out.push(Span::Plain(text[orig_pos..].to_string()));
     }
 }
 
@@ -377,5 +505,41 @@ mod tests {
         );
         let h = inline_spans("Rotate KMS keys now", "kms");
         assert!(h.contains(&Span::Highlight("KMS".into())));
+    }
+
+    #[test]
+    fn focus_window_and_unicode_highlights() {
+        let mut md = String::new();
+        for i in 1..=30 {
+            md.push_str(&format!("# Heading {i}\n\nParagraph {i}.\n\n"));
+        }
+        let mid = parse(&md, "", Some(41), 6);
+        assert_eq!(mid.len(), 6);
+        assert!(mid.iter().any(|b| block_line(b) == 41));
+
+        let tail = parse(&md, "", Some(119), 6);
+        assert_eq!(tail.len(), 6);
+        assert!(
+            tail.iter()
+                .any(|b| block_line(b) == 117 || block_line(b) == 119)
+        );
+
+        // Turkish dotted I expands in UTF-8 byte length under to_lowercase().
+        let spans = inline_spans("İstanbul café note", "cafe");
+        assert_eq!(spans, vec![Span::Plain("İstanbul café note".into())]);
+        let spans_u = inline_spans("İstanbul café note", "café");
+        assert!(
+            spans_u.contains(&Span::Highlight("café".into())),
+            "{spans_u:?}"
+        );
+        let multi = inline_spans("Café café CAFÉ", "café");
+        assert_eq!(
+            multi
+                .iter()
+                .filter(|s| matches!(s, Span::Highlight(_)))
+                .count(),
+            3,
+            "{multi:?}"
+        );
     }
 }

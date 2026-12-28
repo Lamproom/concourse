@@ -19,6 +19,7 @@ pub mod lamps;
 pub mod markdown;
 pub mod matcher;
 pub mod paths;
+pub(crate) mod pool;
 pub mod power;
 pub mod proc;
 pub mod protocol;

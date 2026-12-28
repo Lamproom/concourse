@@ -4,6 +4,7 @@
 
 use concourse_core::symbols::{self, Symbol};
 use gtk::{gio, glib};
+use std::collections::HashSet;
 
 const DATA: &str = "/org/gtk/libgtk/emoji/en.data";
 
@@ -15,35 +16,60 @@ pub fn load() -> Vec<Symbol> {
         return vec![];
     };
     let v = glib::Variant::from_bytes_with_type(&bytes, ty);
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(v.n_children());
+    let mut codes: Vec<u32> = Vec::with_capacity(8);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut keywords: Vec<String> = Vec::new();
     for e in v.iter() {
         if e.n_children() < 5 {
             continue;
         }
-        let codes: Vec<u32> = e
-            .child_value(0)
-            .iter()
-            .filter_map(|c| c.get::<u32>())
-            .filter(|c| *c != 0)
-            .collect();
-        let name = e.child_value(1).str().unwrap_or_default().to_string();
-        let mut seen = std::collections::HashSet::new();
-        let mut keywords: Vec<String> = Vec::new();
-        for k in e
-            .child_value(3)
-            .iter()
-            .filter_map(|k| k.str().map(String::from))
-            .chain(
-                e.child_value(4)
-                    .iter()
-                    .filter_map(|k| k.str().map(|s| s.trim_matches(':').to_string())),
-            )
-        {
-            if seen.insert(k.to_lowercase()) {
-                keywords.push(k);
+        codes.clear();
+        let c0 = e.child_value(0);
+        if let Ok(arr) = c0.fixed_array::<u32>() {
+            codes.extend(arr.iter().copied().filter(|&c| c != 0));
+        } else {
+            codes.extend(c0.iter().filter_map(|c| c.get::<u32>()).filter(|&c| c != 0));
+        }
+        let name_v = e.child_value(1);
+        let name = name_v.str().unwrap_or_default();
+        seen.clear();
+        keywords.clear();
+        let k3 = e.child_value(3);
+        if let Ok(it) = k3.array_iter_str() {
+            for s in it {
+                if seen.insert(s.to_lowercase()) {
+                    keywords.push(s.to_string());
+                }
+            }
+        } else {
+            for k in k3.iter() {
+                if let Some(s) = k.str()
+                    && seen.insert(s.to_lowercase())
+                {
+                    keywords.push(s.to_string());
+                }
             }
         }
-        if let Some(s) = symbols::emoji(&codes, &name, &keywords) {
+        let k4 = e.child_value(4);
+        if let Ok(it) = k4.array_iter_str() {
+            for raw in it {
+                let s = raw.trim_matches(':');
+                if seen.insert(s.to_lowercase()) {
+                    keywords.push(s.to_string());
+                }
+            }
+        } else {
+            for k in k4.iter() {
+                if let Some(raw) = k.str() {
+                    let s = raw.trim_matches(':');
+                    if seen.insert(s.to_lowercase()) {
+                        keywords.push(s.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(s) = symbols::emoji(&codes, name, &keywords) {
             out.push(s);
         }
     }

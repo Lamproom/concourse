@@ -14,46 +14,91 @@ pub struct Repo {
 
 /// Repos up to two levels below each root.
 pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
-    let mut out = vec![];
+    let mut entries = vec![];
     for root in roots {
-        walk(root, 0, &mut out);
+        let Ok(rd) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            entries.push(e);
+        }
     }
+    let mut out = if entries.len() >= 16 {
+        let chunk_size = (entries.len() / 24).clamp(8, 32);
+        let num_chunks = entries.len().div_ceil(chunk_size);
+        let parts: Vec<Vec<Repo>> = crate::pool::map_chunks(num_chunks, 5, |ci| {
+            let start = ci * chunk_size;
+            let end = (start + chunk_size).min(entries.len());
+            let mut local = Vec::new();
+            for e in &entries[start..end] {
+                inspect_entry(e, 0, &mut local);
+            }
+            local
+        });
+        let mut merged = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        for p in parts {
+            merged.extend(p);
+        }
+        merged
+    } else {
+        let mut local = Vec::new();
+        for e in &entries {
+            inspect_entry(e, 0, &mut local);
+        }
+        local
+    };
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+fn inspect_entry(e: &std::fs::DirEntry, depth: u32, out: &mut Vec<Repo>) {
+    let Ok(ft) = e.file_type() else {
+        return;
+    };
+    let p = e.path();
+    if !(ft.is_dir() || (ft.is_symlink() && p.is_dir())) {
+        return;
+    }
+    let name = e.file_name().to_string_lossy().into_owned();
+    if name.starts_with('.') {
+        return;
+    }
+    let git = p.join(".git");
+    if let Ok(meta) = std::fs::metadata(&git) {
+        let is_file = meta.is_file();
+        let touched = if meta.is_dir() {
+            mtime_secs(std::fs::metadata(git.join("index")).ok())
+        } else {
+            mtime_secs(Some(meta))
+        };
+        out.push(Repo {
+            branch: branch_with_kind(&git, is_file),
+            touched,
+            name,
+            path: p,
+        });
+    } else if depth < 1 {
+        walk(&p, depth + 1, out);
+    }
 }
 
 fn walk(dir: &Path, depth: u32, out: &mut Vec<Repo>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut subdirs = vec![];
     for e in rd.flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !p.is_dir() {
-            continue;
-        }
-        let git = p.join(".git");
-        if git.exists() {
-            out.push(Repo {
-                branch: branch(&git),
-                touched: touched(&git),
-                name,
-                path: p,
-            });
-        } else if depth < 1 {
-            subdirs.push(p);
-        }
-    }
-    for s in subdirs {
-        walk(&s, depth + 1, out);
+        inspect_entry(&e, depth, out);
     }
 }
 
 /// The checked out branch, or a short commit when detached. `.git` may be
 /// a file pointing elsewhere (a worktree).
 pub fn branch(git: &Path) -> Option<String> {
-    let dir = if git.is_file() {
+    branch_with_kind(git, git.is_file())
+}
+
+fn branch_with_kind(git: &Path, is_file: bool) -> Option<String> {
+    let dir = if is_file {
         let text = std::fs::read_to_string(git).ok()?;
         let target = text.trim().strip_prefix("gitdir:")?.trim();
         let t = PathBuf::from(target);
@@ -73,15 +118,8 @@ pub fn branch(git: &Path) -> Option<String> {
     }
 }
 
-fn touched(git: &Path) -> f64 {
-    let p = if git.is_dir() {
-        git.join("index")
-    } else {
-        git.to_path_buf()
-    };
-    std::fs::metadata(p)
-        .and_then(|m| m.modified())
-        .ok()
+fn mtime_secs(meta: Option<std::fs::Metadata>) -> f64 {
+    meta.and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0.0, |d| d.as_secs_f64())
 }

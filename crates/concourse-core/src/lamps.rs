@@ -132,36 +132,240 @@ impl YardTask {
 /// A step as words: "test (2 of 5)". Anything else reads as no step, so one
 /// odd field never costs the whole task.
 fn step_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    use serde_json::Value;
-    Ok(match Value::deserialize(d)? {
-        Value::String(s) => Some(s),
-        Value::Object(o) => {
-            let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
-            let at = o.get("index").and_then(Value::as_u64);
-            let of = o.get("total").and_then(Value::as_u64);
-            match (name.is_empty(), at, of) {
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct StepVisitor;
+    impl<'de> Visitor<'de> for StepVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a step string or object")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut name: Option<String> = None;
+            let mut at: Option<u64> = None;
+            let mut of: Option<u64> = None;
+            while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match k.as_ref() {
+                    "name" => name = opt_str_or_ignore(&mut map)?,
+                    "index" => at = opt_u64_or_ignore(&mut map)?,
+                    "total" => of = opt_u64_or_ignore(&mut map)?,
+                    _ => {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            let name = name.unwrap_or_default();
+            Ok(match (name.is_empty(), at, of) {
                 (false, Some(i), Some(n)) if n > 1 => Some(format!("{name} ({i} of {n})")),
-                (false, ..) => Some(name.to_string()),
+                (false, ..) => Some(name),
                 (true, Some(i), Some(n)) => Some(format!("{i} of {n}")),
                 _ => None,
-            }
+            })
         }
-        _ => None,
-    })
+    }
+    d.deserialize_any(StepVisitor)
+}
+
+fn opt_str_or_ignore<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+) -> Result<Option<String>, A::Error> {
+    struct OptStr;
+    impl<'de> serde::de::Visitor<'de> for OptStr {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: S,
+        ) -> Result<Self::Value, S::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut m: M,
+        ) -> Result<Self::Value, M::Error> {
+            while m
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    struct Wrap(Option<String>);
+    impl<'de> Deserialize<'de> for Wrap {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Wrap(d.deserialize_any(OptStr)?))
+        }
+    }
+    Ok(map.next_value::<Wrap>()?.0)
+}
+
+fn opt_u64_or_ignore<'de, A: serde::de::MapAccess<'de>>(
+    map: &mut A,
+) -> Result<Option<u64>, A::Error> {
+    struct OptU64;
+    impl<'de> serde::de::Visitor<'de> for OptU64 {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional integer")
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(v).ok())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: S,
+        ) -> Result<Self::Value, S::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut m: M,
+        ) -> Result<Self::Value, M::Error> {
+            while m
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+    struct Wrap(Option<u64>);
+    impl<'de> Deserialize<'de> for Wrap {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            Ok(Wrap(d.deserialize_any(OptU64)?))
+        }
+    }
+    Ok(map.next_value::<Wrap>()?.0)
 }
 
 /// An error hit as its line of text.
 fn error_words<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    use serde_json::Value;
-    Ok(match Value::deserialize(d)? {
-        Value::String(s) => Some(s),
-        Value::Object(o) => o
-            .get("text")
-            .and_then(Value::as_str)
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty()),
-        _ => None,
-    })
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    struct ErrVisitor;
+    impl<'de> Visitor<'de> for ErrVisitor {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an error string or object")
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut text = None;
+            while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if k == "text" {
+                    text = opt_str_or_ignore(&mut map)?;
+                } else {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()))
+        }
+    }
+    d.deserialize_any(ErrVisitor)
 }
 
 fn capitalize(s: &str) -> String {
@@ -376,8 +580,14 @@ impl NotifQuery {
     }
 
     pub fn matches(&self, n: &Notif) -> bool {
-        let hay = format!("{} {} {}", n.app, n.summary, n.body).to_lowercase();
-        self.words.iter().all(|w| hay.contains(w.as_str()))
+        if self.words.is_empty() {
+            return true;
+        }
+        self.words.iter().all(|w| {
+            crate::docs::contains_lower(&n.app, w.as_str())
+                || crate::docs::contains_lower(&n.summary, w.as_str())
+                || crate::docs::contains_lower(&n.body, w.as_str())
+        })
     }
 }
 
@@ -396,7 +606,7 @@ pub struct Event {
     pub own: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Day {
     pub date: String,
@@ -442,7 +652,7 @@ pub struct Player {
     pub track: Track,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Tannoy {
     pub players: Vec<Player>,
@@ -473,25 +683,52 @@ pub struct MeetingMark {
     pub note: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawMark {
-    Float(f64),
-    Full(MeetingMark),
+struct RawMark(MeetingMark);
+
+impl<'de> Deserialize<'de> for RawMark {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct MarkVisitor;
+        impl<'de> Visitor<'de> for MarkVisitor {
+            type Value = RawMark;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a timestamp number or mark object")
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(RawMark(MeetingMark {
+                    at: v,
+                    ..Default::default()
+                }))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_f64(v as f64)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut m = MeetingMark::default();
+                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "id" => m.id = map.next_value()?,
+                        "at" => m.at = map.next_value()?,
+                        "kind" => m.kind = map.next_value()?,
+                        "note" => m.note = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawMark(m))
+            }
+        }
+        d.deserialize_any(MarkVisitor)
+    }
 }
 
 fn deserialize_marks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<MeetingMark>, D::Error> {
     let raw = Vec::<RawMark>::deserialize(d)?;
-    Ok(raw
-        .into_iter()
-        .map(|r| match r {
-            RawMark::Float(at) => MeetingMark {
-                at,
-                ..Default::default()
-            },
-            RawMark::Full(m) => m,
-        })
-        .collect())
+    Ok(raw.into_iter().map(|r| r.0).collect())
 }
 
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
@@ -679,31 +916,68 @@ pub fn read_meeting_marks(dir: &std::path::Path) -> Vec<MeetingMark> {
     let mut marks: Vec<MeetingMark> = serde_json::from_str::<Vec<RawMark>>(&text)
         .unwrap_or_default()
         .into_iter()
-        .map(|r| match r {
-            RawMark::Float(at) => MeetingMark {
-                at,
-                ..Default::default()
-            },
-            RawMark::Full(m) => m,
-        })
+        .map(|r| r.0)
         .filter(|m| m.at.is_finite() && m.at >= 0.0)
         .collect();
     marks.sort_by(|a, b| a.at.total_cmp(&b.at));
     marks
 }
 
+fn is_voxtype_preamble(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with("Loading audio file:")
+        || t.starts_with("Audio format:")
+        || (t.starts_with("Processing ") && t.contains(" samples (") && t.ends_with("..."))
+}
+
+/// Lazy iterator over non-preamble transcript lines.
+pub fn clean_transcript_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|line| !is_voxtype_preamble(line))
+}
+
 /// Strips voxtype stdout preamble lines (`Loading audio file:`, `Audio format:`,
 /// `Processing ... samples (...)...`) so legacy transcripts read cleanly.
 pub fn clean_transcript(text: &str) -> String {
-    text.lines()
-        .filter(|line| {
-            let t = line.trim();
-            !(t.starts_with("Loading audio file:")
-                || t.starts_with("Audio format:")
-                || (t.starts_with("Processing ") && t.contains(" samples (") && t.ends_with("...")))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in clean_transcript_lines(text).enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Bounded cleaned transcript excerpt for preview and agent formatting.
+pub fn clean_transcript_excerpt(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars.saturating_add(16)));
+    let mut lines = clean_transcript_lines(text).skip_while(|l| l.trim().is_empty());
+    let mut more = false;
+    for i in 0..max_lines {
+        let Some(line) = lines.next() else {
+            break;
+        };
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        if i + 1 == max_lines {
+            more = lines.any(|l| !l.trim().is_empty());
+        }
+    }
+    let lead = out.len() - out.trim_start().len();
+    if lead > 0 {
+        out.drain(..lead);
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if let Some((idx, _)) = out.char_indices().nth(max_chars) {
+        out.truncate(idx);
+        out.push_str("\n...");
+    } else if more && !out.is_empty() {
+        out.push_str("\n...");
+    }
+    out
 }
 
 /// Resolves the best human title for a recording: persisted `meta.json` title,
@@ -716,18 +990,19 @@ pub fn resolve_meeting_title(r: &Recording, days: &[Day]) -> String {
         return t.to_string();
     }
     let window = 15.0 * 60.0;
-    let match_ev = days
-        .iter()
-        .flat_map(|d| d.events.iter())
-        .filter(|e| !e.all_day && !e.own && !e.title.trim().is_empty())
-        .find(|e| e.start <= r.started && e.end > r.started)
-        .or_else(|| {
-            days.iter()
-                .flat_map(|d| d.events.iter())
-                .filter(|e| !e.all_day && !e.own && !e.title.trim().is_empty())
-                .find(|e| (e.start - r.started).abs() <= window)
-        });
-    if let Some(e) = match_ev {
+    let mut near: Option<&Event> = None;
+    for e in days.iter().flat_map(|d| d.events.iter()) {
+        if e.all_day || e.own || e.title.trim().is_empty() {
+            continue;
+        }
+        if e.start <= r.started && e.end > r.started {
+            return e.title.clone();
+        }
+        if near.is_none() && (e.start - r.started).abs() <= window {
+            near = Some(e);
+        }
+    }
+    if let Some(e) = near {
         return e.title.clone();
     }
     format!(
@@ -746,10 +1021,9 @@ pub fn format_meeting_for_agent(
     marks: &[MeetingMark],
     transcript: Option<&str>,
 ) -> String {
+    let (clock, iso) = crate::time::clock_and_iso_date(r.started);
     let mut out = format!(
-        "# {title}\nDate: {} {}\nFolder: `{}`\n",
-        crate::time::iso_date(r.started),
-        crate::time::clock(r.started),
+        "# {title}\nDate: {iso} {clock}\nFolder: `{}`\n",
         crate::paths::tilde(std::path::Path::new(&r.path))
     );
     if let Some(b) = brief.map(str::trim).filter(|s| !s.is_empty()) {
@@ -781,34 +1055,31 @@ pub fn format_meeting_for_agent(
             }
         }
     }
-    if let Some(tx) = transcript.map(clean_transcript)
-        && !tx.trim().is_empty()
-    {
-        let mut excerpt: String = tx.trim().lines().take(120).collect::<Vec<_>>().join("\n");
-        if excerpt.chars().count() > 6000 {
-            excerpt = excerpt.chars().take(6000).collect();
-            excerpt.push_str("\n...");
+    if let Some(tx) = transcript {
+        let excerpt = clean_transcript_excerpt(tx, 120, 6000);
+        if !excerpt.is_empty() {
+            out.push_str("\n## Transcript\n\n");
+            out.push_str(&excerpt);
+            out.push('\n');
         }
-        out.push_str("\n## Transcript\n\n");
-        out.push_str(&excerpt);
-        out.push('\n');
     }
     out
 }
 
 /// Lines of a transcript that hold every word: (line number, the line).
 pub fn transcript_hits(text: &str, words: &[String], limit: usize) -> Vec<(usize, String)> {
+    if words.is_empty() || limit == 0 {
+        return vec![];
+    }
     let mut out = vec![];
     for (i, line) in text.lines().enumerate() {
-        let t = line.trim();
-        if t.starts_with("Loading audio file:")
-            || t.starts_with("Audio format:")
-            || (t.starts_with("Processing ") && t.contains(" samples (") && t.ends_with("..."))
-        {
+        if is_voxtype_preamble(line) {
             continue;
         }
-        let l = line.to_lowercase();
-        if !words.is_empty() && words.iter().all(|w| l.contains(w.as_str())) {
+        if words
+            .iter()
+            .all(|w| crate::docs::contains_lower(line, w.as_str()))
+        {
             out.push((
                 i + 1,
                 crate::text::one_line(line.trim_start_matches(['#', '*', '-', ' ']), 140),
@@ -823,7 +1094,7 @@ pub fn transcript_hits(text: &str, words: &[String], limit: usize) -> Vec<(usize
 
 // Tablet
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct VpnProfile {
     pub name: String,
@@ -831,7 +1102,7 @@ pub struct VpnProfile {
     pub phase: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Tablet {
     pub lamp: String,

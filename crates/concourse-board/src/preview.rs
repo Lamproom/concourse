@@ -20,17 +20,24 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::{gdk, pango};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_TEXT_CHARS: usize = 4000;
 const MAX_TEXT_LINES: usize = 80;
 const MAX_FILE_BYTES: u64 = 4096;
 const MAX_FILE_LINES: usize = 26;
+const MAX_DIR_ENTRIES: usize = 512;
+const MAX_TRANSCRIPT_BYTES: u64 = 256 * 1024;
 const PREVIEW_IMG_W: i32 = 408;
 const PREVIEW_IMG_H: i32 = 260;
+const PREVIEW_THUMB_CAP: usize = 16;
+const ROW_THUMB_QUEUE_CAP: usize = 64;
+const PREVIEW_IO_CACHE_CAP: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LogbookTab {
@@ -47,6 +54,7 @@ pub struct PreviewCtx<'a> {
     pub now: f64,
     pub query: &'a str,
     pub clip_entry: Option<&'a Entry>,
+    pub clip_excerpt: Option<&'a str>,
     pub yard_task: Option<&'a YardTask>,
     pub yard_summary: Option<&'a YardSummary>,
     pub repo: Option<&'a Repo>,
@@ -61,11 +69,58 @@ pub struct PreviewCtx<'a> {
     pub logbook_status: Option<&'a LogbookStatus>,
     pub recording: Option<&'a Recording>,
     pub recording_title: Option<&'a str>,
-    pub recording_brief: Option<&'a str>,
-    pub recording_marks: &'a [MeetingMark],
-    pub recording_transcript: Option<&'a str>,
     pub is_live_recording: bool,
     pub workspace: i64,
+}
+
+/// Bounded LRU cache for decoded GTK textures.
+pub struct ThumbCache {
+    cap: usize,
+    map: HashMap<PathBuf, Option<gdk::Texture>>,
+    order: VecDeque<PathBuf>,
+}
+
+impl ThumbCache {
+    pub fn new(cap: usize) -> ThumbCache {
+        ThumbCache {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn get(&mut self, path: &Path) -> Option<Option<gdk::Texture>> {
+        let val = self.map.get(path)?.clone();
+        if let Some(pos) = self.order.iter().position(|p| p == path) {
+            self.order.remove(pos);
+            self.order.push_back(path.to_path_buf());
+        }
+        Some(val)
+    }
+
+    pub fn insert(&mut self, path: PathBuf, tex: Option<gdk::Texture>) {
+        if let Some(pos) = self.order.iter().position(|p| p == &path) {
+            self.order.remove(pos);
+        } else if self.order.len() >= self.cap
+            && let Some(old) = self.order.pop_front()
+        {
+            self.map.remove(&old);
+        }
+        self.order.push_back(path.clone());
+        self.map.insert(path, tex);
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        self.map.remove(path);
+        if let Some(pos) = self.order.iter().position(|p| p == path) {
+            self.order.remove(pos);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 pub struct DecodedThumb {
@@ -73,7 +128,7 @@ pub struct DecodedThumb {
     pub height: i32,
     pub rowstride: usize,
     pub has_alpha: bool,
-    pub data: Vec<u8>,
+    pub data: glib::Bytes,
 }
 
 pub fn to_texture(img: DecodedThumb) -> gdk::Texture {
@@ -82,14 +137,7 @@ pub fn to_texture(img: DecodedThumb) -> gdk::Texture {
     } else {
         gdk::MemoryFormat::R8g8b8
     };
-    gdk::MemoryTexture::new(
-        img.width,
-        img.height,
-        fmt,
-        &glib::Bytes::from_owned(img.data),
-        img.rowstride,
-    )
-    .upcast()
+    gdk::MemoryTexture::new(img.width, img.height, fmt, &img.data, img.rowstride).upcast()
 }
 
 pub fn decode_thumb(path: &Path, w: i32, h: i32) -> Option<DecodedThumb> {
@@ -114,7 +162,7 @@ pub fn decode_thumb(path: &Path, w: i32, h: i32) -> Option<DecodedThumb> {
         height,
         rowstride: rowstride as usize,
         has_alpha,
-        data: p.read_pixel_bytes().to_vec(),
+        data: p.read_pixel_bytes(),
     })
 }
 
@@ -126,66 +174,423 @@ struct ThumbReq {
     preview: bool,
 }
 
-/// Shared single-thread thumbnail decoder so gdk-pixbuf loaders never race
-/// and PNG decoding never blocks the GTK main thread.
+#[derive(Default)]
+struct ThumbQueue {
+    latest_preview: Option<ThumbReq>,
+    row_queue: VecDeque<ThumbReq>,
+    closed: bool,
+}
+
+/// Shared single-thread thumbnail decoder with preview priority and epoch
+/// cancellation so rapid scrolling never delays the active preview image.
 pub struct ThumbLoader {
     tx_msg: async_channel::Sender<crate::board::Msg>,
-    worker: RefCell<Option<std::sync::mpsc::Sender<ThumbReq>>>,
+    queue: Arc<(Mutex<ThumbQueue>, Condvar)>,
+    latest_row_epoch: Arc<AtomicU64>,
+    latest_preview_epoch: Arc<AtomicU64>,
+    started: Cell<bool>,
 }
 
 impl ThumbLoader {
     pub fn new(tx_msg: async_channel::Sender<crate::board::Msg>) -> ThumbLoader {
         ThumbLoader {
             tx_msg,
-            worker: RefCell::new(None),
+            queue: Arc::new((Mutex::new(ThumbQueue::default()), Condvar::new())),
+            latest_row_epoch: Arc::new(AtomicU64::new(0)),
+            latest_preview_epoch: Arc::new(AtomicU64::new(0)),
+            started: Cell::new(false),
         }
     }
 
-    pub fn request(&self, path: PathBuf, w: i32, h: i32, epoch: u64, preview: bool) {
-        let mut slot = self.worker.borrow_mut();
-        if slot.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<ThumbReq>();
-            let tx_msg = self.tx_msg.clone();
-            std::thread::spawn(move || {
-                while let Ok(req) = rx.recv() {
-                    let img = decode_thumb(&req.path, req.w, req.h);
-                    if tx_msg
-                        .send_blocking(crate::board::Msg::ThumbReady {
-                            epoch: req.epoch,
-                            path: req.path,
-                            preview: req.preview,
-                            img,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-            *slot = Some(tx);
-        }
-        if let Some(tx) = slot.as_ref() {
-            let _ = tx.send(ThumbReq {
-                path,
-                w,
-                h,
-                epoch,
-                preview,
-            });
+    pub fn set_row_epoch(&self, epoch: u64) {
+        self.latest_row_epoch.store(epoch, Ordering::Release);
+        let (lock, _) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.row_queue.retain(|r| r.epoch == epoch);
+    }
+
+    pub fn set_preview_epoch(&self, epoch: u64) {
+        self.latest_preview_epoch.store(epoch, Ordering::Release);
+        let (lock, _) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.latest_preview.as_ref().is_some_and(|r| r.epoch != epoch) {
+            g.latest_preview = None;
         }
     }
+
+    fn ensure_started(&self) {
+        if self.started.replace(true) {
+            return;
+        }
+        let queue = self.queue.clone();
+        let tx_msg = self.tx_msg.clone();
+        let row_epoch = self.latest_row_epoch.clone();
+        let prev_epoch = self.latest_preview_epoch.clone();
+        std::thread::spawn(move || {
+            loop {
+                let req = {
+                    let (lock, cv) = &*queue;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(r) = g.latest_preview.take() {
+                            if r.epoch == prev_epoch.load(Ordering::Acquire) {
+                                break r;
+                            }
+                            continue;
+                        }
+                        if let Some(r) = g.row_queue.pop_front() {
+                            if r.epoch == row_epoch.load(Ordering::Acquire) {
+                                break r;
+                            }
+                            continue;
+                        }
+                        if g.closed {
+                            return;
+                        }
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let img = decode_thumb(&req.path, req.w, req.h);
+                if tx_msg
+                    .send_blocking(crate::board::Msg::ThumbReady {
+                        epoch: req.epoch,
+                        path: req.path,
+                        preview: req.preview,
+                        img,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    pub fn request(
+        &self,
+        path: PathBuf,
+        w: i32,
+        h: i32,
+        epoch: u64,
+        preview: bool,
+    ) -> Option<PathBuf> {
+        self.ensure_started();
+        let (lock, cv) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let req = ThumbReq {
+            path,
+            w,
+            h,
+            epoch,
+            preview,
+        };
+        let evicted = if preview {
+            self.latest_preview_epoch.store(epoch, Ordering::Release);
+            let req_path = req.path.clone();
+            g.latest_preview
+                .replace(req)
+                .filter(|old| old.epoch == epoch && old.path != req_path)
+                .map(|old| old.path)
+        } else {
+            self.latest_row_epoch.store(epoch, Ordering::Release);
+            g.row_queue.retain(|r| r.epoch == epoch);
+            if let Some(existing) = g.row_queue.iter_mut().find(|r| r.path == req.path) {
+                existing.w = req.w;
+                existing.h = req.h;
+                cv.notify_one();
+                return None;
+            }
+            let req_path = req.path.clone();
+            let dropped = if g.row_queue.len() >= ROW_THUMB_QUEUE_CAP {
+                g.row_queue
+                    .pop_front()
+                    .filter(|old| old.epoch == epoch && old.path != req_path)
+                    .map(|old| old.path)
+            } else {
+                None
+            };
+            g.row_queue.push_back(req);
+            dropped
+        };
+        cv.notify_one();
+        evicted
+    }
+}
+
+impl Drop for ThumbLoader {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cv.notify_all();
+    }
+}
+
+#[derive(Clone)]
+pub struct FileIoData {
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+    pub content: String,
+}
+
+#[derive(Clone)]
+pub struct LogbookIoData {
+    pub rec_path: String,
+    pub brief_path: Option<String>,
+    pub transcript_path: Option<String>,
+    pub expected_marks: u32,
+    pub transcript_state: String,
+    pub marks: Vec<MeetingMark>,
+    pub brief: Option<String>,
+    pub transcript: Option<String>,
+    pub transcript_loaded: bool,
+}
+
+pub enum PreviewIoData {
+    File { path: PathBuf, data: FileIoData },
+    Logbook(LogbookIoData),
+}
+
+enum PreviewIoReq {
+    File {
+        epoch: u64,
+        path: PathBuf,
+    },
+    Logbook {
+        epoch: u64,
+        rec_path: String,
+        brief_path: Option<String>,
+        transcript_path: Option<String>,
+        expected_marks: u32,
+        transcript_state: String,
+        want_transcript: bool,
+        existing_marks: Option<Vec<MeetingMark>>,
+        existing_brief: Option<Option<String>>,
+    },
+}
+
+#[derive(Default)]
+struct PreviewIoQueue {
+    latest: Option<PreviewIoReq>,
+    closed: bool,
+}
+
+struct PreviewLoader {
+    tx_msg: async_channel::Sender<crate::board::Msg>,
+    queue: Arc<(Mutex<PreviewIoQueue>, Condvar)>,
+    started: Cell<bool>,
+}
+
+impl PreviewLoader {
+    fn new(tx_msg: async_channel::Sender<crate::board::Msg>) -> PreviewLoader {
+        PreviewLoader {
+            tx_msg,
+            queue: Arc::new((Mutex::new(PreviewIoQueue::default()), Condvar::new())),
+            started: Cell::new(false),
+        }
+    }
+
+    fn ensure_started(&self) {
+        if self.started.replace(true) {
+            return;
+        }
+        let queue = self.queue.clone();
+        let tx_msg = self.tx_msg.clone();
+        std::thread::spawn(move || {
+            loop {
+                let req = {
+                    let (lock, cv) = &*queue;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.latest.is_none() && !g.closed {
+                        g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                    }
+                    match g.latest.take() {
+                        Some(r) => r,
+                        None => return,
+                    }
+                };
+                let (epoch, data) = match req {
+                    PreviewIoReq::File { epoch, path } => {
+                        let data = load_file_io(&path);
+                        (epoch, PreviewIoData::File { path, data })
+                    }
+                    PreviewIoReq::Logbook {
+                        epoch,
+                        rec_path,
+                        brief_path,
+                        transcript_path,
+                        expected_marks,
+                        transcript_state,
+                        want_transcript,
+                        existing_marks,
+                        existing_brief,
+                    } => {
+                        let marks = existing_marks
+                            .unwrap_or_else(|| lamps::read_meeting_marks(Path::new(&rec_path)));
+                        let brief = existing_brief.unwrap_or_else(|| {
+                            brief_path
+                                .as_deref()
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                        });
+                        let need_tx = want_transcript
+                            || (brief.as_deref().is_none_or(|b| b.trim().is_empty())
+                                && marks.is_empty());
+                        let transcript = if need_tx {
+                            transcript_path.as_deref().and_then(read_transcript_capped)
+                        } else {
+                            None
+                        };
+                        (
+                            epoch,
+                            PreviewIoData::Logbook(LogbookIoData {
+                                rec_path,
+                                brief_path,
+                                transcript_path,
+                                expected_marks,
+                                transcript_state,
+                                marks,
+                                brief,
+                                transcript,
+                                transcript_loaded: need_tx,
+                            }),
+                        )
+                    }
+                };
+                if tx_msg
+                    .send_blocking(crate::board::Msg::PreviewReady { epoch, data })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn request(&self, req: PreviewIoReq) {
+        self.ensure_started();
+        let (lock, cv) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.latest = Some(req);
+        cv.notify_one();
+    }
+}
+
+impl Drop for PreviewLoader {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.queue;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        cv.notify_all();
+    }
+}
+
+fn load_file_io(path: &Path) -> FileIoData {
+    let meta = std::fs::metadata(path).ok();
+    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let size_bytes = meta.as_ref().filter(|m| m.is_file()).map(|m| m.len());
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    let is_img = matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
+    );
+    let content = if is_dir {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for ent in rd.flatten() {
+                let n = ent.file_name().to_string_lossy().into_owned();
+                if n == ".git" {
+                    continue;
+                }
+                if entries.len() >= MAX_DIR_ENTRIES {
+                    truncated = true;
+                    break;
+                }
+                let dir = ent.file_type().is_ok_and(|t| t.is_dir());
+                entries.push((!dir, n));
+            }
+        }
+        entries.sort();
+        if entries.is_empty() {
+            "(empty folder)".to_string()
+        } else {
+            let mut out = entries
+                .iter()
+                .take(16)
+                .map(
+                    |(is_file, n)| {
+                        if *is_file { n.clone() } else { format!("{n}/") }
+                    },
+                )
+                .collect::<Vec<_>>()
+                .join("\n");
+            if truncated || entries.len() > 16 {
+                out.push_str("\n...");
+            }
+            out
+        }
+    } else if is_img {
+        String::new()
+    } else {
+        read_file_snippet(path)
+    };
+    FileIoData {
+        is_dir,
+        size_bytes,
+        content,
+    }
+}
+
+fn read_transcript_capped(path: &str) -> Option<String> {
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_TRANSCRIPT_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewKey {
+    id: String,
+    source: Source,
+    title: String,
+    sub: String,
+    meta: String,
+    lamp: Option<Tone>,
+    hidden: bool,
+    empty_home: bool,
+    query: String,
+    revealed: bool,
+    doc_focus: Option<(String, usize)>,
+    doc_line: Option<usize>,
+    logbook_tab: LogbookTab,
+    acts: Vec<(Key, String)>,
+    io_rev: u64,
+    extra: String,
 }
 
 pub struct Preview {
     root: gtk::Box,
+    symbol_box: gtk::Box,
+    quick: gtk::Box,
     loader: Rc<ThumbLoader>,
+    io_loader: PreviewLoader,
     thumb_gen: Cell<u64>,
-    thumbs: RefCell<HashMap<PathBuf, Option<gdk::Texture>>>,
+    thumbs: RefCell<ThumbCache>,
     pending: RefCell<HashMap<PathBuf, Vec<glib::WeakRef<gtk::Picture>>>>,
-    revealed_hash: RefCell<Option<String>>,
-    logbook_tab: Cell<LogbookTab>,
-    doc_focus: RefCell<Option<(String, usize)>>,
+    io_epoch: Cell<u64>,
+    io_rev: Cell<u64>,
+    file_cache: RefCell<HashMap<PathBuf, FileIoData>>,
+    logbook_cache: RefCell<HashMap<String, LogbookIoData>>,
+    revealed_hash: Rc<RefCell<Option<String>>>,
+    logbook_tab: Rc<Cell<LogbookTab>>,
+    doc_focus: Rc<RefCell<Option<(String, usize)>>>,
     last_item_id: RefCell<String>,
+    last_key: RefCell<Option<PreviewKey>>,
+    symbol_mounted: Cell<bool>,
 }
 
 /// Paints a rounded solid color swatch (used in list rows and the preview pane).
@@ -226,78 +631,220 @@ pub fn color_swatch(r: u8, g: u8, b: u8, width: i32, height: i32, radius: f64) -
 }
 
 impl Preview {
-    pub fn new(loader: Rc<ThumbLoader>) -> Preview {
+    pub fn new(
+        loader: Rc<ThumbLoader>,
+        tx_msg: async_channel::Sender<crate::board::Msg>,
+        on_mode: impl Fn(Mode) + Clone + 'static,
+    ) -> Preview {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.add_css_class("preview");
         root.set_size_request(440, -1);
         root.set_hexpand(false);
         root.set_vexpand(true);
+
+        let symbol_box = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        symbol_box.set_vexpand(true);
+        symbol_box.set_visible(false);
+        let quick = quick_prefixes(on_mode);
+        quick.set_visible(false);
+
         Preview {
             root,
+            symbol_box,
+            quick,
             loader,
+            io_loader: PreviewLoader::new(tx_msg),
             thumb_gen: Cell::new(0),
-            thumbs: RefCell::new(HashMap::new()),
+            thumbs: RefCell::new(ThumbCache::new(PREVIEW_THUMB_CAP)),
             pending: RefCell::new(HashMap::new()),
-            revealed_hash: RefCell::new(None),
-            logbook_tab: Cell::new(LogbookTab::Brief),
-            doc_focus: RefCell::new(None),
+            io_epoch: Cell::new(0),
+            io_rev: Cell::new(0),
+            file_cache: RefCell::new(HashMap::new()),
+            logbook_cache: RefCell::new(HashMap::new()),
+            revealed_hash: Rc::new(RefCell::new(None)),
+            logbook_tab: Rc::new(Cell::new(LogbookTab::Brief)),
+            doc_focus: Rc::new(RefCell::new(None)),
             last_item_id: RefCell::new(String::new()),
+            last_key: RefCell::new(None),
+            symbol_mounted: Cell::new(false),
         }
     }
 
-    pub fn clear_thumbs(&self) {
-        self.thumb_gen.set(self.thumb_gen.get().wrapping_add(1));
-        self.thumbs.borrow_mut().clear();
+    pub fn cancel_pending_thumbs(&self) {
+        let next = self.thumb_gen.get().wrapping_add(1);
+        self.thumb_gen.set(next);
+        self.loader.set_preview_epoch(next);
         self.pending.borrow_mut().clear();
     }
 
-    pub fn apply_thumb(&self, epoch: u64, path: PathBuf, img: Option<DecodedThumb>) {
+    pub fn evict_thumb(&self, path: &Path) {
+        self.thumbs.borrow_mut().remove(path);
+        self.pending.borrow_mut().remove(path);
+    }
+
+    /// Applies a finished preview thumbnail decode. Returns `true` when the
+    /// decode failed for an active waiter so the caller can redraw fallback text.
+    pub fn apply_thumb(&self, epoch: u64, path: PathBuf, img: Option<DecodedThumb>) -> bool {
         if epoch != self.thumb_gen.get() {
-            return;
+            return false;
         }
         let tex = img.map(to_texture);
         self.thumbs.borrow_mut().insert(path.clone(), tex.clone());
-        if let Some(waiters) = self.pending.borrow_mut().remove(&path)
-            && let Some(tex) = tex
-        {
+        let Some(waiters) = self.pending.borrow_mut().remove(&path) else {
+            return false;
+        };
+        if let Some(tex) = tex {
             for w in waiters {
                 if let Some(pic) = w.upgrade() {
                     pic.set_paintable(Some(&tex));
                 }
             }
+            return false;
         }
+        let had_live = waiters.iter().any(|w| w.upgrade().is_some());
+        if had_live {
+            self.last_key.borrow_mut().take();
+        }
+        had_live
+    }
+
+    pub fn apply_io_ready(&self, epoch: u64, data: PreviewIoData) -> bool {
+        if epoch != self.io_epoch.get() {
+            return false;
+        }
+        let matches_current = {
+            let id = self.last_item_id.borrow();
+            match &data {
+                PreviewIoData::File { path, data } => {
+                    let hit = id
+                        .strip_prefix("file:")
+                        .is_some_and(|p| Path::new(p) == path.as_path());
+                    let mut cache = self.file_cache.borrow_mut();
+                    if cache.len() >= PREVIEW_IO_CACHE_CAP {
+                        cache.clear();
+                    }
+                    cache.insert(path.clone(), data.clone());
+                    hit
+                }
+                PreviewIoData::Logbook(data) => {
+                    let hit = id.strip_prefix("rec:").is_some_and(|p| p == data.rec_path)
+                        || id
+                            .strip_prefix("transcript:")
+                            .and_then(|rest| rest.rsplit_once(':').map(|(p, _)| p))
+                            .is_some_and(|p| {
+                                p == data.rec_path || data.transcript_path.as_deref() == Some(p)
+                            });
+                    let mut cache = self.logbook_cache.borrow_mut();
+                    if cache.len() >= PREVIEW_IO_CACHE_CAP {
+                        cache.clear();
+                    }
+                    cache.insert(data.rec_path.clone(), data.clone());
+                    hit
+                }
+            }
+        };
+        if matches_current {
+            self.io_rev.set(self.io_rev.get().wrapping_add(1));
+        }
+        matches_current
     }
 
     pub fn widget(&self) -> &gtk::Box {
         &self.root
     }
 
-    pub fn reset(&self) {
+    pub fn symbol_container(&self) -> &gtk::Box {
+        &self.symbol_box
+    }
+
+    fn clear_dynamic(&self) {
+        if self.quick.parent().is_some() {
+            self.root.remove(&self.quick);
+        }
+        if self.symbol_box.parent().is_some() {
+            self.root.remove(&self.symbol_box);
+        }
+        clear(&self.root);
+    }
+
+    pub fn show_symbol_inspector(&self) {
         self.revealed_hash.borrow_mut().take();
         self.doc_focus.borrow_mut().take();
         self.logbook_tab.set(LogbookTab::Brief);
         self.last_item_id.borrow_mut().clear();
+        if !self.symbol_mounted.replace(true) {
+            self.clear_dynamic();
+            self.symbol_box.set_visible(true);
+            self.root.append(&self.symbol_box);
+        }
+        self.last_key.borrow_mut().take();
+    }
+
+    pub fn reset(&self, clear_io_cache: bool) {
+        self.revealed_hash.borrow_mut().take();
+        self.doc_focus.borrow_mut().take();
+        self.logbook_tab.set(LogbookTab::Brief);
+        self.last_item_id.borrow_mut().clear();
+        self.last_key.borrow_mut().take();
+        self.symbol_mounted.set(false);
+        self.clear_dynamic();
+        if clear_io_cache {
+            self.io_epoch.set(self.io_epoch.get().wrapping_add(1));
+            self.file_cache.borrow_mut().clear();
+            self.logbook_cache.borrow_mut().clear();
+            self.thumbs.borrow_mut().clear();
+            self.pending.borrow_mut().clear();
+        }
     }
 
     pub fn show(
         &self,
         ctx: PreviewCtx<'_>,
         on_act: impl Fn(Key) + Clone + 'static,
-        on_mode: impl Fn(Mode) + Clone + 'static,
         on_redraw: impl Fn() + Clone + 'static,
     ) {
-        clear(&self.root);
+        let was_symbol = self.symbol_mounted.get();
         let Some(it) = ctx.item else {
+            self.revealed_hash.borrow_mut().take();
+            self.doc_focus.borrow_mut().take();
+            self.logbook_tab.set(LogbookTab::Brief);
+            self.last_item_id.borrow_mut().clear();
+            let empty_key = PreviewKey {
+                id: String::new(),
+                source: Source::Line,
+                title: String::new(),
+                sub: String::new(),
+                meta: String::new(),
+                lamp: None,
+                hidden: ctx.hidden,
+                empty_home: false,
+                query: String::new(),
+                revealed: false,
+                doc_focus: None,
+                doc_line: None,
+                logbook_tab: LogbookTab::Brief,
+                acts: vec![],
+                io_rev: 0,
+                extra: String::new(),
+            };
+            if !was_symbol && self.last_key.borrow().as_ref() == Some(&empty_key) {
+                return;
+            }
+            self.symbol_mounted.set(false);
+            self.clear_dynamic();
             let msg = label("Select a row to inspect", &["pk"]);
             msg.set_valign(gtk::Align::Center);
             msg.set_vexpand(true);
             msg.set_halign(gtk::Align::Center);
             self.root.append(&msg);
+            *self.last_key.borrow_mut() = Some(empty_key);
             return;
         };
 
-        // Clear secret reveal when moving away from that entry.
-        if ctx.clip_entry.map(|e| e.hash.as_str()) != self.revealed_hash.borrow().as_deref() {
+        // Never retain a secret reveal while sharing or after moving away.
+        if ctx.hidden
+            || ctx.clip_entry.map(|e| e.hash.as_str()) != self.revealed_hash.borrow().as_deref()
+        {
             self.revealed_hash.borrow_mut().take();
         }
 
@@ -305,15 +852,204 @@ impl Preview {
         if self.last_item_id.borrow().as_str() != it.id.as_str() {
             *self.last_item_id.borrow_mut() = it.id.clone();
             self.doc_focus.borrow_mut().take();
-            let default_tab = if ctx.recording_brief.is_some_and(|b| !b.trim().is_empty()) {
-                LogbookTab::Brief
-            } else if !ctx.recording_marks.is_empty() {
-                LogbookTab::Marks
-            } else {
-                LogbookTab::Transcript
+            let cached_lb = ctx
+                .recording
+                .and_then(|r| self.logbook_cache.borrow().get(&r.path).cloned());
+            let default_tab = match cached_lb {
+                Some(lb) if lb.brief.as_deref().is_some_and(|b| !b.trim().is_empty()) => {
+                    LogbookTab::Brief
+                }
+                Some(lb) if !lb.marks.is_empty() => LogbookTab::Marks,
+                Some(_) => LogbookTab::Transcript,
+                None if ctx.recording.is_some_and(|r| r.brief_path.is_some()) => LogbookTab::Brief,
+                None if ctx.recording.is_some_and(|r| r.marks > 0) => LogbookTab::Marks,
+                None => LogbookTab::Transcript,
             };
             self.logbook_tab.set(default_tab);
         }
+
+        let revealed = ctx
+            .clip_entry
+            .is_some_and(|e| self.revealed_hash.borrow().as_deref() == Some(e.hash.as_str()));
+        let key_query = if matches!(it.source, Source::Doc | Source::Transcript) {
+            ctx.query.to_string()
+        } else {
+            String::new()
+        };
+        let extra = match it.source {
+            Source::Clip => ctx
+                .clip_entry
+                .map(|e| {
+                    let mins = e
+                        .expires
+                        .map(|ex| ((ex - ctx.now) / 60.0).ceil().max(1.0) as i64)
+                        .unwrap_or(0);
+                    format!("{}:{mins}", e.pinned)
+                })
+                .unwrap_or_default(),
+            Source::Task => ctx
+                .yard_task
+                .map(|t| {
+                    let runs = ctx
+                        .yard_summary
+                        .and_then(|s| {
+                            s.machines
+                                .iter()
+                                .flat_map(|m| m.jobs.iter())
+                                .find(|j| j.id == t.id)
+                        })
+                        .map(|j| (j.runs.len(), j.runs.last().map(|r| (r.at.to_bits(), r.ok))));
+                    format!(
+                        "{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                        t.phase,
+                        t.step.as_deref(),
+                        t.message.as_deref(),
+                        t.error.as_deref(),
+                        t.last.as_ref().map(|l| (
+                            l.outcome.as_str(),
+                            l.at.to_bits(),
+                            l.message.as_deref()
+                        )),
+                        t.next_label.as_deref(),
+                        t.git
+                            .as_ref()
+                            .map(|g| (g.branch.as_str(), g.dirty, g.ahead, g.behind)),
+                        runs
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Repo => ctx
+                .repo
+                .map(|r| {
+                    format!(
+                        "{}:{}:{}:{:?}",
+                        ctx.repo_tasks,
+                        ctx.repo_failed,
+                        ctx.repo_cards,
+                        r.branch.as_deref()
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Doc => ctx
+                .doc
+                .map(|d| format!("{}:{}:{}", d.mtime.to_bits(), d.bytes, d.words))
+                .unwrap_or_default(),
+            Source::Card => ctx
+                .card
+                .map(|c| {
+                    format!(
+                        "{}:{:?}:{}:{}:{:?}",
+                        c.lane,
+                        c.priority.as_deref(),
+                        c.blocked,
+                        c.decision,
+                        c.tags
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Notif => ctx
+                .notif
+                .map(|n| {
+                    format!(
+                        "{}:{}:{}:{}:{}:{}",
+                        n.urgency,
+                        n.app,
+                        n.state,
+                        n.summary,
+                        n.body,
+                        n.at.to_bits()
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Capture => ctx
+                .capture_plan
+                .map(|p| {
+                    format!(
+                        "{}:{}:{}:{:?}:{:?}:{}:{:?}:{:?}",
+                        p.rel,
+                        p.insert_line,
+                        p.create,
+                        p.heading,
+                        p.adds_heading,
+                        p.formatted_line,
+                        p.tags,
+                        p.context_before
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Transcript if ctx.is_live_recording => ctx
+                .logbook_status
+                .and_then(|s| s.meeting.as_ref())
+                .map(|live| {
+                    let elapsed = (ctx.now - live.started).max(0.0) as i64;
+                    let marks = live.mark_entries();
+                    format!(
+                        "{elapsed}:{:?}:{:?}:{}:{:?}",
+                        live.title.as_deref(),
+                        live.calendar_summary.as_deref(),
+                        marks.len(),
+                        marks.last().map(|m| (m.at.to_bits(), m.note.as_deref()))
+                    )
+                })
+                .unwrap_or_default(),
+            Source::Transcript => ctx
+                .recording
+                .map(|r| {
+                    let job = ctx.logbook_status.and_then(|s| s.job_for(&r.path));
+                    format!(
+                        "{}:{}:{:?}:{:?}:{:?}",
+                        r.transcript,
+                        r.marks,
+                        r.brief_path.as_deref(),
+                        r.transcript_path.as_deref(),
+                        job.map(|j| (
+                            &j.state,
+                            &j.kind,
+                            j.done,
+                            j.total,
+                            j.percent(),
+                            &j.behind,
+                            &j.error
+                        ))
+                    )
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let io_rev = if matches!(it.source, Source::File | Source::Transcript) {
+            self.io_rev.get()
+        } else {
+            0
+        };
+        let key = PreviewKey {
+            id: it.id.clone(),
+            source: it.source,
+            title: it.title.clone(),
+            sub: it.sub.clone(),
+            meta: it.meta.clone(),
+            lamp: it.lamp,
+            hidden: ctx.hidden,
+            empty_home: ctx.empty_home,
+            query: key_query,
+            revealed,
+            doc_focus: self.doc_focus.borrow().clone(),
+            doc_line: ctx.doc_line,
+            logbook_tab: self.logbook_tab.get(),
+            acts: it
+                .acts
+                .iter()
+                .take(4)
+                .map(|a| (a.key, a.label.as_ref().to_string()))
+                .collect(),
+            io_rev,
+            extra,
+        };
+        if !was_symbol && self.last_key.borrow().as_ref() == Some(&key) {
+            return;
+        }
+        *self.last_key.borrow_mut() = Some(key);
+        self.symbol_mounted.set(false);
+        self.clear_dynamic();
 
         // Strict privacy guard: never touch blobs or real text while shared.
         if it.private && ctx.hidden {
@@ -351,14 +1087,16 @@ impl Preview {
             desc.set_wrap(true);
             well.append(&desc);
             self.root.append(&well);
-            self.root.append(&action_buttons(it, on_act));
+            if !it.acts.is_empty() {
+                self.root.append(&action_buttons(it, on_act));
+            }
             return;
         }
 
         match it.source {
             Source::Clip => {
                 if let Some(e) = ctx.clip_entry {
-                    self.render_clip(e, it, ctx.now, on_redraw);
+                    self.render_clip(e, ctx.clip_excerpt, it, ctx.now, on_redraw);
                 } else {
                     self.render_fallback(it);
                 }
@@ -392,7 +1130,8 @@ impl Preview {
         }
 
         if ctx.empty_home {
-            self.root.append(&quick_prefixes(on_mode));
+            self.quick.set_visible(true);
+            self.root.append(&self.quick);
         }
 
         if !it.acts.is_empty() {
@@ -400,12 +1139,36 @@ impl Preview {
         }
     }
 
-    fn render_clip(&self, e: &Entry, it: &Item, now: f64, on_redraw: impl Fn() + 'static) {
+    fn render_clip(
+        &self,
+        e: &Entry,
+        clip_excerpt: Option<&str>,
+        it: &Item,
+        now: f64,
+        on_redraw: impl Fn() + 'static,
+    ) {
         let store = Store::new(paths::clip_dir());
-        let raw_text = (e.kind == clip::Kind::Text)
-            .then(|| store.text(e))
-            .flatten();
-        let kind = clip::classify(e, raw_text.as_deref());
+        let revealed = self.revealed_hash.borrow().as_deref() == Some(e.hash.as_str());
+        let is_secret = e.kind == clip::Kind::Text && e.expires.is_some();
+        let owned_text = if is_secret && !revealed {
+            None
+        } else if e.kind == clip::Kind::Text && clip_excerpt.is_none() {
+            store.text(e)
+        } else {
+            None
+        };
+        let text_ref: Option<&str> = if is_secret && !revealed {
+            None
+        } else if e.kind == clip::Kind::Text {
+            clip_excerpt.or(owned_text.as_deref())
+        } else {
+            None
+        };
+        let kind = if is_secret {
+            ClipKind::Secret
+        } else {
+            clip::classify(e, text_ref)
+        };
         let age = time::ago(e.at, now);
 
         let (badge, tone) = match kind {
@@ -487,9 +1250,8 @@ impl Preview {
                 let warn = label(&format!("Auto-forgets in {mins} min"), &["pk", "caution"]);
                 well.append(&warn);
 
-                let revealed = self.revealed_hash.borrow().as_deref() == Some(e.hash.as_str());
                 let body = if revealed {
-                    truncate_display(raw_text.as_deref().unwrap_or(&e.preview))
+                    truncate_display(text_ref.unwrap_or(&e.preview))
                 } else {
                     "••••••••••••••••••••••••••••••••".into()
                 };
@@ -537,10 +1299,17 @@ impl Preview {
                 ]));
             }
             ClipKind::Url | ClipKind::Code | ClipKind::Text => {
-                let full = raw_text.as_deref().unwrap_or(&e.preview);
+                let full = text_ref.unwrap_or(&e.preview);
                 let display = truncate_display(full);
                 self.root.append(&text_well(&display));
                 let lines = full.lines().count().max(1);
+                let line_label = if e.bytes as usize > full.len() {
+                    format!("{lines}+ lines")
+                } else if lines == 1 {
+                    "1 line".to_string()
+                } else {
+                    format!("{lines} lines")
+                };
                 let mut rows_meta: Vec<(&str, String)> = Vec::new();
                 if kind == ClipKind::Url
                     && let Some(host) = full.trim().split('/').nth(2)
@@ -555,15 +1324,7 @@ impl Preview {
                         e.from.clone()
                     },
                 ));
-                rows_meta.push((
-                    "Length",
-                    format!(
-                        "{} · {} line{}",
-                        text::bytes(e.bytes),
-                        lines,
-                        if lines == 1 { "" } else { "s" }
-                    ),
-                ));
+                rows_meta.push(("Length", format!("{} · {line_label}", text::bytes(e.bytes))));
                 rows_meta.push(("Copied", format!("{age} · {}", time::clock(e.at))));
                 self.root.append(&meta_grid(&rows_meta));
             }
@@ -576,18 +1337,29 @@ impl Preview {
             .and_then(|e| e.to_str())
             .map(str::to_lowercase)
             .unwrap_or_default();
-        let meta = std::fs::metadata(path).ok();
-        let size = meta
-            .as_ref()
-            .filter(|m| m.is_file())
-            .map(|m| text::bytes(m.len()))
-            .unwrap_or_else(|| "folder".into());
-
         let is_img = matches!(
             ext.as_str(),
             "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg"
         );
-        let badge = if path.is_dir() {
+        let cached = self.file_cache.borrow().get(path).cloned();
+        let (is_dir, size, content) = match cached {
+            Some(d) => {
+                let sz = d
+                    .size_bytes
+                    .map(text::bytes)
+                    .unwrap_or_else(|| "folder".into());
+                (d.is_dir, sz, Some(d.content))
+            }
+            None => {
+                self.io_loader.request(PreviewIoReq::File {
+                    epoch: self.io_epoch.get(),
+                    path: path.to_path_buf(),
+                });
+                (false, "...".to_string(), None)
+            }
+        };
+
+        let badge = if is_dir {
             "FOLDER".into()
         } else if !ext.is_empty() {
             format!("{} · {size}", ext.to_uppercase())
@@ -600,35 +1372,7 @@ impl Preview {
         name.set_ellipsize(pango::EllipsizeMode::End);
         self.root.append(&name);
 
-        if path.is_dir() {
-            let mut entries = vec![];
-            if let Ok(rd) = std::fs::read_dir(path) {
-                for ent in rd.flatten() {
-                    let n = ent.file_name().to_string_lossy().into_owned();
-                    if n == ".git" {
-                        continue;
-                    }
-                    let is_dir = ent.file_type().is_ok_and(|t| t.is_dir());
-                    entries.push((!is_dir, n));
-                }
-            }
-            entries.sort();
-            let list_text = if entries.is_empty() {
-                "(empty folder)".to_string()
-            } else {
-                entries
-                    .iter()
-                    .take(16)
-                    .map(
-                        |(is_file, n)| {
-                            if *is_file { n.clone() } else { format!("{n}/") }
-                        },
-                    )
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            self.root.append(&text_well(&list_text));
-        } else if is_img {
+        if is_img {
             let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
             frame.add_css_class("preview-canvas");
             frame.set_vexpand(true);
@@ -639,9 +1383,18 @@ impl Preview {
                 "Cannot preview image",
             ));
             self.root.append(&frame);
+        } else if let Some(text) = content {
+            self.root.append(&text_well(&text));
         } else {
-            let snippet = read_file_snippet(path);
-            self.root.append(&text_well(&snippet));
+            let well = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            well.add_css_class("pwell");
+            well.set_vexpand(true);
+            let loading = label("Loading preview…", &["pk"]);
+            loading.set_halign(gtk::Align::Center);
+            loading.set_valign(gtk::Align::Center);
+            loading.set_vexpand(true);
+            well.append(&loading);
+            self.root.append(&well);
         }
 
         let folder = path.parent().map(paths::tilde).unwrap_or_default();
@@ -910,6 +1663,7 @@ impl Preview {
         }
 
         let blocks = markdown::parse(&d.body, query, focus, 18);
+        let words = markdown::query_words(query);
         let sw = gtk::ScrolledWindow::new();
         sw.set_hscrollbar_policy(gtk::PolicyType::Never);
         sw.set_min_content_height(190);
@@ -922,7 +1676,7 @@ impl Preview {
             body_box.append(&label("(empty note)", &["pk"]));
         } else {
             for b in &blocks {
-                body_box.append(&render_md_block(b, query, &accent_hex, caution_hex));
+                body_box.append(&render_md_block(b, &words, &accent_hex, caution_hex));
             }
         }
         if !d.tags.is_empty() {
@@ -1228,14 +1982,64 @@ impl Preview {
             well.append(&dl);
             self.root.append(&well);
         } else {
-            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let active = self.logbook_tab.get();
+            let cached = self.logbook_cache.borrow().get(&r.path).cloned();
+            let want_tx = active == LogbookTab::Transcript;
+            match &cached {
+                None => {
+                    self.io_loader.request(PreviewIoReq::Logbook {
+                        epoch: self.io_epoch.get(),
+                        rec_path: r.path.clone(),
+                        brief_path: r.brief_path.clone(),
+                        transcript_path: r.transcript_path.clone(),
+                        expected_marks: r.marks,
+                        transcript_state: r.transcript.clone(),
+                        want_transcript: want_tx,
+                        existing_marks: None,
+                        existing_brief: None,
+                    });
+                }
+                Some(lb)
+                    if lb.brief_path != r.brief_path
+                        || lb.transcript_path != r.transcript_path
+                        || lb.expected_marks != r.marks
+                        || lb.transcript_state != r.transcript =>
+                {
+                    self.io_loader.request(PreviewIoReq::Logbook {
+                        epoch: self.io_epoch.get(),
+                        rec_path: r.path.clone(),
+                        brief_path: r.brief_path.clone(),
+                        transcript_path: r.transcript_path.clone(),
+                        expected_marks: r.marks,
+                        transcript_state: r.transcript.clone(),
+                        want_transcript: want_tx,
+                        existing_marks: None,
+                        existing_brief: None,
+                    });
+                }
+                Some(lb) if want_tx && !lb.transcript_loaded => {
+                    self.io_loader.request(PreviewIoReq::Logbook {
+                        epoch: self.io_epoch.get(),
+                        rec_path: r.path.clone(),
+                        brief_path: r.brief_path.clone(),
+                        transcript_path: r.transcript_path.clone(),
+                        expected_marks: r.marks,
+                        transcript_state: r.transcript.clone(),
+                        want_transcript: true,
+                        existing_marks: Some(lb.marks.clone()),
+                        existing_brief: Some(lb.brief.clone()),
+                    });
+                }
+                Some(_) => {}
+            }
+
+            let marks_count = cached
+                .as_ref()
+                .map_or(r.marks as usize, |lb| lb.marks.len());
+            let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             for (t, lbl) in [
                 (LogbookTab::Brief, "Brief".to_string()),
-                (
-                    LogbookTab::Marks,
-                    format!("Marks ({})", ctx.recording_marks.len()),
-                ),
+                (LogbookTab::Marks, format!("Marks ({marks_count})")),
                 (LogbookTab::Transcript, "Transcript".to_string()),
             ] {
                 let b = gtk::Button::with_label(&lbl);
@@ -1261,12 +2065,20 @@ impl Preview {
             sw.set_vexpand(true);
             sw.add_css_class("pwell");
             let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
-            match active {
-                LogbookTab::Brief => {
-                    if let Some(brief) = ctx.recording_brief.filter(|b| !b.trim().is_empty()) {
+            match (active, cached.as_ref()) {
+                (_, None) => {
+                    let loading = label("Loading meeting…", &["pk"]);
+                    loading.set_halign(gtk::Align::Center);
+                    loading.set_valign(gtk::Align::Center);
+                    loading.set_vexpand(true);
+                    content.append(&loading);
+                }
+                (LogbookTab::Brief, Some(lb)) => {
+                    if let Some(brief) = lb.brief.as_deref().filter(|b| !b.trim().is_empty()) {
                         let accent_hex = accent_hex(&self.root);
+                        let words = markdown::query_words(ctx.query);
                         for b in markdown::parse(brief, ctx.query, None, 16) {
-                            content.append(&render_md_block(&b, ctx.query, &accent_hex, "#ebcb8b"));
+                            content.append(&render_md_block(&b, &words, &accent_hex, "#ebcb8b"));
                         }
                     } else {
                         let empty = label("No brief.md in this meeting folder yet.", &["pk"]);
@@ -1274,11 +2086,11 @@ impl Preview {
                         content.append(&empty);
                     }
                 }
-                LogbookTab::Marks => {
-                    if ctx.recording_marks.is_empty() {
+                (LogbookTab::Marks, Some(lb)) => {
+                    if lb.marks.is_empty() {
                         content.append(&label("No marks dropped in this meeting.", &["pk"]));
                     } else {
-                        for (i, m) in ctx.recording_marks.iter().enumerate() {
+                        for (i, m) in lb.marks.iter().enumerate() {
                             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                             row.add_css_class("mark-row");
                             row.append(&label(&time::clock_hms(m.at), &["mchip"]));
@@ -1304,10 +2116,18 @@ impl Preview {
                         }
                     }
                 }
-                LogbookTab::Transcript => {
-                    if let Some(tx) = ctx.recording_transcript.filter(|s| !s.trim().is_empty()) {
-                        let cleaned = lamps::clean_transcript(tx);
-                        let shown = truncate_display(&cleaned);
+                (LogbookTab::Transcript, Some(lb)) => {
+                    if !lb.transcript_loaded {
+                        let loading = label("Loading transcript…", &["pk"]);
+                        loading.set_halign(gtk::Align::Center);
+                        loading.set_valign(gtk::Align::Center);
+                        loading.set_vexpand(true);
+                        content.append(&loading);
+                    } else if let Some(tx) =
+                        lb.transcript.as_deref().filter(|s| !s.trim().is_empty())
+                    {
+                        let shown =
+                            lamps::clean_transcript_excerpt(tx, MAX_TEXT_LINES, MAX_TEXT_CHARS);
                         let l = label(&shown, &["ptext"]);
                         l.set_wrap(true);
                         l.set_wrap_mode(pango::WrapMode::WordChar);
@@ -1359,9 +2179,9 @@ impl Preview {
 
     fn image_widget(&self, path: &Path, w: i32, h: i32, missing_text: &str) -> gtk::Widget {
         let key = path.to_path_buf();
-        match self.thumbs.borrow().get(&key) {
+        match self.thumbs.borrow_mut().get(&key) {
             Some(Some(tex)) => {
-                let pic = gtk::Picture::for_paintable(tex);
+                let pic = gtk::Picture::for_paintable(&tex);
                 pic.set_content_fit(gtk::ContentFit::Contain);
                 pic.set_can_shrink(true);
                 pic.set_hexpand(true);
@@ -1382,14 +2202,18 @@ impl Preview {
                 pic.set_hexpand(true);
                 pic.set_vexpand(true);
                 let mut pending = self.pending.borrow_mut();
-                let first = !pending.contains_key(&key);
-                pending
-                    .entry(key.clone())
-                    .or_default()
-                    .push(pic.downgrade());
+                let entry = pending.entry(key.clone()).or_default();
+                entry.retain(|w| w.upgrade().is_some());
+                let first = entry.is_empty();
+                entry.push(pic.downgrade());
                 drop(pending);
-                if first {
-                    self.loader.request(key, w, h, self.thumb_gen.get(), true);
+                if first
+                    && let Some(displaced) =
+                        self.loader
+                            .request(key.clone(), w, h, self.thumb_gen.get(), true)
+                    && displaced != key
+                {
+                    self.pending.borrow_mut().remove(&displaced);
                 }
                 pic.upcast()
             }
@@ -1545,13 +2369,35 @@ fn yard_sparkline(id: &str, summary: Option<&YardSummary>) -> Option<gtk::Box> {
 }
 
 fn truncate_display(s: &str) -> String {
-    let lines: Vec<&str> = s.lines().take(MAX_TEXT_LINES).collect();
-    let more_lines = s.lines().count() > MAX_TEXT_LINES;
-    let mut out = lines.join("\n");
-    if out.chars().count() > MAX_TEXT_CHARS {
-        out = out.chars().take(MAX_TEXT_CHARS).collect();
-        out.push_str("\n...");
-    } else if more_lines {
+    let mut out = String::with_capacity(s.len().min(MAX_TEXT_CHARS + 8));
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for (line_count, line) in s.lines().enumerate() {
+        if line_count >= MAX_TEXT_LINES {
+            truncated = true;
+            break;
+        }
+        if line_count > 0 {
+            if char_count >= MAX_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            char_count += 1;
+        }
+        for ch in line.chars() {
+            if char_count >= MAX_TEXT_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            char_count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
         out.push_str("\n...");
     }
     out
@@ -1569,19 +2415,39 @@ fn read_file_snippet(path: &Path) -> String {
         return "Binary file".into();
     }
     let s = String::from_utf8_lossy(&buf);
-    let mut out: Vec<&str> = s.lines().take(MAX_FILE_LINES).collect();
-    if s.lines().count() > MAX_FILE_LINES {
-        out.push("...");
+    let mut out = String::with_capacity(s.len().min(MAX_FILE_BYTES as usize));
+    let mut count = 0usize;
+    let mut more = false;
+    for line in s.lines() {
+        if count >= MAX_FILE_LINES {
+            more = true;
+            break;
+        }
+        if count > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        count += 1;
     }
-    if out.is_empty() {
-        "(empty file)".into()
-    } else {
-        out.join("\n")
+    if count == 0 {
+        return "(empty file)".into();
     }
+    if more {
+        out.push_str("\n...");
+    }
+    out
+}
+
+pub(crate) fn accent_rgba(w: &impl IsA<gtk::Widget>) -> (f64, f64, f64) {
+    #[allow(deprecated)]
+    if let Some(c) = w.as_ref().style_context().lookup_color("ba_accent") {
+        return (c.red() as f64, c.green() as f64, c.blue() as f64);
+    }
+    bar_anchor::look::Ink::of(w).accent
 }
 
 fn accent_hex(w: &impl IsA<gtk::Widget>) -> String {
-    let (ar, ag, ab) = bar_anchor::look::Ink::of(w).accent;
+    let (ar, ag, ab) = accent_rgba(w);
     format!(
         "#{:02x}{:02x}{:02x}",
         (ar * 255.0).round() as u8,
@@ -1590,10 +2456,10 @@ fn accent_hex(w: &impl IsA<gtk::Widget>) -> String {
     )
 }
 
-fn render_md_block(b: &Block, query: &str, accent_hex: &str, code_hex: &str) -> gtk::Widget {
+fn render_md_block(b: &Block, words: &[String], accent_hex: &str, code_hex: &str) -> gtk::Widget {
     let markup_for = |text: &str| {
         let mut out = String::new();
-        for sp in markdown::inline_spans(text, query) {
+        for sp in markdown::inline_spans_with_words(text, words) {
             match sp {
                 Span::Plain(s) => out.push_str(&glib::markup_escape_text(&s)),
                 Span::Bold(s) => {

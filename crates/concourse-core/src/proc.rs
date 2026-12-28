@@ -34,12 +34,147 @@ pub fn detach(argv: &[String], dir: Option<&Path>) -> std::io::Result<()> {
             Ok(())
         });
     }
-    // Reap it from a thread so it never lingers as a zombie.
-    let mut child = c.spawn()?;
+    let child = c.spawn()?;
+    reap_later(child);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct Fd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: `self.0` is an owned file descriptor.
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_open(pid: u32) -> Option<Fd> {
+    // SAFETY: caller ensures `pid` has not been reaped yet.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    (raw >= 0).then_some(Fd(raw as libc::c_int))
+}
+
+#[cfg(target_os = "linux")]
+fn reap_later(mut child: Child) {
+    use std::sync::{OnceLock, mpsc};
+    struct ReaperHandle {
+        tx: mpsc::Sender<(Child, Fd)>,
+        eventfd: libc::c_int,
+    }
+    static REAPER: OnceLock<Option<ReaperHandle>> = OnceLock::new();
+    let Some(pidfd) = pidfd_open(child.id()) else {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return;
+    };
+    let handle = REAPER.get_or_init(|| {
+        // SAFETY: creating an owned non-blocking cloexec eventfd.
+        let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if efd < 0 {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel::<(Child, Fd)>();
+        let started = std::thread::Builder::new()
+            .name("concourse-reaper".into())
+            .spawn(move || {
+                let event = Fd(efd);
+                let mut kids: Vec<(Child, Fd)> = Vec::new();
+                let mut pfds: Vec<libc::pollfd> = Vec::new();
+                loop {
+                    pfds.clear();
+                    pfds.push(libc::pollfd {
+                        fd: event.0,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    for (_, pfd) in &kids {
+                        pfds.push(libc::pollfd {
+                            fd: pfd.0,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                    }
+                    // SAFETY: `pfds` is valid for `pfds.len()` entries.
+                    let rc =
+                        unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    if pfds[0].revents != 0 {
+                        let mut v = 0u64;
+                        // SAFETY: reading 8 bytes into `v` from non-blocking eventfd.
+                        unsafe {
+                            libc::read(
+                                event.0,
+                                (&mut v as *mut u64).cast::<libc::c_void>(),
+                                std::mem::size_of::<u64>(),
+                            );
+                        }
+                        while let Ok(item) = rx.try_recv() {
+                            kids.push(item);
+                        }
+                    }
+                    let mut idx = kids.len();
+                    while idx > 0 {
+                        idx -= 1;
+                        let revents = pfds.get(idx + 1).map_or(0, |p| p.revents);
+                        if (revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                            let (mut c, _fd) = kids.swap_remove(idx);
+                            let _ = c.wait();
+                        }
+                    }
+                }
+            });
+        if started.is_err() {
+            // SAFETY: thread failed to start, so we own `efd`.
+            unsafe { libc::close(efd) };
+            return None;
+        }
+        Some(ReaperHandle { tx, eventfd: efd })
+    });
+    match handle {
+        Some(h) => match h.tx.send((child, pidfd)) {
+            Ok(()) => {
+                let one = 1u64;
+                // SAFETY: writing 8 bytes to non-blocking eventfd owned by the reaper thread.
+                unsafe {
+                    libc::write(
+                        h.eventfd,
+                        (&one as *const u64).cast::<libc::c_void>(),
+                        std::mem::size_of::<u64>(),
+                    );
+                }
+            }
+            Err(mpsc::SendError((mut child, _))) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        },
+        None => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reap_later(mut child: Child) {
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
 }
 
 /// Runs `argv` and returns its stdout, or an error with its stderr. Gives
@@ -53,17 +188,213 @@ pub fn output(argv: &[&str], limit: Duration) -> Result<String, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{prog}: {e}"))?;
+    #[cfg(target_os = "linux")]
+    if let Some(res) = output_linux_poll(prog, &mut child, limit) {
+        return res;
+    }
+    output_threaded(prog, child, limit)
+}
+
+#[cfg(target_os = "linux")]
+fn set_nonblock(fd: libc::c_int) {
+    // SAFETY: valid owned fd.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn drain_nonblock(
+    fd: libc::c_int,
+    buf: &mut Vec<u8>,
+    max_reads: usize,
+    deadline: Option<Instant>,
+) -> bool {
+    let mut chunk = [0u8; 8192];
+    let mut reads = 0usize;
+    loop {
+        if reads >= max_reads {
+            return false;
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return true;
+        }
+        reads += 1;
+        // SAFETY: reading into valid stack buffer from non-blocking pipe fd.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast::<libc::c_void>(), chunk.len()) };
+        if n > 0 {
+            buf.extend_from_slice(&chunk[..n as usize]);
+        } else if n == 0 {
+            return true;
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                reads -= 1;
+                continue;
+            }
+            return err.kind() != std::io::ErrorKind::WouldBlock;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn output_linux_poll(
+    prog: &str,
+    child: &mut Child,
+    limit: Duration,
+) -> Option<Result<String, String>> {
+    use std::os::fd::AsRawFd;
+    let pidfd = pidfd_open(child.id())?;
+    let out_pipe = child.stdout.take()?;
+    let err_pipe = child.stderr.take()?;
+    let out_fd = out_pipe.as_raw_fd();
+    let err_fd = err_pipe.as_raw_fd();
+    set_nonblock(out_fd);
+    set_nonblock(err_fd);
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let mut out_done = false;
+    let mut err_done = false;
+    let deadline = Instant::now() + limit;
+
+    let status = loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = if rem.is_zero() {
+            0
+        } else {
+            (rem.as_millis().min(i32::MAX as u128) as libc::c_int).max(1)
+        };
+        let mut pfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut len = 0usize;
+        let out_slot = if !out_done {
+            pfds[len] = libc::pollfd {
+                fd: out_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            len += 1;
+            Some(len - 1)
+        } else {
+            None
+        };
+        let err_slot = if !err_done {
+            pfds[len] = libc::pollfd {
+                fd: err_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            len += 1;
+            Some(len - 1)
+        } else {
+            None
+        };
+        let pid_slot = len;
+        pfds[len] = libc::pollfd {
+            fd: pidfd.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        len += 1;
+
+        // SAFETY: `pfds` is valid for `len` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), len as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Some(Err(format!("{prog}: {err}")));
+        }
+        if rc == 0 {
+            // SAFETY: `pidfd` pins the exact child process, avoiding PID reuse races.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.0,
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::c_void>(),
+                    0,
+                );
+            }
+            let _ = child.wait();
+            return Some(Err(format!(
+                "{prog} took longer than {} s",
+                limit.as_secs()
+            )));
+        }
+        if let Some(s) = out_slot
+            && pfds[s].revents != 0
+        {
+            out_done = drain_nonblock(out_fd, &mut out_buf, 16, None);
+        }
+        if let Some(s) = err_slot
+            && pfds[s].revents != 0
+        {
+            err_done = drain_nonblock(err_fd, &mut err_buf, 16, None);
+        }
+        if pfds[pid_slot].revents != 0 {
+            if !out_done {
+                let _ = drain_nonblock(out_fd, &mut out_buf, usize::MAX, Some(deadline));
+            }
+            if !err_done {
+                let _ = drain_nonblock(err_fd, &mut err_buf, usize::MAX, Some(deadline));
+            }
+            break match child.wait() {
+                Ok(st) => st,
+                Err(e) => return Some(Err(format!("{prog}: {e}"))),
+            };
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: `pidfd` pins the exact child process.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    pidfd.0,
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::c_void>(),
+                    0,
+                );
+            }
+            let _ = child.wait();
+            return Some(Err(format!(
+                "{prog} took longer than {} s",
+                limit.as_secs()
+            )));
+        }
+    };
+    if status.success() {
+        Some(Ok(String::from_utf8(out_buf).unwrap_or_else(|e| {
+            String::from_utf8_lossy(e.as_bytes()).into_owned()
+        })))
+    } else {
+        let e = String::from_utf8(err_buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        Some(Err(e.trim().to_string()))
+    }
+}
+
+fn output_threaded(prog: &str, mut child: Child, limit: Duration) -> Result<String, String> {
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
-        s
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     });
     let err_reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s);
-        s
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
     });
     match wait_with_timeout(&mut child, limit) {
         Ok(Some(status)) => {
@@ -85,58 +416,6 @@ pub fn output(argv: &[&str], limit: Duration) -> Result<String, String> {
 }
 
 fn wait_with_timeout(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
-    #[cfg(target_os = "linux")]
-    {
-        struct Fd(libc::c_int);
-        impl Drop for Fd {
-            fn drop(&mut self) {
-                // SAFETY: `self.0` is an owned file descriptor returned by pidfd_open.
-                unsafe { libc::close(self.0) };
-            }
-        }
-        // SAFETY: `child` has not been waited yet, so `child.id()` names a live or zombie child.
-        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0) };
-        if raw >= 0 {
-            let pidfd = Fd(raw as libc::c_int);
-            let deadline = Instant::now() + limit;
-            loop {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let mut timeout_ms = rem.as_millis().min(i32::MAX as u128) as libc::c_int;
-                if timeout_ms == 0 && !rem.is_zero() {
-                    timeout_ms = 1;
-                }
-                let mut pfd = libc::pollfd {
-                    fd: pidfd.0,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: `pfd` is a valid stack pointer to one pollfd struct.
-                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-                if rc > 0 {
-                    return child.wait().map(Some);
-                }
-                if rc == 0 {
-                    // SAFETY: `pidfd` pins the exact child process, avoiding PID reuse races.
-                    unsafe {
-                        libc::syscall(
-                            libc::SYS_pidfd_send_signal,
-                            pidfd.0,
-                            libc::SIGKILL,
-                            std::ptr::null::<libc::c_void>(),
-                            0,
-                        );
-                    }
-                    let _ = child.wait();
-                    return Ok(None);
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
-        }
-    }
     let start = Instant::now();
     loop {
         match child.try_wait()? {
@@ -148,5 +427,42 @@ fn wait_with_timeout(child: &mut Child, limit: Duration) -> std::io::Result<Opti
                 return Ok(None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_drains_large_stdout_and_stderr_and_times_out() {
+        let out = output(
+            &[
+                "sh",
+                "-c",
+                "head -c 200000 /dev/zero | tr '\\0' a; head -c 200000 /dev/zero | tr '\\0' b >&2",
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out.len(), 200_000);
+        let err = output(&["sleep", "5"], Duration::from_millis(150)).unwrap_err();
+        assert!(err.contains("took longer"), "err={err}");
+        let start = Instant::now();
+        let flood = output(
+            &[
+                "sh",
+                "-c",
+                "while true; do printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; done",
+            ],
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(flood.contains("took longer"), "flood={flood}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "flood took {:?}",
+            start.elapsed()
+        );
     }
 }

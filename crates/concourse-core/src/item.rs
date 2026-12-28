@@ -2,6 +2,7 @@
 
 use crate::art::Art;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Where a row came from. The tag at a row's right says it.
@@ -120,10 +121,12 @@ impl Tone {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Icon {
+    /// Lazily computed initials of the row's title.
+    Auto,
     /// An icon theme name (an app's, a window's class).
     Named(String),
     /// A short text tile: initials or a glyph.
-    Text(String, Tone),
+    Text(Cow<'static, str>, Tone),
     /// One of Concourse's own drawings.
     Drawn(Art, Tone),
     /// An image file (a clipboard picture).
@@ -143,14 +146,41 @@ pub enum Key {
 }
 
 impl Key {
-    pub fn label(self) -> String {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Key::Enter => "⏎".into(),
-            Key::CtrlEnter => "Ctrl ⏎".into(),
-            Key::ShiftEnter => "Shift ⏎".into(),
-            Key::Ctrl(c) => format!("Ctrl {}", c.to_ascii_uppercase()),
+            Key::Enter => Cow::Borrowed("⏎"),
+            Key::CtrlEnter => Cow::Borrowed("Ctrl ⏎"),
+            Key::ShiftEnter => Cow::Borrowed("Shift ⏎"),
+            Key::Ctrl(c) => Cow::Owned(format!("Ctrl {}", c.to_ascii_uppercase())),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeetingCopy {
+    pub recording: crate::lamps::Recording,
+    pub title: String,
+    pub transcript_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureNote {
+    pub target: PathBuf,
+    pub heading: Option<String>,
+    pub formatted_line: String,
+    pub create: bool,
+    pub open_after: bool,
+    pub copy_after: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveMeetingNote {
+    pub recording_path: PathBuf,
+    pub title: String,
+    pub started: f64,
+    pub brief_path: Option<PathBuf>,
+    pub transcript_path: Option<PathBuf>,
+    pub marks: Vec<crate::lamps::MeetingMark>,
 }
 
 /// What a row does.
@@ -221,29 +251,11 @@ pub enum Action {
         send: bool,
     },
     /// Read and format a Logbook meeting summary or transcript only when activated.
-    MeetingCopy {
-        recording: crate::lamps::Recording,
-        title: String,
-        transcript_only: bool,
-    },
+    MeetingCopy(Box<MeetingCopy>),
     /// Atomically append or create a note in `~/Sites/notes`.
-    CaptureNote {
-        target: PathBuf,
-        heading: Option<String>,
-        formatted_line: String,
-        create: bool,
-        open_after: bool,
-        copy_after: bool,
-    },
+    CaptureNote(Box<CaptureNote>),
     /// Save a Logbook meeting brief/marks summary into `~/Sites/notes/meetings/`.
-    SaveMeetingNote {
-        recording_path: PathBuf,
-        title: String,
-        started: f64,
-        brief_path: Option<PathBuf>,
-        transcript_path: Option<PathBuf>,
-        marks: Vec<crate::lamps::MeetingMark>,
-    },
+    SaveMeetingNote(Box<SaveMeetingNote>),
 }
 
 impl Action {
@@ -281,13 +293,13 @@ impl Action {
 /// One of a row's actions and its key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Act {
-    pub label: String,
+    pub label: Cow<'static, str>,
     pub key: Key,
     pub action: Action,
 }
 
 impl Act {
-    pub fn new(label: &str, key: Key, action: Action) -> Act {
+    pub fn new(label: impl Into<Cow<'static, str>>, key: Key, action: Action) -> Act {
         Act {
             label: label.into(),
             key,
@@ -317,13 +329,13 @@ pub struct Item {
     /// Its text must not show while the screen is shared.
     pub private: bool,
     /// A section header to group it under, in fixed order.
-    pub section: Option<String>,
+    pub section: Option<Cow<'static, str>>,
     /// Compact right-aligned metadata shown in single-source modes instead of a
     /// redundant source tag (`3m`, `pinned`, `HERE`, `WS 2`).
     pub meta: String,
     pub meta_tone: Option<Tone>,
     /// What it says on a tile, where the title and sub are too long.
-    pub tile: Option<Tile>,
+    pub tile: Option<Box<Tile>>,
 }
 
 /// A tile's words.
@@ -363,14 +375,12 @@ pub enum Progress {
 
 impl Item {
     pub fn new(id: impl Into<String>, source: Source, title: impl Into<String>) -> Item {
-        let title = title.into();
-        let letters = initials(&title);
         Item {
             id: id.into(),
             source,
-            title,
+            title: title.into(),
             sub: String::new(),
-            icon: Icon::Text(letters, Tone::Fg),
+            icon: Icon::Auto,
             lamp: None,
             keys: vec![],
             hay: String::new(),
@@ -395,7 +405,7 @@ impl Item {
         self
     }
 
-    pub fn text_icon(mut self, t: &str, tone: Tone) -> Item {
+    pub fn text_icon(mut self, t: impl Into<Cow<'static, str>>, tone: Tone) -> Item {
         self.icon = Icon::Text(t.into(), tone);
         self
     }
@@ -410,7 +420,7 @@ impl Item {
         self
     }
 
-    pub fn act(mut self, label: &str, key: Key, action: Action) -> Item {
+    pub fn act(mut self, label: impl Into<Cow<'static, str>>, key: Key, action: Action) -> Item {
         self.acts.push(Act::new(label, key, action));
         self
     }
@@ -425,7 +435,7 @@ impl Item {
         self
     }
 
-    pub fn section(mut self, s: impl Into<String>) -> Item {
+    pub fn section(mut self, s: impl Into<Cow<'static, str>>) -> Item {
         self.section = Some(s.into());
         self
     }
@@ -442,20 +452,20 @@ impl Item {
     }
 
     pub fn tile(mut self, name: &str, hint: &str) -> Item {
-        self.tile = Some(Tile {
+        self.tile = Some(Box::new(Tile {
             name: name.into(),
             hint: hint.into(),
             more: None,
-        });
+        }));
         self
     }
 
     pub fn small_tile(mut self, name: &str, hint: &str, more: TileMore) -> Item {
-        self.tile = Some(Tile {
+        self.tile = Some(Box::new(Tile {
             name: name.into(),
             hint: hint.into(),
             more: Some(more),
-        });
+        }));
         self
     }
 
@@ -465,17 +475,16 @@ impl Item {
     }
 }
 
-/// Up to two letters for a text tile: "Chrome (work)" is "Cw", "kitty" "k".
+/// Up to two letters for a text tile: "Chrome (work)" is "Cw", "kitty" "ki".
 pub fn initials(s: &str) -> String {
-    let words: Vec<&str> = s
+    let mut words = s
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    match words.as_slice() {
-        [] => "·".into(),
-        [one] => one.chars().take(2).collect::<String>(),
-        [a, b, ..] => {
-            let mut out = String::new();
+        .filter(|w| !w.is_empty());
+    match (words.next(), words.next()) {
+        (None, _) => "·".into(),
+        (Some(one), None) => one.chars().take(2).collect(),
+        (Some(a), Some(b)) => {
+            let mut out = String::with_capacity(8);
             out.extend(a.chars().next());
             out.extend(b.chars().next());
             out

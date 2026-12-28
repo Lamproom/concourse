@@ -49,8 +49,10 @@ impl KeyFooter {
     }
 
     pub fn set_hints(&self, left: &[(String, String)], right: &[(String, String)]) {
-        let state = FooterState::Hints(left.to_vec(), right.to_vec());
-        if *self.last.borrow() == state {
+        if let FooterState::Hints(prev_l, prev_r) = &*self.last.borrow()
+            && prev_l.as_slice() == left
+            && prev_r.as_slice() == right
+        {
             return;
         }
         fill(&self.left, left);
@@ -58,19 +60,20 @@ impl KeyFooter {
         self.status.set_visible(false);
         self.left.set_visible(true);
         self.right.set_visible(true);
-        *self.last.borrow_mut() = state;
+        *self.last.borrow_mut() = FooterState::Hints(left.to_vec(), right.to_vec());
     }
 
     pub fn set_text(&self, text: &str) {
-        let state = FooterState::Text(text.to_string());
-        if *self.last.borrow() == state {
+        if let FooterState::Text(prev) = &*self.last.borrow()
+            && prev == text
+        {
             return;
         }
         self.left.set_visible(false);
         self.right.set_visible(false);
         self.status.set_text(text);
         self.status.set_visible(true);
-        *self.last.borrow_mut() = state;
+        *self.last.borrow_mut() = FooterState::Text(text.to_string());
     }
 }
 

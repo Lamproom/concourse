@@ -8,7 +8,9 @@ use crate::desktop;
 use crate::docs::{Doc, DocHit};
 use crate::files::FileIndex;
 use crate::hypr::{Bind, Client};
-use crate::item::{Action, Icon, Item, Key, Source, Tone};
+use crate::item::{
+    Action, CaptureNote, Icon, Item, Key, MeetingCopy, SaveMeetingNote, Source, Tone,
+};
 use crate::lamps::NewTask;
 use crate::lamps::{
     self, Card, Day, Event, LiveMeeting, LogbookFilter, LogbookStatus, Notif, Player, Recording,
@@ -20,6 +22,8 @@ use crate::repos::Repo;
 use crate::symbols::Symbol;
 use crate::text::one_line;
 use crate::time;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// What rows need to know about the moment.
@@ -58,15 +62,24 @@ pub fn apps(entries: &[desktop::Entry]) -> Vec<Item> {
                         .map_or(p.clone(), |f| f.to_string_lossy().into_owned())
                 })
                 .unwrap_or_default();
-            let hay = format!(
-                "{} {} {} {}",
-                e.generic,
-                e.keywords.join(" "),
-                bin,
-                e.comment
+            let mut hay = String::with_capacity(
+                e.generic.len()
+                    + e.comment.len()
+                    + bin.len()
+                    + e.keywords.iter().map(|k| k.len() + 1).sum::<usize>()
+                    + 4,
             );
+            hay.push_str(&e.generic);
+            for k in &e.keywords {
+                hay.push(' ');
+                hay.push_str(k);
+            }
+            hay.push(' ');
+            hay.push_str(&bin);
+            hay.push(' ');
+            hay.push_str(&e.comment);
             let icon = if e.icon.is_empty() {
-                Icon::Text(crate::item::initials(&e.name), Tone::Fg)
+                Icon::Text(Cow::Owned(crate::item::initials(&e.name)), Tone::Fg)
             } else {
                 Icon::Named(e.icon.clone())
             };
@@ -96,14 +109,43 @@ pub fn apps(entries: &[desktop::Entry]) -> Vec<Item> {
         .collect()
 }
 
+const UPPER_ASCII: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
+    "T", "U", "V", "W", "X", "Y", "Z",
+];
+
+fn app_section(title: &str) -> Cow<'static, str> {
+    match title.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => {
+            Cow::Borrowed(UPPER_ASCII[(c.to_ascii_uppercase() as u8 - b'A') as usize])
+        }
+        Some(c) if c.is_alphabetic() => Cow::Owned(c.to_uppercase().to_string()),
+        _ => Cow::Borrowed("#"),
+    }
+}
+
+/// Distinct A-Z section letters for `apps` without cloning or sorting `Item`s.
+pub fn app_letters(apps: &[Item]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for a in apps {
+        seen.insert(app_section(&a.title));
+    }
+    seen.into_iter().map(Cow::into_owned).collect()
+}
+
 /// Every app A to Z under its first letter, to browse without typing.
 pub fn all_apps(apps: &[Item]) -> Vec<Item> {
-    let mut v = apps.to_vec();
-    v.sort_by_cached_key(|a| (a.title.to_lowercase(), a.id.clone()));
-    v.into_iter()
-        .map(|a| {
-            let letter = a.title.chars().next().filter(|c| c.is_alphabetic());
-            let section = letter.map_or("#".into(), |c| c.to_uppercase().to_string());
+    let mut order: Vec<(String, usize)> = apps
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.title.to_lowercase(), i))
+        .collect();
+    order.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| apps[a.1].id.cmp(&apps[b.1].id)));
+    order
+        .into_iter()
+        .map(|(_, i)| {
+            let a = apps[i].clone();
+            let section = app_section(&a.title);
             a.section(section)
         })
         .collect()
@@ -158,6 +200,8 @@ fn yard_tone(t: &YardTask) -> Tone {
 
 /// Switchyard tasks. `at` is the `@` time typed after the words.
 pub fn yard_tasks(tasks: &[YardTask], at: Option<&str>, ctx: &Ctx) -> Vec<Item> {
+    let yard_bin = yard();
+    let yard_quoted = shell_quote(&yard_bin);
     tasks
         .iter()
         .map(|t| {
@@ -174,15 +218,15 @@ pub fn yard_tasks(tasks: &[YardTask], at: Option<&str>, ctx: &Ctx) -> Vec<Item> 
             {
                 sub = format!("{sub} · next {n}");
             }
-            let mut run = vec![yard(), "run".into(), t.id.clone()];
-            let label = match at {
+            let mut run = vec![yard_bin.clone(), "run".into(), t.id.clone()];
+            let label: Cow<'static, str> = match at {
                 Some(when) => {
                     run.push("--at".into());
                     run.extend(when.split_whitespace().map(String::from));
                     sub = format!("Runs at {when} · {sub}");
-                    format!("run at {when}")
+                    Cow::Owned(format!("run at {when}"))
                 }
-                None => "run".into(),
+                None => Cow::Borrowed("run"),
             };
             let run_action = Action::Run {
                 argv: run,
@@ -201,12 +245,12 @@ pub fn yard_tasks(tasks: &[YardTask], at: Option<&str>, ctx: &Ctx) -> Vec<Item> 
                 .text_icon("Y", Tone::Caution)
                 .lamp(Some(yard_tone(t)))
                 .hay(format!("{} {} {}", t.id, t.description, t.tags.join(" ")))
-                .act(&label, Key::Enter, run_action)
+                .act(label, Key::Enter, run_action)
                 .act(
                     "log",
                     Key::CtrlEnter,
                     Action::Terminal {
-                        line: format!("{} log {}", shell_quote(&yard()), shell_quote(&t.id)),
+                        line: format!("{yard_quoted} log {}", shell_quote(&t.id)),
                         dir: None,
                     },
                 )
@@ -221,14 +265,14 @@ pub fn yard_tasks(tasks: &[YardTask], at: Option<&str>, ctx: &Ctx) -> Vec<Item> 
                 it = it.act(
                     "ack",
                     Key::Ctrl('a'),
-                    Action::run(&[yard(), "ack".into(), t.id.clone()]),
+                    Action::run(&[yard_bin.as_str(), "ack", t.id.as_str()]),
                 );
             }
             if t.busy() {
                 it = it.act(
                     "stop",
                     Key::Ctrl('s'),
-                    Action::run(&[yard(), "stop".into(), t.id.clone()]),
+                    Action::run(&[yard_bin.as_str(), "stop", t.id.as_str()]),
                 );
             }
             it
@@ -237,6 +281,8 @@ pub fn yard_tasks(tasks: &[YardTask], at: Option<&str>, ctx: &Ctx) -> Vec<Item> 
 }
 
 pub fn cards(cards: &[Card]) -> Vec<Item> {
+    let wb = waybill();
+    let wb_quoted = shell_quote(&wb);
     cards
         .iter()
         .filter(|c| c.open())
@@ -260,20 +306,20 @@ pub fn cards(cards: &[Card]) -> Vec<Item> {
                 .lamp(tone)
                 .hay(format!(
                     "{} {} {}",
-                    c.project.clone().unwrap_or_default(),
+                    c.project.as_deref().unwrap_or(""),
                     c.tags.join(" "),
                     c.short()
                 ))
                 .act(
                     "open the board",
                     Key::Enter,
-                    Action::spawn(&[waybill(), "toggle".into()]),
+                    Action::spawn(&[wb.as_str(), "toggle"]),
                 )
                 .act(
                     "show",
                     Key::CtrlEnter,
                     Action::Terminal {
-                        line: format!("{} show {}", shell_quote(&waybill()), c.short()),
+                        line: format!("{wb_quoted} show {}", c.short()),
                         dir: None,
                     },
                 )
@@ -356,17 +402,24 @@ pub fn new_task(text: &str, inferred_project: Option<&str>, known: &[Card]) -> V
         .filter(|w| w.len() > 3)
         .map(String::from)
         .collect();
-    let similar: Vec<Card> = known
-        .iter()
-        .filter(|c| c.open())
-        .filter(|c| {
-            let l = c.title.to_lowercase();
-            !words.is_empty()
-                && words.iter().filter(|w| l.contains(w.as_str())).count() * 2 >= words.len().max(2)
-        })
-        .take(4)
-        .cloned()
-        .collect();
+    let similar: Vec<Card> = if words.is_empty() {
+        vec![]
+    } else {
+        known
+            .iter()
+            .filter(|c| c.open())
+            .filter(|c| {
+                words
+                    .iter()
+                    .filter(|w| crate::docs::contains_lower(&c.title, w.as_str()))
+                    .count()
+                    * 2
+                    >= words.len().max(2)
+            })
+            .take(4)
+            .cloned()
+            .collect()
+    };
     for mut it in cards(&similar) {
         it.sub = format!("Already open · {}", it.sub.trim_start_matches("Waybill · "));
         out.push(it);
@@ -375,42 +428,57 @@ pub fn new_task(text: &str, inferred_project: Option<&str>, known: &[Card]) -> V
 }
 
 pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Config) -> Vec<Item> {
+    let mut task_stats: HashMap<&str, (usize, bool)> = HashMap::with_capacity(tasks.len());
+    for t in tasks {
+        if let Some(dir) = t.dir.as_deref() {
+            let entry = task_stats.entry(dir).or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= t.failed();
+        }
+    }
+    let mut card_counts: HashMap<&str, usize> = HashMap::with_capacity(open_cards.len());
+    for c in open_cards {
+        if c.open()
+            && let Some(proj) = c.project.as_deref()
+        {
+            *card_counts.entry(proj).or_insert(0) += 1;
+        }
+    }
+    let now = time::now();
+    let home = paths::home();
+    let editor = format!("{} .", cfg.repos.editor);
     repos
         .iter()
         .map(|r| {
-            let dir = r.path.display().to_string();
-            let n_tasks = tasks
-                .iter()
-                .filter(|t| t.dir.as_deref() == Some(dir.as_str()))
-                .count();
-            let red = tasks
-                .iter()
-                .any(|t| t.dir.as_deref() == Some(dir.as_str()) && t.failed());
-            let ready = open_cards
-                .iter()
-                .filter(|c| c.project.as_deref() == Some(r.name.as_str()) && c.open())
-                .count();
-            let mut bits = vec![paths::tilde(&r.path)];
+            let dir = r.path.to_string_lossy();
+            let (n_tasks, red) = task_stats.get(dir.as_ref()).copied().unwrap_or((0, false));
+            let ready = card_counts.get(r.name.as_str()).copied().unwrap_or(0);
+            let mut sub = paths::tilde_with_home(&r.path, &home);
             if let Some(b) = &r.branch {
-                bits.push(b.clone());
+                sub.push_str(" · ");
+                sub.push_str(b);
             }
             if n_tasks > 0 {
-                bits.push(format!(
-                    "{n_tasks} yard task{}",
+                use std::fmt::Write as _;
+                let _ = write!(
+                    sub,
+                    " · {n_tasks} yard task{}",
                     if n_tasks == 1 { "" } else { "s" }
-                ));
+                );
             }
             if ready > 0 {
-                bits.push(format!("{ready} open in Waybill"));
+                use std::fmt::Write as _;
+                let _ = write!(sub, " · {ready} open in Waybill");
             }
-            let editor = format!("{} .", cfg.repos.editor);
-            Item::new(format!("repo:{dir}"), Source::Repo, r.name.clone())
-                .sub(bits.join(" · "))
+            let dir_owned = dir.into_owned();
+            let folder_act = Action::spawn(&["xdg-open", dir_owned.as_str()]);
+            Item::new(format!("repo:{dir_owned}"), Source::Repo, r.name.clone())
+                .sub(sub)
                 .text_icon("⌂", Tone::Go)
                 .lamp(red.then_some(Tone::Stop))
-                .hay(dir.clone())
+                .hay(dir_owned)
                 .boost(if r.touched > 0.0 {
-                    1.0 / (1.0 + (time::now() - r.touched) / 86400.0 / 7.0)
+                    1.0 / (1.0 + (now - r.touched) / 86_400.0 / 7.0)
                 } else {
                     0.0
                 })
@@ -426,15 +494,11 @@ pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Conf
                     "editor",
                     Key::CtrlEnter,
                     Action::Terminal {
-                        line: editor,
+                        line: editor.clone(),
                         dir: Some(r.path.clone()),
                     },
                 )
-                .act(
-                    "folder",
-                    Key::ShiftEnter,
-                    Action::spawn(&["xdg-open", &dir]),
-                )
+                .act("folder", Key::ShiftEnter, folder_act)
         })
         .collect()
 }
@@ -442,6 +506,7 @@ pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Conf
 pub fn files(index: &FileIndex, order: &[usize], ctx: &Ctx) -> Vec<Item> {
     let notes_root = paths::expand(&ctx.config.notes.root);
     let meetings_root = paths::expand("~/Audio/meetings");
+    let home = paths::home();
     order
         .iter()
         .filter_map(|&i| {
@@ -449,22 +514,25 @@ pub fn files(index: &FileIndex, order: &[usize], ctx: &Ctx) -> Vec<Item> {
             Some((e, index.path_of(e)))
         })
         .map(|(f, path)| {
-            let p = PathBuf::from(path);
+            let p = Path::new(path);
             let is_private = (ctx.config.notes.private && p.starts_with(&notes_root))
                 || p.starts_with(&meetings_root);
             let name = p
                 .file_name()
                 .map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
-            let parent = p.parent().map(paths::tilde).unwrap_or_default();
-            let ext = if f.dir {
-                "▸".to_string()
+            let parent = p
+                .parent()
+                .map(|par| paths::tilde_with_home(par, &home))
+                .unwrap_or_default();
+            let ext: Cow<'static, str> = if f.dir {
+                Cow::Borrowed("▸")
             } else {
                 p.extension()
-                    .map(|e| e.to_string_lossy().chars().take(3).collect())
-                    .unwrap_or_else(|| "·".into())
+                    .map(|e| Cow::Owned(e.to_string_lossy().chars().take(3).collect()))
+                    .unwrap_or(Cow::Borrowed("·"))
             };
             let folder = if f.dir {
-                p.clone()
+                p.to_path_buf()
             } else {
                 p.parent().map(Path::to_path_buf).unwrap_or_default()
             };
@@ -476,7 +544,7 @@ pub fn files(index: &FileIndex, order: &[usize], ctx: &Ctx) -> Vec<Item> {
             let mut it = Item::new(format!("file:{path}"), Source::File, name)
                 .sub(parent)
                 .meta(meta, None)
-                .text_icon(&ext, if f.dir { Tone::Go } else { Tone::Dim })
+                .text_icon(ext, if f.dir { Tone::Go } else { Tone::Dim })
                 .act("open", Key::Enter, Action::spawn(&["xdg-open", path]))
                 .act(
                     "terminal there",
@@ -527,22 +595,22 @@ pub fn clips(entries: &[Entry], dir: &Path, ctx: &Ctx) -> Vec<Item> {
                 ClipKind::Color(r, g, b) => (e.preview.clone(), Icon::Swatch(r, g, b), "color"),
                 ClipKind::Url => (
                     e.preview.clone(),
-                    Icon::Text("↗".into(), Tone::Frost),
+                    Icon::Text(Cow::Borrowed("↗"), Tone::Frost),
                     "link url",
                 ),
                 ClipKind::Secret => (
                     e.preview.clone(),
-                    Icon::Text("SEC".into(), Tone::Caution),
+                    Icon::Text(Cow::Borrowed("SEC"), Tone::Caution),
                     "secret token",
                 ),
                 ClipKind::Code => (
                     e.preview.clone(),
-                    Icon::Text("{}".into(), Tone::Go),
+                    Icon::Text(Cow::Borrowed("{}"), Tone::Go),
                     "code text",
                 ),
                 ClipKind::Text => (
                     e.preview.clone(),
-                    Icon::Text("Tx".into(), Tone::Dim),
+                    Icon::Text(Cow::Borrowed("Tx"), Tone::Dim),
                     "text",
                 ),
             };
@@ -595,59 +663,71 @@ pub fn clips(entries: &[Entry], dir: &Path, ctx: &Ctx) -> Vec<Item> {
 /// Windows, grouped by workspace, most recent first within the order of
 /// focus. Workspace 10 is where agents put their windows.
 pub fn windows(clients: &[Client], ctx: &Ctx) -> Vec<Item> {
-    let mut order: Vec<i64> = vec![];
+    let mut groups: Vec<(i64, Vec<&Client>)> = vec![];
     for c in clients {
-        if !order.contains(&c.workspace.id) {
-            order.push(c.workspace.id);
+        match groups.iter_mut().find(|(ws, _)| *ws == c.workspace.id) {
+            Some((_, v)) => v.push(c),
+            None => groups.push((c.workspace.id, vec![c])),
         }
     }
-    let mut out = vec![];
-    for ws in order {
-        let label = if ws == 10 {
-            "Workspace 10 · agents".to_string()
+    let mut out = Vec::with_capacity(clients.len());
+    for (ws, list) in groups {
+        let label: Cow<'static, str> = if ws == 10 {
+            Cow::Borrowed("Workspace 10 · agents")
         } else {
-            format!("Workspace {ws}")
+            Cow::Owned(format!("Workspace {ws}"))
         };
-        for c in clients.iter().filter(|c| c.workspace.id == ws) {
-            let title = if c.title.is_empty() {
-                c.class.clone()
-            } else {
-                c.title.clone()
-            };
-            let (meta, meta_tone) = if ws == ctx.workspace {
-                ("HERE".to_string(), Some(Tone::Go))
-            } else if ws == 10 {
-                ("AGENT".to_string(), Some(Tone::Caution))
-            } else {
-                (format!("WS {ws}"), None)
-            };
-            out.push(
-                Item::new(
-                    format!("window:{}", c.class),
-                    Source::Window,
-                    one_line(&title, 120),
-                )
-                .sub(c.class.clone())
-                .meta(meta, meta_tone)
-                .icon(Icon::Named(c.class.to_lowercase()))
-                .hay(format!("{} {}", c.class, c.initial_class))
-                .section(label.clone())
-                .act("focus", Key::Enter, Action::Focus(c.address.clone()))
-                .act(
-                    "bring here",
-                    Key::ShiftEnter,
-                    Action::Bring(c.address.clone()),
-                )
-                .act(
-                    "close",
-                    Key::Ctrl('w'),
-                    Action::CloseWindow(c.address.clone()),
-                )
-                .private(),
-            );
+        for c in list {
+            out.push(window_item(c, ws, ctx.workspace, Some(label.clone())));
         }
     }
     out
+}
+
+/// Windows in focus-history order without workspace section headers.
+pub fn windows_flat(clients: &[Client], ctx: &Ctx) -> Vec<Item> {
+    clients
+        .iter()
+        .map(|c| window_item(c, c.workspace.id, ctx.workspace, None))
+        .collect()
+}
+
+fn window_item(c: &Client, ws: i64, active_ws: i64, section: Option<Cow<'static, str>>) -> Item {
+    let title: &str = if c.title.is_empty() {
+        &c.class
+    } else {
+        &c.title
+    };
+    let (meta, meta_tone) = if ws == active_ws {
+        ("HERE".to_string(), Some(Tone::Go))
+    } else if ws == 10 {
+        ("AGENT".to_string(), Some(Tone::Caution))
+    } else {
+        (format!("WS {ws}"), None)
+    };
+    let mut it = Item::new(
+        format!("window:{}", c.class),
+        Source::Window,
+        one_line(title, 120),
+    )
+    .sub(c.class.clone())
+    .meta(meta, meta_tone)
+    .icon(Icon::Named(c.class.to_lowercase()))
+    .hay(format!("{} {}", c.class, c.initial_class))
+    .act("focus", Key::Enter, Action::Focus(c.address.clone()))
+    .act(
+        "bring here",
+        Key::ShiftEnter,
+        Action::Bring(c.address.clone()),
+    )
+    .act(
+        "close",
+        Key::Ctrl('w'),
+        Action::CloseWindow(c.address.clone()),
+    )
+    .private();
+    it.section = section;
+    it
 }
 
 pub fn symbols(syms: &[Symbol], order: &[usize], ctx: &Ctx) -> Vec<Item> {
@@ -658,13 +738,13 @@ pub fn symbols(syms: &[Symbol], order: &[usize], ctx: &Ctx) -> Vec<Item> {
             let title = capitalize(&s.name);
             Item::new(format!("sym:{}", s.text), Source::Symbol, title)
                 .sub(if s.emoji { "Emoji" } else { "Symbol" })
-                .text_icon(&s.text, Tone::Fg)
-                .hay(s.keywords.clone())
+                .text_icon(s.text.clone(), Tone::Fg)
+                .hay(s.keywords.as_ref().to_owned())
                 .act(
                     if ctx.paste { "paste" } else { "copy" },
                     Key::Enter,
                     Action::Copy {
-                        text: s.text.clone(),
+                        text: s.text.as_ref().to_owned(),
                         paste: ctx.paste,
                     },
                 )
@@ -672,7 +752,7 @@ pub fn symbols(syms: &[Symbol], order: &[usize], ctx: &Ctx) -> Vec<Item> {
                     if ctx.paste { "copy only" } else { "paste" },
                     Key::CtrlEnter,
                     Action::Copy {
-                        text: s.text.clone(),
+                        text: s.text.as_ref().to_owned(),
                         paste: !ctx.paste,
                     },
                 )
@@ -681,6 +761,7 @@ pub fn symbols(syms: &[Symbol], order: &[usize], ctx: &Ctx) -> Vec<Item> {
 }
 
 pub fn notifs(notes: &[Notif], ctx: &Ctx) -> Vec<Item> {
+    let telegraph = paths::program("telegraph").display().to_string();
     notes
         .iter()
         .map(|n| {
@@ -700,16 +781,13 @@ pub fn notifs(notes: &[Notif], ctx: &Ctx) -> Vec<Item> {
                     n.app,
                     time::ago(n.at / 1000.0, ctx.now)
                 ))
-                .text_icon(&crate::item::initials(&n.app), Tone::Frost)
-                .lamp((n.state == "unread").then_some(Tone::Frost))
+                .text_icon(crate::item::initials(&n.app), Tone::Frost)
                 .hay(format!("{} {}", n.app, n.body))
+                .lamp((n.state == "unread").then_some(Tone::Frost))
                 .act(
                     "open Telegraph",
                     Key::Enter,
-                    Action::spawn(&[
-                        paths::program("telegraph").display().to_string(),
-                        "show".into(),
-                    ]),
+                    Action::spawn(&[telegraph.as_str(), "show"]),
                 )
                 .act(
                     "copy the text",
@@ -766,17 +844,8 @@ pub fn docs(docs: &[Doc], hits: &[DocHit], cfg: &Config, now: f64) -> Vec<Item> 
             .sub(bits.join(" · "))
             .meta(meta, None)
             .text_icon("Md", Tone::Frost)
+            .hay(d.meta_hay.clone())
             .section("Best matches · notes")
-            .hay(format!(
-                "{} {} {}",
-                d.rel,
-                d.tags.join(" "),
-                d.headings
-                    .iter()
-                    .map(|x| x.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ))
             .act(
                 "open WS 5",
                 Key::Enter,
@@ -849,16 +918,7 @@ pub fn doc_mixed(docs: &[Doc], cfg: &Config, now: f64) -> Vec<Item> {
             .sub(bits.join(" · "))
             .meta(age, None)
             .text_icon("Md", Tone::Frost)
-            .hay(format!(
-                "{} {} {}",
-                d.rel,
-                d.tags.join(" "),
-                d.headings
-                    .iter()
-                    .map(|h| h.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            ))
+            .hay(d.meta_hay.clone())
             .act(
                 "open WS 5",
                 Key::Enter,
@@ -955,38 +1015,38 @@ pub fn capture(plan: Option<&CapturePlan>, related: &[&Doc], cfg: &Config, now: 
     .act(
         if p.create { "create" } else { "append" },
         Key::Enter,
-        Action::CaptureNote {
+        Action::CaptureNote(Box::new(CaptureNote {
             target: p.target.clone(),
             heading: p.heading.clone(),
             formatted_line: p.formatted_line.clone(),
             create: p.create,
             open_after: false,
             copy_after: false,
-        },
+        })),
     )
     .act(
         "and open WS 5",
         Key::CtrlEnter,
-        Action::CaptureNote {
+        Action::CaptureNote(Box::new(CaptureNote {
             target: p.target.clone(),
             heading: p.heading.clone(),
             formatted_line: p.formatted_line.clone(),
             create: p.create,
             open_after: true,
             copy_after: false,
-        },
+        })),
     )
     .act(
         "and copy",
         Key::ShiftEnter,
-        Action::CaptureNote {
+        Action::CaptureNote(Box::new(CaptureNote {
             target: p.target.clone(),
             heading: p.heading.clone(),
             formatted_line: p.formatted_line.clone(),
             create: p.create,
             open_after: false,
             copy_after: true,
-        },
+        })),
     );
     let mut out = vec![primary];
 
@@ -1021,38 +1081,38 @@ pub fn capture(plan: Option<&CapturePlan>, related: &[&Doc], cfg: &Config, now: 
         .act(
             "append",
             Key::Enter,
-            Action::CaptureNote {
+            Action::CaptureNote(Box::new(CaptureNote {
                 target: d.path.clone(),
                 heading: None,
                 formatted_line: line.clone(),
                 create: false,
                 open_after: false,
                 copy_after: false,
-            },
+            })),
         )
         .act(
             "and open WS 5",
             Key::CtrlEnter,
-            Action::CaptureNote {
+            Action::CaptureNote(Box::new(CaptureNote {
                 target: d.path.clone(),
                 heading: None,
                 formatted_line: line.clone(),
                 create: false,
                 open_after: true,
                 copy_after: false,
-            },
+            })),
         )
         .act(
             "and copy",
             Key::ShiftEnter,
-            Action::CaptureNote {
+            Action::CaptureNote(Box::new(CaptureNote {
                 target: d.path.clone(),
                 heading: None,
                 formatted_line: line.clone(),
                 create: false,
                 open_after: false,
                 copy_after: true,
-            },
+            })),
         );
         if cfg.notes.private {
             r = r.private();
@@ -1259,34 +1319,34 @@ pub fn logbook_browse(
         it = it.act(
             "copy for agent",
             Key::CtrlEnter,
-            Action::MeetingCopy {
+            Action::MeetingCopy(Box::new(MeetingCopy {
                 recording: r.clone(),
                 title: title.clone(),
                 transcript_only: false,
-            },
+            })),
         );
         if r.transcript_path.is_some() {
             it = it.act(
                 "copy transcript",
                 Key::ShiftEnter,
-                Action::MeetingCopy {
+                Action::MeetingCopy(Box::new(MeetingCopy {
                     recording: r.clone(),
                     title: title.clone(),
                     transcript_only: true,
-                },
+                })),
             );
         }
         it = it.act(
             "save to notes",
             Key::Ctrl('n'),
-            Action::SaveMeetingNote {
+            Action::SaveMeetingNote(Box::new(SaveMeetingNote {
                 recording_path: PathBuf::from(&r.path),
                 title,
                 started: r.started,
                 brief_path: r.brief_path.as_ref().map(PathBuf::from),
                 transcript_path: r.transcript_path.as_ref().map(PathBuf::from),
                 marks: vec![],
-            },
+            })),
         );
         out.push(it.private());
     }
@@ -1340,6 +1400,8 @@ pub fn mark_note(text: &str, live: Option<&LiveMeeting>) -> Vec<Item> {
 
 /// Hits in Logbook transcripts: (recording, line number, line).
 pub fn transcripts(hits: &[(Recording, usize, String)], days: &[Day]) -> Vec<Item> {
+    let now = time::now();
+    let home = paths::home();
     hits.iter()
         .filter_map(|(r, n, line)| {
             let path = r.transcript_path.clone()?;
@@ -1352,7 +1414,7 @@ pub fn transcripts(hits: &[(Recording, usize, String)], days: &[Day]) -> Vec<Ite
                 )
                 .sub(format!(
                     "{title} · {} · line {n}",
-                    time::when(r.started, time::now())
+                    time::when(r.started, now)
                 ))
                 .meta(format!("L{n}"), None)
                 .text_icon("Lb", Tone::Stop)
@@ -1369,7 +1431,10 @@ pub fn transcripts(hits: &[(Recording, usize, String)], days: &[Day]) -> Vec<Ite
                     "copy for agent",
                     Key::CtrlEnter,
                     Action::Copy {
-                        text: format!("@{}:{n}\n\n{line}", paths::tilde(Path::new(&path))),
+                        text: format!(
+                            "@{}:{n}\n\n{line}",
+                            paths::tilde_with_home(Path::new(&path), &home)
+                        ),
                         paste: false,
                     },
                 )
@@ -1399,10 +1464,10 @@ pub struct Verbs<'a> {
 }
 
 pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
-    let prog = |n: &str| paths::program(n).display().to_string();
     let me = paths::sibling("concourse").display().to_string();
-    let mut out = vec![];
+    let mut out = Vec::with_capacity(20);
     if v.timetable {
+        let tt = paths::program("timetable").display().to_string();
         let sub = match v.next_event {
             Some(e) => format!(
                 "{} · {}",
@@ -1424,7 +1489,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                     "join",
                     Key::Enter,
                     Action::Run {
-                        argv: vec![prog("timetable"), "join".into()],
+                        argv: vec![tt.clone(), "join".into()],
                         dir: None,
                     },
                 )
@@ -1439,7 +1504,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                     "start or stop",
                     Key::Enter,
                     Action::Run {
-                        argv: vec![prog("timetable"), "focus".into(), "toggle".into()],
+                        argv: vec![tt, "focus".into(), "toggle".into()],
                         dir: None,
                     },
                 ),
@@ -1459,21 +1524,25 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
             .act(
                 "play or pause",
                 Key::Enter,
-                Action::spawn(&[prog("tannoy"), "play-pause".into()]),
+                Action::spawn(&[
+                    paths::program("tannoy").display().to_string(),
+                    "play-pause".into(),
+                ]),
             )
             .private(),
         );
     }
     if let Some((profile, up)) = v.vpn {
+        let tablet = paths::program("tablet").display().to_string();
         let (title, cmd): (String, Vec<String>) = if up {
             (
                 format!("Disconnect the VPN ({profile})"),
-                vec![prog("tablet"), "disconnect".into(), profile.into()],
+                vec![tablet, "disconnect".into(), profile.into()],
             )
         } else {
             (
                 format!("Connect the VPN ({profile})"),
-                vec![prog("tablet"), "connect".into(), profile.into()],
+                vec![tablet, "connect".into(), profile.into()],
             )
         };
         out.push(
@@ -1493,7 +1562,11 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                 .act(
                     "toggle",
                     Key::Enter,
-                    Action::spawn(&[prog("telegraph"), "dnd".into(), "toggle".into()]),
+                    Action::spawn(&[
+                        paths::program("telegraph").display().to_string(),
+                        "dnd".into(),
+                        "toggle".into(),
+                    ]),
                 ),
         );
     }
@@ -1506,12 +1579,12 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                 .act(
                     "open",
                     Key::Enter,
-                    Action::spawn(&[prog("yard"), "toggle".into(), "--center".into()]),
+                    Action::spawn(&[yard(), "toggle".into(), "--center".into()]),
                 ),
         );
     }
     if v.logbook {
-        let lb = prog("logbook");
+        let lb = paths::program("logbook").display().to_string();
         if let Some(m) = v.logbook_status.and_then(|s| s.meeting.as_ref()) {
             let elapsed = time::clock_hms((ctx.now - m.started).max(0.0));
             out.push(
@@ -1587,6 +1660,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
         }
     }
     if v.lamproom {
+        let lr = paths::program("lamproom").display().to_string();
         out.push(
             Item::new("verb:theme-open", Source::Verb, "Open theme switcher")
                 .sub("Lamproom · pick from 8 themes")
@@ -1595,7 +1669,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                 .act(
                     "open",
                     Key::Enter,
-                    Action::spawn(&[prog("lamproom"), "toggle".into(), "--center".into()]),
+                    Action::spawn(&[lr.as_str(), "toggle", "--center"]),
                 ),
         );
         for id in bar_anchor::palette::ThemeId::ALL {
@@ -1615,7 +1689,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
                 .act(
                     "apply",
                     Key::Enter,
-                    Action::spawn(&[prog("lamproom"), "theme".into(), id.as_str().into()]),
+                    Action::spawn(&[lr.as_str(), "theme", id.as_str()]),
                 ),
             );
         }
@@ -1661,28 +1735,31 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
 
 pub fn calc(text: &str) -> Option<Item> {
     let v = crate::calc::eval(text)?;
-    let r = crate::calc::format(v);
-    Some(
-        Item::new("calc", Source::Calc, format!("= {r}"))
-            .sub(format!("{} · Enter copies", text.trim()))
-            .text_icon("=", Tone::Go)
-            .act(
-                "copy",
-                Key::Enter,
-                Action::Copy {
-                    text: r.clone(),
-                    paste: false,
-                },
-            )
-            .act(
-                "paste",
-                Key::CtrlEnter,
-                Action::Copy {
-                    text: r,
-                    paste: true,
-                },
-            ),
-    )
+    Some(calc_value(text, v))
+}
+
+/// Builds a calculator row from an already-evaluated `value`.
+pub fn calc_value(text: &str, value: f64) -> Item {
+    let r = crate::calc::format(value);
+    Item::new("calc", Source::Calc, format!("= {r}"))
+        .sub(format!("{} · Enter copies", text.trim()))
+        .text_icon("=", Tone::Go)
+        .act(
+            "copy",
+            Key::Enter,
+            Action::Copy {
+                text: r.clone(),
+                paste: false,
+            },
+        )
+        .act(
+            "paste",
+            Key::CtrlEnter,
+            Action::Copy {
+                text: r,
+                paste: true,
+            },
+        )
 }
 
 pub fn web(text: &str, cfg: &Config) -> Item {
@@ -1740,7 +1817,7 @@ pub fn lines(lines: &[String]) -> Vec<Item> {
                 Key::Enter,
                 Action::Pick(i),
             );
-            it.icon = Icon::Text(String::new(), Tone::Dim);
+            it.icon = Icon::Text(Cow::Borrowed(""), Tone::Dim);
             it
         })
         .collect()
@@ -1748,10 +1825,13 @@ pub fn lines(lines: &[String]) -> Vec<Item> {
 
 pub fn capitalize(s: &str) -> String {
     let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
+    let Some(f) = c.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.extend(f.to_uppercase());
+    out.push_str(c.as_str());
+    out
 }
 
 pub fn shell_quote(s: &str) -> String {
@@ -1766,14 +1846,20 @@ pub fn shell_quote(s: &str) -> String {
 }
 
 fn url_encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.trim().bytes() {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = s.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for b in trimmed.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
             b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
         }
     }
     out

@@ -30,30 +30,111 @@ use std::time::Duration;
 /// Exit code when another daemon holds the lock.
 const TAKEN: i32 = 75;
 
-/// Asks the daemon; with `start`, starts one when none answers.
-pub fn request(req: &Request, start: bool) -> Result<State, String> {
-    let try_once = || -> Option<State> {
-        let mut s = UnixStream::connect(paths::daemon_socket()).ok()?;
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-        writeln!(s, "{}", serde_json::to_string(req).ok()?).ok()?;
-        let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).ok()?;
-        serde_json::from_str(line.trim()).ok()
+enum SendOnce {
+    Ok(State),
+    ConnectFailed,
+    EmptyReply,
+    Unsupported,
+    Failed(String),
+}
+
+fn send_once(payload: &[u8]) -> SendOnce {
+    let Ok(mut s) = UnixStream::connect(paths::daemon_socket()) else {
+        return SendOnce::ConnectFailed;
     };
-    if let Some(s) = try_once() {
-        return Ok(s);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    if let Err(e) = s.write_all(payload) {
+        return SendOnce::Failed(format!("daemon write failed: {e}"));
+    }
+    let mut line = String::new();
+    match BufReader::with_capacity(512, s).read_line(&mut line) {
+        Ok(0) => SendOnce::EmptyReply,
+        Ok(_) => {
+            let trimmed = line.trim();
+            match serde_json::from_str::<State>(trimmed) {
+                Ok(st) => SendOnce::Ok(st),
+                Err(_) if trimmed.contains("\"error\"") => SendOnce::Unsupported,
+                Err(e) => SendOnce::Failed(format!("invalid daemon reply: {e}")),
+            }
+        }
+        Err(e) => SendOnce::Failed(format!("daemon reply failed: {e}")),
+    }
+}
+
+/// Asks the daemon; with `start`, starts one when none answers.
+/// Once a request has been written to a connected daemon, it is never resent.
+pub fn request(req: &Request, start: bool) -> Result<State, String> {
+    let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    match send_once(&payload) {
+        SendOnce::Ok(s) => return Ok(s),
+        SendOnce::EmptyReply => return Err("the daemon closed the connection".into()),
+        SendOnce::Unsupported => return Err("the daemon rejected the request".into()),
+        SendOnce::Failed(e) => return Err(e),
+        SendOnce::ConnectFailed => {}
     }
     if !start {
         return Err("the daemon is not running".into());
     }
     spawn()?;
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_millis(50));
-        if let Some(s) = try_once() {
-            return Ok(s);
+    const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 50];
+    let mut waited_ms = 0u64;
+    let mut step = 0usize;
+    while waited_ms < 3000 {
+        let ms = BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)];
+        std::thread::sleep(Duration::from_millis(ms));
+        waited_ms += ms;
+        step += 1;
+        match send_once(&payload) {
+            SendOnce::Ok(s) => return Ok(s),
+            SendOnce::EmptyReply => return Err("the daemon closed the connection".into()),
+            SendOnce::Unsupported => return Err("the daemon rejected the request".into()),
+            SendOnce::Failed(e) => return Err(e),
+            SendOnce::ConnectFailed => {}
         }
     }
     Err("the daemon did not start; run concourse daemon to see why".into())
+}
+
+/// Toggles clipboard pause without ever double-sending on timeout or error.
+/// Falls back to `State` + `Pause`/`Resume` only when an older daemon closes
+/// the connection immediately with an empty reply.
+pub fn request_toggle(secs: u64) -> Result<State, String> {
+    let mut payload =
+        serde_json::to_vec(&Request::TogglePause { secs }).map_err(|e| e.to_string())?;
+    payload.push(b'\n');
+    let res = match send_once(&payload) {
+        SendOnce::ConnectFailed => {
+            spawn()?;
+            const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 50];
+            let mut waited_ms = 0u64;
+            let mut step = 0usize;
+            let mut out = SendOnce::ConnectFailed;
+            while waited_ms < 3000 {
+                let ms = BACKOFF_MS[step.min(BACKOFF_MS.len() - 1)];
+                std::thread::sleep(Duration::from_millis(ms));
+                waited_ms += ms;
+                step += 1;
+                out = send_once(&payload);
+                if !matches!(out, SendOnce::ConnectFailed) {
+                    break;
+                }
+            }
+            out
+        }
+        other => other,
+    };
+    match res {
+        SendOnce::Ok(s) => Ok(s),
+        SendOnce::EmptyReply | SendOnce::Unsupported => match request(&Request::State, false)? {
+            s if s.recording == Recording::Paused => request(&Request::Resume, false),
+            _ => request(&Request::Pause { secs }, false),
+        },
+        SendOnce::Failed(e) => Err(e),
+        SendOnce::ConnectFailed => {
+            Err("the daemon did not start; run concourse daemon to see why".into())
+        }
+    }
 }
 
 /// Starts a daemon in the background: through its systemd unit when one is
@@ -76,21 +157,9 @@ pub fn unit(verb: &str) -> bool {
     if std::env::var_os("CONCOURSE_RUNTIME_DIR").is_some() {
         return false;
     }
-    let limit = Duration::from_secs(5);
-    let load = [
-        "systemctl",
-        "--user",
-        "show",
-        "-p",
-        "LoadState",
-        "--value",
-        UNIT,
-    ];
-    proc::output(&load, limit).is_ok_and(|s| s.trim() == "loaded")
-        && proc::output(&["systemctl", "--user", verb, UNIT], limit).is_ok()
+    proc::output(&["systemctl", "--user", verb, UNIT], Duration::from_secs(5)).is_ok()
 }
 
-#[derive(Default)]
 struct Inner {
     paused_until: Option<f64>,
     shares: Shares,
@@ -105,17 +174,61 @@ struct Inner {
     last_scan_at: Option<f64>,
     clips: usize,
     next_expiry: Option<f64>,
-    subscribers: Vec<Sender<String>>,
-    last_sent: String,
+    last_sent: Arc<str>,
+    cached_line: Arc<str>,
+    cached_gen: u64,
+    cached_valid_until: Option<f64>,
     last_pause_min: Option<u64>,
+    #[cfg(not(target_os = "linux"))]
+    subscribers: Vec<Sender<Arc<str>>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        let empty: Arc<str> = Arc::from("");
+        Inner {
+            paused_until: None,
+            shares: Shares::default(),
+            screen: ScreenWatch::default(),
+            watcher: None,
+            config_problem: None,
+            record: false,
+            indexing: false,
+            files: 0,
+            indexed_at: None,
+            last_scan_at: None,
+            clips: 0,
+            next_expiry: None,
+            last_sent: empty.clone(),
+            cached_line: empty,
+            cached_gen: 0,
+            cached_valid_until: None,
+            last_pause_min: None,
+            #[cfg(not(target_os = "linux"))]
+            subscribers: Vec::new(),
+        }
+    }
 }
 
 struct SharedState {
     inner: Mutex<Inner>,
     wake: Condvar,
+    /// Eventfd waking the socket `poll` loop when state changes.
+    #[cfg(target_os = "linux")]
+    sock_wake: libc::c_int,
     /// The PipeWire and Logbook watch, until [`leave`] stops it. Its callback
     /// takes `inner`, so never drop it with that locked.
     screen: Mutex<Option<WatchHandle>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        if self.sock_wake >= 0 {
+            // SAFETY: `self.sock_wake` is owned by `SharedState` and closed only once on drop.
+            unsafe { libc::close(self.sock_wake) };
+        }
+    }
 }
 
 type Shared = Arc<SharedState>;
@@ -144,23 +257,94 @@ fn state(i: &Inner, now: f64) -> State {
     }
 }
 
+fn serialize_state_line(s: &State) -> Arc<str> {
+    let mut line = serde_json::to_string(s).unwrap();
+    line.push('\n');
+    Arc::from(line)
+}
+
+#[cfg(target_os = "linux")]
+fn notify_sock_loop(d: &Shared) {
+    if d.sock_wake >= 0 {
+        let one = 1u64;
+        // SAFETY: writing 8 bytes to non-blocking eventfd owned by `SharedState`.
+        unsafe {
+            libc::write(
+                d.sock_wake,
+                (&one as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
 /// Sends the state to every subscriber when it changed (or when the pause
 /// countdown crossed a minute boundary). Never touches disk under the lock.
 fn publish(d: &Shared) {
     let now = time::now();
-    let mut i = d.inner.lock().unwrap();
-    let s = state(&i, now);
-    let pause_min = s
-        .paused_until
-        .filter(|t| *t > now)
-        .map(|t| ((t - now) / 60.0).ceil() as u64);
-    let line = serde_json::to_string(&s).unwrap();
-    if line == i.last_sent && pause_min == i.last_pause_min {
-        return;
+    let changed_line: Option<Arc<str>> = {
+        let mut i = d.inner.lock().unwrap();
+        let s = state(&i, now);
+        let pause_min = s
+            .paused_until
+            .filter(|t| *t > now)
+            .map(|t| ((t - now) / 60.0).ceil() as u64);
+        let line = serialize_state_line(&s);
+        if line.as_ref() == i.last_sent.as_ref() && pause_min == i.last_pause_min {
+            None
+        } else {
+            i.last_sent = line.clone();
+            i.last_pause_min = pause_min;
+            i.cached_line = line.clone();
+            i.cached_gen = i.cached_gen.wrapping_add(1);
+            i.cached_valid_until = next_deadline(&i, now);
+            #[cfg(not(target_os = "linux"))]
+            i.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+            Some(line)
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if changed_line.is_some() {
+        notify_sock_loop(d);
     }
-    i.last_sent = line.clone();
-    i.last_pause_min = pause_min;
-    i.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+    #[cfg(not(target_os = "linux"))]
+    let _ = changed_line;
+}
+
+/// Returns the cached JSON state line (with trailing `\n`) and its generation,
+/// avoiding re-serialization when no deadline has passed.
+fn cached_state_line(d: &Shared, now: f64) -> (Arc<str>, u64) {
+    let mut notify = false;
+    let res = {
+        let mut i = d.inner.lock().unwrap();
+        if !i.cached_line.is_empty() && i.cached_valid_until.is_none_or(|t| t > now) {
+            return (i.cached_line.clone(), i.cached_gen);
+        }
+        let s = state(&i, now);
+        let pause_min = s
+            .paused_until
+            .filter(|t| *t > now)
+            .map(|t| ((t - now) / 60.0).ceil() as u64);
+        let line = serialize_state_line(&s);
+        i.cached_line = line.clone();
+        i.cached_valid_until = next_deadline(&i, now);
+        if line.as_ref() != i.last_sent.as_ref() || pause_min != i.last_pause_min {
+            i.last_sent = line.clone();
+            i.last_pause_min = pause_min;
+            i.cached_gen = i.cached_gen.wrapping_add(1);
+            #[cfg(not(target_os = "linux"))]
+            i.subscribers.retain(|tx| tx.send(line.clone()).is_ok());
+            notify = true;
+        }
+        (line, i.cached_gen)
+    };
+    #[cfg(target_os = "linux")]
+    if notify {
+        notify_sock_loop(d);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = notify;
+    res
 }
 
 pub fn run() -> i32 {
@@ -200,7 +384,20 @@ pub fn run() -> i32 {
     ensure_wayland_display();
     let now = time::now();
     let indexed_at = index_time();
-    let (clips, next_expiry) = Store::new(paths::clip_dir()).summary(now);
+    let clip_store = Store::new(paths::clip_dir());
+    let (clips, next_expiry) = clip_store
+        .expire_and_sweep(now)
+        .unwrap_or_else(|_| clip_store.summary(now));
+    #[cfg(target_os = "linux")]
+    let sock_wake = {
+        // SAFETY: creating an owned non-blocking cloexec eventfd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            eprintln!("concourse: eventfd: {}", std::io::Error::last_os_error());
+            return 1;
+        }
+        fd
+    };
     let d: Shared = Arc::new(SharedState {
         inner: Mutex::new(Inner {
             paused_until: read_pause(),
@@ -214,6 +411,8 @@ pub fn run() -> i32 {
             ..Inner::starting(now)
         }),
         wake: Condvar::new(),
+        #[cfg(target_os = "linux")]
+        sock_wake,
         screen: Mutex::new(None),
     });
     if cfg.clip.record {
@@ -241,27 +440,20 @@ pub fn run() -> i32 {
         let cfg = cfg.clone();
         std::thread::spawn(move || indexer(d, cfg, index_rx));
     }
-    if cfg.files.every > 0 {
-        let tx = index_tx.clone();
-        let every = Duration::from_secs(cfg.files.every * 60);
-        std::thread::spawn(move || {
-            // The first run waits a minute: login is busy enough.
-            std::thread::sleep(Duration::from_secs(60));
-            loop {
-                let _ = tx.send(cfg.files.every * 60 / 2);
-                std::thread::sleep(every);
-            }
-        });
-    }
     {
         let d = d.clone();
-        std::thread::spawn(move || ticker(d));
+        let tx = index_tx.clone();
+        let every_secs = cfg.files.every.saturating_mul(60);
+        std::thread::spawn(move || ticker(d, tx, every_secs));
     }
     {
         let d = d.clone();
         std::thread::spawn(move || watch_own_binary(d));
     }
     eprintln!("concourse {}: daemon up", concourse_core::VERSION);
+    #[cfg(target_os = "linux")]
+    serve_loop(&d, listener, &index_tx);
+    #[cfg(not(target_os = "linux"))]
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let d = d.clone();
@@ -271,59 +463,401 @@ pub fn run() -> i32 {
     0
 }
 
+enum ReqOutcome {
+    Close,
+    Subscribe(u64),
+    Quit,
+}
+
+fn handle_request_line(d: &Shared, raw: &str, index: &Sender<u64>) -> (Arc<str>, ReqOutcome) {
+    let req: Request = match serde_json::from_str(raw.trim()) {
+        Ok(r) => r,
+        Err(e) => {
+            let mut s = serde_json::json!({ "error": e.to_string() }).to_string();
+            s.push('\n');
+            return (Arc::from(s), ReqOutcome::Close);
+        }
+    };
+    let now = time::now();
+    let mut changed_pause = false;
+    let pause_write: Option<Option<f64>> = match &req {
+        Request::State | Request::Subscribe | Request::Quit => None,
+        Request::Pause { secs } => {
+            let until = if *secs == 0 { 0.0 } else { now + *secs as f64 };
+            d.inner.lock().unwrap().paused_until = Some(until);
+            changed_pause = true;
+            Some(Some(until))
+        }
+        Request::TogglePause { secs } => {
+            let mut i = d.inner.lock().unwrap();
+            let currently_paused = i.paused_until.is_some_and(|t| t == 0.0 || t > now);
+            let next = if currently_paused {
+                None
+            } else {
+                Some(if *secs == 0 { 0.0 } else { now + *secs as f64 })
+            };
+            i.paused_until = next;
+            changed_pause = true;
+            Some(next)
+        }
+        Request::Resume => {
+            d.inner.lock().unwrap().paused_until = None;
+            changed_pause = true;
+            Some(None)
+        }
+        Request::Reindex { fresh } => {
+            let _ = index.send(*fresh);
+            None
+        }
+    };
+    if let Some(until) = pause_write {
+        write_pause(until);
+    }
+    if changed_pause {
+        d.wake.notify_all();
+        publish(d);
+    }
+    let (reply, state_gen) = cached_state_line(d, now);
+    let outcome = match req {
+        Request::Quit => ReqOutcome::Quit,
+        Request::Subscribe => ReqOutcome::Subscribe(state_gen),
+        _ => ReqOutcome::Close,
+    };
+    (reply, outcome)
+}
+
+#[cfg(target_os = "linux")]
+struct ClientConn {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    write_buf: Option<Arc<str>>,
+    write_off: usize,
+    subscribed: bool,
+    last_gen: u64,
+    deadline: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "linux")]
+const MAX_REQ_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn flush_client(c: &mut ClientConn) -> Result<bool, ()> {
+    while let Some(buf) = c.write_buf.as_ref() {
+        let bytes = buf.as_bytes();
+        if c.write_off >= bytes.len() {
+            c.write_buf = None;
+            c.write_off = 0;
+            return Ok(true);
+        }
+        match c.stream.write(&bytes[c.write_off..]) {
+            Ok(0) => return Err(()),
+            Ok(n) => c.write_off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn queue_subscriber_update(c: &mut ClientConn, latest_line: &Arc<str>, latest_gen: u64) -> bool {
+    if c.last_gen == latest_gen || c.write_buf.is_some() {
+        return true;
+    }
+    c.last_gen = latest_gen;
+    c.write_buf = Some(latest_line.clone());
+    c.write_off = 0;
+    match flush_client(c) {
+        Ok(true) => {
+            c.deadline = None;
+            true
+        }
+        Ok(false) => {
+            c.deadline = Some(std::time::Instant::now() + CLIENT_TIMEOUT);
+            true
+        }
+        Err(()) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>) {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let _ = listener.set_nonblocking(true);
+    let listener_fd = listener.as_raw_fd();
+    let mut clients: Vec<ClientConn> = Vec::new();
+    let mut pfds: Vec<libc::pollfd> = Vec::new();
+    let mut read_tmp = [0u8; 4096];
+
+    loop {
+        pfds.clear();
+        pfds.push(libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        pfds.push(libc::pollfd {
+            fd: d.sock_wake,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let now_inst = std::time::Instant::now();
+        let mut next_dl: Option<std::time::Instant> = None;
+        for c in &clients {
+            if let Some(dl) = c.deadline {
+                next_dl = Some(match next_dl {
+                    Some(b) => b.min(dl),
+                    None => dl,
+                });
+            }
+            let mut events = libc::POLLIN;
+            if c.write_buf.is_some() {
+                events |= libc::POLLOUT;
+            }
+            pfds.push(libc::pollfd {
+                fd: c.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+        let timeout_ms = match next_dl {
+            Some(dl) => dl
+                .saturating_duration_since(now_inst)
+                .as_millis()
+                .min(i32::MAX as u128) as libc::c_int,
+            None => -1,
+        };
+        // SAFETY: `pfds` is valid for `pfds.len()` entries.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+
+        // Drain state-change notifications and push updates to idle subscribers.
+        let mut woke = false;
+        if pfds[1].revents != 0 {
+            let mut v = 0u64;
+            // SAFETY: draining 8 bytes from non-blocking eventfd.
+            unsafe {
+                libc::read(
+                    d.sock_wake,
+                    (&mut v as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                );
+            }
+            woke = true;
+        }
+
+        // Accept any pending incoming connections.
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(true);
+                        clients.push(ClientConn {
+                            stream,
+                            read_buf: Vec::new(),
+                            write_buf: None,
+                            write_off: 0,
+                            subscribed: false,
+                            last_gen: 0,
+                            deadline: Some(std::time::Instant::now() + CLIENT_TIMEOUT),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Service existing clients (only indices present in `pfds` have events).
+        let polled_clients = pfds.len() - 2;
+        let now_after = std::time::Instant::now();
+        let mut quit_now = false;
+        let mut flushed_subscriber = false;
+        let mut idx = polled_clients;
+        while idx > 0 {
+            idx -= 1;
+            let revents = pfds[idx + 2].revents;
+            let mut drop_client = false;
+
+            if (revents & libc::POLLOUT) != 0 {
+                let c = &mut clients[idx];
+                match flush_client(c) {
+                    Ok(true) => {
+                        if c.subscribed {
+                            c.deadline = None;
+                            flushed_subscriber = true;
+                        } else {
+                            drop_client = true;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(()) => drop_client = true,
+                }
+            }
+
+            if !drop_client && (revents & libc::POLLIN) != 0 {
+                if clients[idx].subscribed {
+                    // Drain/detect peer disconnect on subscriber sockets.
+                    match clients[idx].stream.read(&mut read_tmp) {
+                        Ok(0) => drop_client = true,
+                        Ok(_) => {}
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => drop_client = true,
+                    }
+                } else {
+                    let mut got_line = false;
+                    loop {
+                        match clients[idx].stream.read(&mut read_tmp) {
+                            Ok(0) => {
+                                drop_client = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                clients[idx].read_buf.extend_from_slice(&read_tmp[..n]);
+                                if clients[idx].read_buf.contains(&b'\n') {
+                                    got_line = true;
+                                    break;
+                                }
+                                if clients[idx].read_buf.len() > MAX_REQ_BYTES {
+                                    drop_client = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                drop_client = true;
+                                break;
+                            }
+                        }
+                    }
+                    if got_line && !drop_client {
+                        let line_end = clients[idx]
+                            .read_buf
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .unwrap_or(clients[idx].read_buf.len());
+                        let raw = String::from_utf8_lossy(&clients[idx].read_buf[..line_end]);
+                        let (reply, outcome) = handle_request_line(d, &raw, index);
+                        let c = &mut clients[idx];
+                        c.read_buf.clear();
+                        match outcome {
+                            ReqOutcome::Quit => {
+                                let _ = c.stream.set_nonblocking(false);
+                                let _ =
+                                    c.stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = c.stream.write_all(reply.as_bytes());
+                                quit_now = true;
+                                drop_client = true;
+                            }
+                            ReqOutcome::Subscribe(state_gen) => {
+                                c.subscribed = true;
+                                c.last_gen = state_gen;
+                                c.write_buf = Some(reply);
+                                c.write_off = 0;
+                                match flush_client(c) {
+                                    Ok(true) => c.deadline = None,
+                                    Ok(false) => {
+                                        c.deadline = Some(now_after + CLIENT_TIMEOUT);
+                                    }
+                                    Err(()) => drop_client = true,
+                                }
+                            }
+                            ReqOutcome::Close => {
+                                c.write_buf = Some(reply);
+                                c.write_off = 0;
+                                match flush_client(c) {
+                                    Ok(true) | Err(()) => drop_client = true,
+                                    Ok(false) => {
+                                        c.deadline = Some(now_after + CLIENT_TIMEOUT);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !drop_client && (revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                drop_client = true;
+            }
+            if !drop_client && (revents & libc::POLLHUP) != 0 && clients[idx].write_buf.is_none() {
+                drop_client = true;
+            }
+            if !drop_client && clients[idx].deadline.is_some_and(|dl| now_after >= dl) {
+                drop_client = true;
+            }
+            if drop_client {
+                clients.swap_remove(idx);
+            }
+        }
+
+        if quit_now {
+            leave(d);
+        }
+
+        if woke || flushed_subscriber {
+            let (latest_line, latest_gen) = {
+                let i = d.inner.lock().unwrap();
+                (i.cached_line.clone(), i.cached_gen)
+            };
+            if latest_gen > 0 {
+                let mut i = clients.len();
+                while i > 0 {
+                    i -= 1;
+                    if clients[i].subscribed
+                        && !queue_subscriber_update(&mut clients[i], &latest_line, latest_gen)
+                    {
+                        clients.swap_remove(i);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
-    let req: Request = match serde_json::from_str(line.trim()) {
-        Ok(r) => r,
-        Err(e) => {
-            let mut s = &stream;
-            let _ = writeln!(s, "{}", serde_json::json!({ "error": e.to_string() }));
-            return;
-        }
-    };
-    let now = time::now();
-    match &req {
-        Request::State | Request::Subscribe | Request::Quit => {}
-        Request::Pause { secs } => {
-            let until = if *secs == 0 { 0.0 } else { now + *secs as f64 };
-            write_pause(Some(until));
-            d.inner.lock().unwrap().paused_until = Some(until);
-            d.wake.notify_all();
-        }
-        Request::Resume => {
-            write_pause(None);
-            d.inner.lock().unwrap().paused_until = None;
-            d.wake.notify_all();
-        }
-        Request::Reindex { fresh } => {
-            let _ = index.send(*fresh);
-        }
-    }
-    if matches!(req, Request::Pause { .. } | Request::Resume) {
-        publish(&d);
-    }
-    let reply = serde_json::to_string(&state(&d.inner.lock().unwrap(), now)).unwrap();
+    let (reply, outcome) = handle_request_line(&d, &line, &index);
     let mut s = &stream;
-    if writeln!(s, "{reply}").is_err() {
+    if s.write_all(reply.as_bytes()).is_err() {
         return;
     }
-    match req {
-        Request::Quit => leave(&d),
-        Request::Subscribe => {
-            let (tx, rx) = mpsc::channel();
+    match outcome {
+        ReqOutcome::Quit => leave(&d),
+        ReqOutcome::Subscribe(_) => {
+            let (tx, rx) = mpsc::channel::<Arc<str>>();
             d.inner.lock().unwrap().subscribers.push(tx);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             for line in rx {
-                if writeln!(s, "{line}").is_err() {
+                if s.write_all(line.as_bytes()).is_err() {
                     return;
                 }
             }
         }
-        _ => {}
+        ReqOutcome::Close => {}
     }
 }
 
@@ -498,11 +1032,20 @@ fn hear_niri(d: &Shared, status: &bar_anchor::ScreencastStatus) {
     }
 }
 
+fn is_niri_cast_event(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix('{')
+        .map(str::trim_start)
+        .and_then(|s| s.strip_prefix('"'))
+        .is_some_and(|s| s.starts_with("Cast"))
+}
+
 /// What the compositor says of screen copies: PipeWire never sees a client
 /// that copies the screen through a Wayland protocol.
 fn watch_compositor_screencast(d: Shared) {
     let mut first = true;
     let mut logged_unsupported = false;
+    let mut line = String::new();
     loop {
         match bar_anchor::screencasting() {
             Ok(bar_anchor::ScreencastStatus::EventStreamOnly { .. }) => {
@@ -516,11 +1059,23 @@ fn watch_compositor_screencast(d: Shared) {
                         publish(&d);
                     }
                     first = false;
-                    for line in BufReader::new(s).lines() {
-                        let Ok(line) = line else { break };
-                        if d.inner.lock().unwrap().shares.feed(&line, time::now()) {
-                            d.wake.notify_all();
-                            publish(&d);
+                    let mut reader = BufReader::with_capacity(4096, s);
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if line.starts_with("screencast>>")
+                                    && d.inner
+                                        .lock()
+                                        .unwrap()
+                                        .shares
+                                        .feed(line.trim_end(), time::now())
+                                {
+                                    d.wake.notify_all();
+                                    publish(&d);
+                                }
+                            }
                         }
                     }
                 }
@@ -534,12 +1089,18 @@ fn watch_compositor_screencast(d: Shared) {
                     && let Ok(mut s) = UnixStream::connect(&sock)
                     && std::io::Write::write_all(&mut s, b"\"EventStream\"\n").is_ok()
                 {
-                    for line in BufReader::new(s).lines() {
-                        let Ok(line) = line else { break };
-                        if line.contains("Cast")
-                            && let Ok(st) = bar_anchor::screencasting()
-                        {
-                            hear_niri(&d, &st);
+                    let mut reader = BufReader::with_capacity(4096, s);
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if is_niri_cast_event(&line)
+                                    && let Ok(st) = bar_anchor::screencasting()
+                                {
+                                    hear_niri(&d, &st);
+                                }
+                            }
                         }
                     }
                 }
@@ -616,8 +1177,18 @@ fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
 }
 
 fn build_index(cfg: &Config) -> Result<(usize, bool), String> {
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     let mut args = files::fd_args(&cfg.files);
-    args.insert(0, "2".into());
+    args.insert(0, "1".into());
     args.insert(0, "--threads".into());
     let mut c = Command::new(paths::program("fd"));
     c.args(&args)
@@ -632,10 +1203,32 @@ fn build_index(cfg: &Config) -> Result<(usize, bool), String> {
     }
     let mut child = c.spawn().map_err(|e| format!("fd: {e}"))?;
     let out = child.stdout.take().unwrap();
-    let lines = BufReader::new(out).lines().map_while(Result::ok);
-    let res =
-        files::write_index_if_changed(&paths::files_index(), lines).map_err(|e| e.to_string())?;
-    let _ = child.wait();
+    let mut guard = ChildGuard(Some(child));
+    let mut reader = BufReader::with_capacity(64 * 1024, out);
+    let mut raw = Vec::with_capacity(256);
+    let res = files::write_index_if_changed_stream(&paths::files_index(), |buf| {
+        loop {
+            raw.clear();
+            if reader.read_until(b'\n', &mut raw)? == 0 {
+                if let Some(mut child) = guard.0.take() {
+                    let st = child.wait()?;
+                    if !st.success() {
+                        return Err(std::io::Error::other(format!("fd exited ({st})")));
+                    }
+                }
+                return Ok(false);
+            }
+            if let Ok(s) = std::str::from_utf8(&raw) {
+                buf.clear();
+                buf.push_str(s);
+                return Ok(true);
+            }
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    if let Some(mut child) = guard.0.take() {
+        let _ = child.wait();
+    }
     Ok(res)
 }
 
@@ -784,21 +1377,33 @@ fn next_deadline(i: &Inner, now: f64) -> Option<f64> {
     best
 }
 
-/// Sleeps until the next real state or clipboard-expiry deadline instead of
-/// polling every second. Sleeps indefinitely when idle.
-fn ticker(d: Shared) {
+/// Sleeps until the next real state, clipboard-expiry, or periodic reindex
+/// deadline instead of polling every second. Sleeps indefinitely when idle.
+fn ticker(d: Shared, index_tx: Sender<u64>, every_secs: u64) {
     let store = Store::new(paths::clip_dir());
     let mut retry_after: Option<f64> = None;
+    let mut next_reindex: Option<f64> = (every_secs > 0).then(|| time::now() + 60.0);
     loop {
-        let do_expire = {
+        let (do_expire, do_reindex) = {
             let mut guard = d.inner.lock().unwrap();
             loop {
                 let now = time::now();
                 let expired = guard.next_expiry.is_some_and(|t| t <= now);
-                if expired && retry_after.is_none_or(|r| now >= r) {
-                    break true;
+                let reindex_due = next_reindex.is_some_and(|t| now >= t);
+                if reindex_due {
+                    next_reindex = Some(now + every_secs as f64);
+                    break (expired && retry_after.is_none_or(|r| now >= r), true);
                 }
-                let next = next_deadline(&guard, now);
+                if expired && retry_after.is_none_or(|r| now >= r) {
+                    break (true, false);
+                }
+                let mut next = next_deadline(&guard, now);
+                if let Some(t) = next_reindex {
+                    next = Some(match next {
+                        Some(b) => b.min(t),
+                        None => t,
+                    });
+                }
                 let wait_until = match (next, retry_after) {
                     (Some(a), Some(b)) if expired => Some(a.max(b)),
                     (Some(a), _) => Some(a),
@@ -813,7 +1418,7 @@ fn ticker(d: Shared) {
                                 .unwrap()
                                 .0;
                         } else {
-                            break false;
+                            break (false, false);
                         }
                     }
                     Some(t) => {
@@ -822,8 +1427,13 @@ fn ticker(d: Shared) {
                         guard = g;
                         if res.timed_out() {
                             let after = time::now();
-                            break guard.next_expiry.is_some_and(|e| e <= after)
+                            let re_due = next_reindex.is_some_and(|rt| after >= rt);
+                            if re_due {
+                                next_reindex = Some(after + every_secs as f64);
+                            }
+                            let exp_due = guard.next_expiry.is_some_and(|e| e <= after)
                                 && retry_after.is_none_or(|r| after >= r);
+                            break (exp_due, re_due);
                         }
                     }
                     None => {
@@ -832,28 +1442,156 @@ fn ticker(d: Shared) {
                 }
             }
         };
+        if do_reindex {
+            let _ = index_tx.send(every_secs / 2);
+        }
         if do_expire {
             let now = time::now();
-            match store.expire(now) {
-                Ok(()) => {
+            match store.expire_summary(now) {
+                Ok((clips, next_expiry)) => {
                     retry_after = None;
-                    refresh_clips(&d, &store);
+                    {
+                        let mut i = d.inner.lock().unwrap();
+                        i.clips = clips;
+                        i.next_expiry = next_expiry;
+                    }
+                    publish(&d);
                 }
                 Err(_) => {
                     retry_after = Some(now + 5.0);
                 }
             }
-        } else {
+        } else if !do_reindex {
             publish(&d);
         }
     }
 }
 
 /// Leaves when the binary is replaced (an upgrade), so the new one runs.
+#[cfg(target_os = "linux")]
+fn watch_own_binary(d: Shared) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct Fd(libc::c_int);
+    impl Drop for Fd {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned file descriptor returned by inotify_init1.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(parent) = exe.parent() else {
+        watch_own_binary_poll(d, exe);
+        return;
+    };
+    let Some(exe_name) = exe.file_name().map(|n| n.as_bytes().to_vec()) else {
+        watch_own_binary_poll(d, exe);
+        return;
+    };
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let first = stamp(&exe);
+    let check_changed = || {
+        let gone = std::fs::read_link("/proc/self/exe")
+            .map(|p| p.to_string_lossy().ends_with(" (deleted)"))
+            .unwrap_or(false);
+        gone || stamp(&exe) != first
+    };
+    let Ok(cdir) = CString::new(parent.as_os_str().as_bytes()) else {
+        watch_own_binary_poll(d, exe);
+        return;
+    };
+    // SAFETY: creating an inotify fd with IN_CLOEXEC is safe.
+    let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if raw < 0 {
+        watch_own_binary_poll(d, exe);
+        return;
+    }
+    let fd = Fd(raw);
+    let mask = libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_ATTRIB
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    // SAFETY: `cdir` is NUL-terminated and `fd.0` is a valid inotify fd.
+    let wd = unsafe { libc::inotify_add_watch(fd.0, cdir.as_ptr(), mask) };
+    if wd < 0 {
+        watch_own_binary_poll(d, exe);
+        return;
+    }
+    if check_changed() {
+        eprintln!("concourse: the binary changed; leaving for the new one");
+        leave(&d);
+    }
+    let mut buf = [0u8; 4096];
+    let hdr_size = std::mem::size_of::<libc::inotify_event>();
+    loop {
+        // SAFETY: `buf` is a valid writable byte buffer.
+        let n = unsafe { libc::read(fd.0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            watch_own_binary_poll(d, exe);
+            return;
+        }
+        if n == 0 {
+            watch_own_binary_poll(d, exe);
+            return;
+        }
+        let n = n as usize;
+        let mut off = 0usize;
+        let mut relevant = false;
+        let mut lost_watch = false;
+        while off + hdr_size <= n {
+            // SAFETY: `off + hdr_size <= n` and `read_unaligned` handles arbitrary alignment.
+            let ev = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+            };
+            let name_start = off + hdr_size;
+            let name_end = (name_start + ev.len as usize).min(n);
+            if (ev.mask
+                & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_UNMOUNT))
+                != 0
+            {
+                relevant = true;
+                lost_watch = true;
+            } else if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                relevant = true;
+            } else if ev.len > 0 {
+                let raw_name = &buf[name_start..name_end];
+                let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                if name == exe_name.as_slice() {
+                    relevant = true;
+                }
+            }
+            off = name_end;
+        }
+        if relevant && check_changed() {
+            eprintln!("concourse: the binary changed; leaving for the new one");
+            leave(&d);
+        }
+        if lost_watch {
+            watch_own_binary_poll(d, exe);
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 fn watch_own_binary(d: Shared) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    watch_own_binary_poll(d, exe);
+}
+
+fn watch_own_binary_poll(d: Shared, exe: std::path::PathBuf) {
     let stamp = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let first = stamp(&exe);
     loop {

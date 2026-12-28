@@ -9,14 +9,26 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Local broken-down time: (hour, minute, weekday 0 = Sunday, yday, year).
-pub fn local(t: f64) -> (u32, u32, u32, u32, i32) {
+fn local_tm(t: f64) -> libc::tm {
     let secs = t as libc::time_t;
     // SAFETY: localtime_r writes into the zeroed struct we own.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe {
         libc::localtime_r(&secs, &mut tm);
     }
+    tm
+}
+
+fn format_date(tm: &libc::tm) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday)
+}
+
+/// Local broken-down time: (hour, minute, weekday 0 = Sunday, yday, year).
+pub fn local(t: f64) -> (u32, u32, u32, u32, i32) {
+    let tm = local_tm(t);
     (
         tm.tm_hour as u32,
         tm.tm_min as u32,
@@ -27,13 +39,26 @@ pub fn local(t: f64) -> (u32, u32, u32, u32, i32) {
 }
 
 pub fn hour(t: f64) -> u32 {
-    local(t).0
+    local_tm(t).tm_hour as u32
 }
 
 /// "9:30", "14:05".
 pub fn clock(t: f64) -> String {
-    let (h, m, ..) = local(t);
-    format!("{h}:{m:02}")
+    let tm = local_tm(t);
+    format!("{}:{:02}", tm.tm_hour as u32, tm.tm_min as u32)
+}
+
+/// Both `clock(t)` and `iso_date(t)` with a single `localtime_r` call.
+pub fn clock_and_iso_date(t: f64) -> (String, String) {
+    let tm = local_tm(t);
+    let clock = format!("{}:{:02}", tm.tm_hour as u32, tm.tm_min as u32);
+    let iso = format!(
+        "{:04}-{:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday
+    );
+    (clock, iso)
 }
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -41,10 +66,13 @@ const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 /// "9:30" today, "yesterday 22:40", "Mon 9:30" within a week, else
 /// "Dec 4".
 pub fn when(t: f64, now: f64) -> String {
-    let (h, m, wd, yd, y) = local(t);
-    let (_, _, _, nyd, ny) = local(now);
-    let days = if y == ny {
-        nyd as i64 - yd as i64
+    let tm = local_tm(t);
+    let ntm = local_tm(now);
+    let h = tm.tm_hour as u32;
+    let m = tm.tm_min as u32;
+    let wd = tm.tm_wday as u32;
+    let days = if tm.tm_year == ntm.tm_year {
+        ntm.tm_yday as i64 - tm.tm_yday as i64
     } else {
         ((now - t) / 86400.0).round() as i64
     };
@@ -53,30 +81,18 @@ pub fn when(t: f64, now: f64) -> String {
         1 => format!("yesterday at {h}:{m:02}"),
         -1 => format!("tomorrow at {h}:{m:02}"),
         2..=6 => format!("{} {h}:{m:02}", DAYS[wd as usize]),
-        _ => date(t),
+        _ => format_date(&tm),
     }
 }
 
 /// "Dec 4".
 pub fn date(t: f64) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let secs = t as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
-    format!("{} {}", MONTHS[tm.tm_mon.clamp(0, 11) as usize], tm.tm_mday)
+    format_date(&local_tm(t))
 }
 
 /// "2026-12-24" in local time.
 pub fn iso_date(t: f64) -> String {
-    let secs = t as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::localtime_r(&secs, &mut tm);
-    }
+    let tm = local_tm(t);
     format!(
         "{:04}-{:02}-{:02}",
         tm.tm_year + 1900,
@@ -120,18 +136,18 @@ pub fn ago(t: f64, now: f64) -> String {
     if s < 45.0 {
         "just now".into()
     } else if s < 3600.0 {
-        format!("{} min ago", (s / 60.0).round().max(1.0))
+        format!("{} min ago", (s / 60.0).round().max(1.0) as u64)
     } else if s < 86400.0 {
-        let h = (s / 3600.0).floor();
-        let m = ((s - h * 3600.0) / 60.0).round();
-        if h < 3.0 && m >= 5.0 {
+        let h = (s / 3600.0).floor() as u64;
+        let m = ((s - (h as f64) * 3600.0) / 60.0).round() as u64;
+        if h < 3 && m >= 5 {
             format!("{h} h {m} min ago")
         } else {
             format!("{h} h ago")
         }
     } else {
-        let d = (s / 86400.0).round();
-        if d == 1.0 {
+        let d = (s / 86400.0).round() as u64;
+        if d == 1 {
             "1 day ago".into()
         } else {
             format!("{d} days ago")
@@ -145,25 +161,25 @@ pub fn short_ago(t: f64, now: f64) -> String {
     if s < 45.0 {
         "now".into()
     } else if s < 3600.0 {
-        format!("{}m", (s / 60.0).round().max(1.0))
+        format!("{}m", (s / 60.0).round().max(1.0) as u64)
     } else if s < 86400.0 {
-        format!("{}h", (s / 3600.0).floor())
+        format!("{}h", (s / 3600.0).floor() as u64)
     } else {
-        format!("{}d", (s / 86400.0).round())
+        format!("{}d", (s / 86400.0).round() as u64)
     }
 }
 
 /// "in 12 min", "in 2 h", "now".
 pub fn until(t: f64, now: f64) -> String {
-    let s = t - now;
+    let s = (t - now).max(0.0);
     if s <= 30.0 {
         "now".into()
     } else if s < 3600.0 {
-        format!("in {} min", (s / 60.0).round().max(1.0))
+        format!("in {} min", (s / 60.0).round().max(1.0) as u64)
     } else {
-        let h = (s / 3600.0).floor();
-        let m = ((s - h * 3600.0) / 60.0).round();
-        if m >= 1.0 && h < 3.0 {
+        let h = (s / 3600.0).floor() as u64;
+        let m = ((s - (h as f64) * 3600.0) / 60.0).round() as u64;
+        if m >= 1 && h < 3 {
             format!("in {h} h {m} min")
         } else {
             format!("in {h} h")

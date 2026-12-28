@@ -14,11 +14,12 @@ use concourse_core::lamps::{
 use concourse_core::power;
 use concourse_core::protocol::{Request, State};
 use concourse_core::repos::Repo;
-use concourse_core::symbols::Symbol;
-use concourse_core::{desktop, files, paths, proc, repos, rows};
-use std::collections::HashMap;
+use concourse_core::rows::{self, Ctx};
+use concourse_core::symbols::{Symbol, SymbolGroup};
+use concourse_core::{desktop, files, paths, proc, repos};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// How long a lamp's CLI may take before the box goes on without it.
@@ -26,17 +27,106 @@ const LIMIT: Duration = Duration::from_secs(4);
 /// Maximum bytes read per text clipboard blob for in-memory search.
 pub const CLIP_SEARCH_BYTES: usize = 64 * 1024;
 
+type Job = Box<dyn FnOnce() + Send>;
+
+struct PoolState {
+    queue: VecDeque<Job>,
+    closed: bool,
+}
+
+/// Fixed-size thread pool for background source refreshes.
+pub struct WorkerPool {
+    state: Arc<(Mutex<PoolState>, Condvar)>,
+}
+
+impl WorkerPool {
+    pub fn new(threads: usize) -> WorkerPool {
+        let state = Arc::new((
+            Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        for _ in 0..threads.max(1) {
+            let st = state.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cv) = &*st;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.queue.is_empty() && !guard.closed {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match guard.queue.pop_front() {
+                            Some(j) => j,
+                            None => return,
+                        }
+                    };
+                    job();
+                }
+            });
+        }
+        WorkerPool { state }
+    }
+
+    pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.closed {
+            guard.queue.push_back(Box::new(f));
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for WorkerPool {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        cv.notify_all();
+    }
+}
+
 pub struct ClipCache {
     pub mtime: Option<SystemTime>,
     pub entries: Vec<ClipEntry>,
-    pub excerpts: HashMap<String, String>,
+    pub excerpts: HashMap<String, Arc<str>>,
+}
+
+#[derive(Clone)]
+pub struct SymbolBundle {
+    pub symbols: Arc<Vec<Symbol>>,
+    pub rows: Arc<Vec<Item>>,
+    pub groups: [Vec<usize>; 6],
+    pub paste: bool,
+}
+
+impl SymbolBundle {
+    pub fn indices(&self, grp: SymbolGroup) -> &[usize] {
+        &self.groups[symbol_group_slot(grp)]
+    }
+}
+
+fn symbol_group_slot(grp: SymbolGroup) -> usize {
+    match grp {
+        SymbolGroup::All => 0,
+        SymbolGroup::Arrows => 1,
+        SymbolGroup::Math => 2,
+        SymbolGroup::Greek => 3,
+        SymbolGroup::Ui => 4,
+        SymbolGroup::Emoji => 5,
+    }
 }
 
 pub enum Part {
     Apps(Vec<Item>),
     Binds(Vec<Item>),
-    Yard(Vec<YardTask>),
-    Summary(YardSummary),
+    YardAll {
+        tasks: Option<Vec<YardTask>>,
+        summary: Option<YardSummary>,
+    },
     Cards(Vec<Card>),
     Repos(Vec<Repo>),
     Agenda(Vec<Day>),
@@ -44,9 +134,9 @@ pub enum Part {
     Tablet(Option<Tablet>),
     Layover(power::Layover),
     Files(Arc<FileIndex>),
-    Clips(ClipCache),
+    Clips(u64, ClipCache),
     Docs(Arc<Vec<Doc>>),
-    Symbols(Arc<Vec<Symbol>>),
+    Symbols(SymbolBundle),
     Notifs(Result<Vec<Notif>, String>),
     Logbook(Option<Box<LogbookStatus>>),
     Daemon(Option<State>),
@@ -62,8 +152,8 @@ pub struct Here {
     pub pid: i64,
 }
 
-pub fn here() -> Here {
-    let windows = bar_anchor::windows()
+pub fn windows_only() -> Vec<Client> {
+    bar_anchor::windows()
         .ok()
         .map(|list| {
             let clients = list
@@ -85,12 +175,25 @@ pub fn here() -> Here {
                 .collect();
             hypr::windows(clients)
         })
-        .unwrap_or_default();
-    let workspace = bar_anchor::active_workspace()
-        .ok()
-        .flatten()
-        .map_or(1, |w| w.id);
-    let active = bar_anchor::active_window().ok().flatten();
+        .unwrap_or_default()
+}
+
+pub fn here() -> Here {
+    let (windows, workspace, active) = std::thread::scope(|s| {
+        let wh = s.spawn(windows_only);
+        let wsh = s.spawn(|| {
+            bar_anchor::active_workspace()
+                .ok()
+                .flatten()
+                .map_or(1, |w| w.id)
+        });
+        let ah = s.spawn(|| bar_anchor::active_window().ok().flatten());
+        (
+            wh.join().unwrap_or_default(),
+            wsh.join().unwrap_or(1),
+            ah.join().ok().flatten(),
+        )
+    });
     let class = active
         .as_ref()
         .map(|w| w.app_id.clone())
@@ -172,27 +275,20 @@ pub fn binds() -> Part {
     }
 }
 
-pub fn yard() -> Vec<Part> {
+pub fn yard() -> Option<Part> {
     std::thread::scope(|s| {
         let ls_h = s.spawn(|| {
             // One task in a shape this does not know is skipped, not the list.
             json::<Vec<serde_json::Value>>("yard", &["ls", "--json"]).map(|v| {
-                let tasks: Vec<YardTask> = v
-                    .into_iter()
-                    .filter_map(|t| serde_json::from_value(t).ok())
-                    .collect();
-                Part::Yard(tasks)
+                v.into_iter()
+                    .filter_map(|t| serde_json::from_value::<YardTask>(t).ok())
+                    .collect::<Vec<_>>()
             })
         });
-        let sum_h = s.spawn(|| json::<YardSummary>("yard", &["summary"]).map(Part::Summary));
-        let mut out = vec![];
-        if let Ok(Some(p)) = ls_h.join() {
-            out.push(p);
-        }
-        if let Ok(Some(p)) = sum_h.join() {
-            out.push(p);
-        }
-        out
+        let sum_h = s.spawn(|| json::<YardSummary>("yard", &["summary"]));
+        let tasks = ls_h.join().ok().flatten();
+        let summary = sum_h.join().ok().flatten();
+        (tasks.is_some() || summary.is_some()).then_some(Part::YardAll { tasks, summary })
     })
 }
 
@@ -230,30 +326,41 @@ pub fn files() -> Part {
     Part::Files(Arc::new(files::read_index(&paths::files_index())))
 }
 
-pub fn clips_if_changed(prev_mtime: Option<SystemTime>, force: bool) -> Option<Part> {
+pub fn clips_if_changed(
+    clip_gen: u64,
+    prev_mtime: Option<SystemTime>,
+    prev_excerpts: HashMap<String, Arc<str>>,
+    force: bool,
+) -> Option<Part> {
     let store = ClipStore::new(paths::clip_dir());
     let mtime = store.index_mtime();
     if !force && mtime == prev_mtime {
         return None;
     }
     let entries = store.list(concourse_core::time::now());
-    let mut excerpts = HashMap::new();
+    let mut excerpts = HashMap::with_capacity(entries.len());
     for e in &entries {
-        if e.kind == ClipKind::Text
-            && let Some(t) = store.excerpt(e, CLIP_SEARCH_BYTES)
-        {
-            excerpts.insert(e.hash.clone(), t);
+        if e.kind == ClipKind::Text {
+            if let Some(existing) = prev_excerpts.get(&e.hash) {
+                excerpts.insert(e.hash.clone(), existing.clone());
+            } else if let Some(t) = store.excerpt(e, CLIP_SEARCH_BYTES) {
+                excerpts.insert(e.hash.clone(), Arc::from(t));
+            }
         }
     }
-    Some(Part::Clips(ClipCache {
-        mtime,
-        entries,
-        excerpts,
-    }))
+    Some(Part::Clips(
+        clip_gen,
+        ClipCache {
+            mtime,
+            entries,
+            excerpts,
+        },
+    ))
 }
 
-pub fn docs(cfg: &Config) -> Part {
-    Part::Docs(Arc::new(docs::scan(&cfg.notes)))
+pub fn docs(cfg: &Config, prev: Option<Arc<Vec<Doc>>>) -> Part {
+    let prev_slice = prev.as_deref().map_or(&[][..], Vec::as_slice);
+    Part::Docs(Arc::new(docs::scan_incremental(&cfg.notes, prev_slice)))
 }
 
 pub fn notifs(since: &str) -> Part {
@@ -299,17 +406,99 @@ pub fn daemon_state_within(req: &Request, wait: Duration) -> Option<State> {
     use std::io::{BufRead, BufReader, Write};
     let mut s = std::os::unix::net::UnixStream::connect(paths::daemon_socket()).ok()?;
     let _ = s.set_read_timeout(Some(wait));
-    writeln!(s, "{}", serde_json::to_string(req).ok()?).ok()?;
+    let mut buf = serde_json::to_vec(req).ok()?;
+    buf.push(b'\n');
+    s.write_all(&buf).ok()?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).ok()?;
     serde_json::from_str(line.trim()).ok()
 }
 
-/// The symbols table, with GTK's emoji (and their keywords) first.
-pub fn symbols(emoji: Vec<Symbol>) -> Part {
+/// Maintains a persistent `Request::Subscribe` stream to the daemon socket so
+/// share verdicts and state updates arrive immediately without per-open RPCs.
+pub fn watch_daemon(tx: async_channel::Sender<crate::board::Msg>) {
+    use std::io::{BufRead, BufReader, Write};
+    const BACKOFF_MS: [u64; 5] = [100, 250, 500, 1000, 2000];
+    std::thread::spawn(move || {
+        let mut attempt = 0usize;
+        let mut req_bytes = serde_json::to_vec(&Request::Subscribe).unwrap_or_default();
+        req_bytes.push(b'\n');
+        let mut line = String::with_capacity(256);
+        let mut was_connected = false;
+        loop {
+            let mut got_event = false;
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(paths::daemon_socket())
+            {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                if stream.write_all(&req_bytes).is_ok() {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Ok(state) = serde_json::from_str::<State>(line.trim()) {
+                                    got_event = true;
+                                    was_connected = true;
+                                    attempt = 0;
+                                    if tx
+                                        .send_blocking(crate::board::Msg::DaemonEvent(Some(state)))
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if was_connected {
+                was_connected = false;
+                if tx
+                    .send_blocking(crate::board::Msg::DaemonEvent(None))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let ms = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
+            if !got_event {
+                attempt = (attempt + 1).min(BACKOFF_MS.len() - 1);
+            }
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    });
+}
+
+/// The symbols table, with GTK's emoji (and their keywords) first, plus
+/// precomputed row items and per-group index lists.
+pub fn symbols(emoji: Vec<Symbol>, cfg: &Config) -> Part {
     let mut all = emoji;
     all.extend(concourse_core::symbols::table());
-    Part::Symbols(Arc::new(all))
+    let order: Vec<usize> = (0..all.len()).collect();
+    let ctx = Ctx {
+        now: 0.0,
+        config: cfg,
+        workspace: 1,
+        paste: cfg.clip.paste,
+    };
+    let built_rows = rows::symbols(&all, &order, &ctx);
+    let mut groups: [Vec<usize>; 6] = Default::default();
+    groups[0] = order;
+    for (i, s) in all.iter().enumerate() {
+        let slot = symbol_group_slot(s.group());
+        if slot != 0 {
+            groups[slot].push(i);
+        }
+    }
+    Part::Symbols(SymbolBundle {
+        symbols: Arc::new(all),
+        rows: Arc::new(built_rows),
+        groups,
+        paste: cfg.clip.paste,
+    })
 }
 
 /// The working directory of the deepest process under `pid`: in a

@@ -23,38 +23,60 @@ pub fn run() -> i32 {
         }
         true
     };
+    const BACKOFF_MS: [u64; 6] = [50, 100, 250, 500, 1000, 2000];
+    let mut failures = 0usize;
+    let mut line = String::new();
+    let req_bytes = {
+        let mut v = serde_json::to_vec(&Request::Subscribe).unwrap();
+        v.push(b'\n');
+        v
+    };
     loop {
         match UnixStream::connect(paths::daemon_socket()) {
             Ok(mut s) => {
                 started = false;
-                let req = serde_json::to_string(&Request::Subscribe).unwrap();
-                if writeln!(s, "{req}").is_ok() {
-                    // The daemon sends a line every change; the paused
-                    // countdown needs a redraw now and then too, which the
-                    // daemon's once-a-second check provides.
-                    for line in BufReader::new(s).lines() {
-                        let Ok(line) = line else { break };
-                        let Ok(state) = serde_json::from_str::<State>(&line) else {
-                            continue;
-                        };
-                        if !emit(bar::line(Some(&state), time::now(), keys), &mut last) {
-                            // waybar went away.
-                            return 0;
+                if s.write_all(&req_bytes).is_ok() {
+                    let mut reader = BufReader::with_capacity(1024, s);
+                    let mut got_any = false;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let Ok(state) = serde_json::from_str::<State>(line.trim()) else {
+                                    continue;
+                                };
+                                got_any = true;
+                                failures = 0;
+                                if !emit(bar::line(Some(&state), time::now(), keys), &mut last) {
+                                    // waybar went away.
+                                    return 0;
+                                }
+                            }
                         }
                     }
+                    if got_any {
+                        failures = 1;
+                    } else {
+                        failures = failures.saturating_add(1);
+                    }
+                } else {
+                    failures = failures.saturating_add(1);
                 }
             }
             Err(_) => {
+                failures = failures.saturating_add(1);
                 if !started {
                     let _ = crate::daemon::spawn();
                     started = true;
                 }
             }
         }
-        if !emit(bar::line(None, time::now(), keys), &mut last) {
+        if failures >= 2 && !emit(bar::line(None, time::now(), keys), &mut last) {
             return 0;
         }
-        std::thread::sleep(Duration::from_secs(2));
+        let delay = BACKOFF_MS[failures.saturating_sub(1).min(BACKOFF_MS.len() - 1)];
+        std::thread::sleep(Duration::from_millis(delay));
     }
 }
 

@@ -4,38 +4,43 @@
 
 use crate::protocol::{Recording, State};
 use crate::share::Verdict;
-use serde_json::json;
+use serde::Serialize;
 
 /// The lamp's glyph (a clipboard, Nerd Font).
 pub const GLYPH: &str = "\u{f0147}";
+
+#[derive(Serialize)]
+struct BarLine<'a> {
+    text: &'a str,
+    class: [&'a str; 1],
+    alt: &'a str,
+    tooltip: &'a str,
+}
 
 /// One waybar line for `state`, or for no daemon at all. `launcher` is the
 /// keys that open the launcher, said last so the lamp reminds you of them.
 pub fn line(state: Option<&State>, now: f64, launcher: Option<&str>) -> String {
     let keys = launcher.map_or(String::new(), |k| format!("\n{k} opens the launcher"));
     let Some(s) = state else {
-        return json!({
-            "text": GLYPH,
-            "class": ["broken"],
-            "alt": "broken",
-            "tooltip": format!("Concourse: the daemon is not running\nconcourse doctor says why{keys}"),
+        let tooltip =
+            format!("Concourse: the daemon is not running\nconcourse doctor says why{keys}");
+        return serde_json::to_string(&BarLine {
+            text: GLYPH,
+            class: ["broken"],
+            alt: "broken",
+            tooltip: &tooltip,
         })
-        .to_string();
+        .unwrap_or_default();
     };
-    let (class, word, tip) = match (s.recording, s.share) {
+    let (class, tip) = match (s.recording, s.share) {
         (Recording::Broken, _) => (
             "broken",
-            "",
             format!(
                 "Clipboard history is not recording: {}",
                 s.problem.as_deref().unwrap_or("the watcher stopped")
             ),
         ),
-        (Recording::Off, _) => (
-            "off",
-            "",
-            "Clipboard history is off in the config".to_string(),
-        ),
+        (Recording::Off, _) => ("off", "Clipboard history is off in the config".to_string()),
         (Recording::Paused, _) => {
             let left = match s.paused_until {
                 Some(t) if t > now => format!(" {}", minutes_left(t - now)),
@@ -43,7 +48,6 @@ pub fn line(state: Option<&State>, now: f64, launcher: Option<&str>) -> String {
             };
             (
                 "paused",
-                "",
                 format!(
                     "Clipboard history is paused{}\nRight-click resumes",
                     if left.is_empty() {
@@ -56,30 +60,24 @@ pub fn line(state: Option<&State>, now: f64, launcher: Option<&str>) -> String {
         }
         (Recording::On, Verdict::Sharing) => (
             "hidden",
-            "",
             "Recording; your screen is shared, so the box hides previews".to_string(),
         ),
         (Recording::On, _) => (
             "recording",
-            "",
             format!(
                 "Clipboard history is recording ({} kept)\nRight-click pauses it for 30 min",
                 s.clips
             ),
         ),
     };
-    let text = if word.is_empty() {
-        GLYPH.to_string()
-    } else {
-        format!("{GLYPH} {word}")
-    };
-    json!({
-        "text": text,
-        "class": [class],
-        "alt": class,
-        "tooltip": format!("{tip}\nClick opens clipboard history{keys}"),
+    let tooltip = format!("{tip}\nClick opens clipboard history{keys}");
+    serde_json::to_string(&BarLine {
+        text: GLYPH,
+        class: [class],
+        alt: class,
+        tooltip: &tooltip,
     })
-    .to_string()
+    .unwrap_or_default()
 }
 
 fn minutes_left(secs: f64) -> String {

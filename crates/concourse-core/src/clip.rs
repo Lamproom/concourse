@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Text,
@@ -186,21 +186,44 @@ impl Store {
     }
 
     fn lock(&self) -> std::io::Result<File> {
-        std::fs::create_dir_all(self.dir.join("blobs"))?;
-        let f = OpenOptions::new()
+        let lock_path = self.dir.join("lock");
+        let f = match OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.dir.join("lock"))?;
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(self.dir.join("blobs"))?;
+                OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&lock_path)?
+            }
+            Err(e) => return Err(e),
+        };
         f.lock()?;
         Ok(f)
     }
 
+    fn try_read_raw(&self) -> Result<Vec<Entry>, ()> {
+        match std::fs::read(self.index()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn read_for_write(&self) -> std::io::Result<Vec<Entry>> {
+        self.try_read_raw().map_err(|()| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt clipboard index")
+        })
+    }
+
     fn read_raw(&self) -> Vec<Entry> {
-        std::fs::read(self.index())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        self.try_read_raw().unwrap_or_default()
     }
 
     pub fn index_mtime(&self) -> Option<std::time::SystemTime> {
@@ -209,7 +232,15 @@ impl Store {
 
     /// Returns `(active_count, earliest_expiry)` without rewriting disk.
     pub fn summary(&self, now: f64) -> (usize, Option<f64>) {
-        let entries = self.read_raw();
+        #[derive(Deserialize)]
+        struct ExpiryOnly {
+            #[serde(default)]
+            expires: Option<f64>,
+        }
+        let entries: Vec<ExpiryOnly> = std::fs::read(self.index())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         let mut active = 0usize;
         let mut next_expiry: Option<f64> = None;
         for e in entries {
@@ -234,8 +265,13 @@ impl Store {
     }
 
     fn write(&self, entries: &[Entry]) -> std::io::Result<()> {
+        use std::io::{BufWriter, Write};
         let tmp = self.dir.join("index.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(entries)?)?;
+        let f = File::create(&tmp)?;
+        let mut w = BufWriter::with_capacity(16 * 1024, f);
+        serde_json::to_writer(&mut w, entries)?;
+        w.flush()?;
+        drop(w);
         std::fs::rename(tmp, self.index())
     }
 
@@ -247,9 +283,13 @@ impl Store {
     pub fn excerpt(&self, e: &Entry, max_bytes: usize) -> Option<String> {
         use std::io::Read;
         let f = File::open(self.blob(e)).ok()?;
-        let mut buf = Vec::new();
+        let cap = (e.bytes as usize).min(max_bytes);
+        let mut buf = Vec::with_capacity(cap);
         f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-        Some(String::from_utf8_lossy(&buf).into_owned())
+        Some(match String::from_utf8(buf) {
+            Ok(s) => s,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
     }
 
     /// Stores what was copied. Returns the entry, or `None` when it was
@@ -268,16 +308,40 @@ impl Store {
         let (kind, preview, dims, expires) = match image {
             Some(dims) => (Kind::Image, String::new(), dims, None),
             None => {
-                let text = String::from_utf8_lossy(data);
-                let expires = looks_secret(&text).then_some(c.at + secret_minutes as f64 * 60.0);
-                (Kind::Text, crate::text::one_line(&text, 300), None, expires)
+                let trimmed = trim_utf8_ws(data);
+                let secret = contains_bytes(trimmed, b"PRIVATE KEY-----")
+                    || (trimmed.len() <= 1024 && looks_secret(&String::from_utf8_lossy(trimmed)));
+                let expires = secret.then_some(c.at + secret_minutes as f64 * 60.0);
+                let mut prev_end = trimmed.len().min(8192);
+                if prev_end < trimmed.len() {
+                    let min_end = prev_end.saturating_sub(3);
+                    while prev_end > min_end && (trimmed[prev_end] & 0xC0) == 0x80 {
+                        prev_end -= 1;
+                    }
+                }
+                let prev_text = String::from_utf8_lossy(&trimmed[..prev_end]);
+                (
+                    Kind::Text,
+                    crate::text::one_line(&prev_text, 300),
+                    None,
+                    expires,
+                )
             }
         };
         let hash = hash(data);
         let _lock = self.lock()?;
-        let mut entries = self.list(c.at);
-        let pinned = entries.iter().any(|e| e.hash == hash && e.pinned);
-        entries.retain(|e| e.hash != hash);
+        let raw = self.read_for_write()?;
+        let mut entries = Vec::with_capacity(raw.len() + 1);
+        let mut pinned = false;
+        for e in raw {
+            if e.expires.is_some_and(|t| t <= c.at) {
+                continue;
+            } else if e.hash == hash {
+                pinned |= e.pinned;
+            } else {
+                entries.push(e);
+            }
+        }
         let e = Entry {
             hash,
             kind,
@@ -292,8 +356,22 @@ impl Store {
         let blob = self.blob(&e);
         if !blob.exists() {
             let tmp = blob.with_extension("tmp");
-            std::fs::write(&tmp, data)?;
-            std::fs::rename(tmp, &blob)?;
+            if let Err(err) = std::fs::write(&tmp, data) {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    std::fs::create_dir_all(self.dir.join("blobs"))?;
+                    if let Err(e2) = std::fs::write(&tmp, data) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e2);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
+            if let Err(err) = std::fs::rename(&tmp, &blob) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
         entries.insert(0, e.clone());
         self.prune(&mut entries, max_items);
@@ -306,22 +384,38 @@ impl Store {
         let mut unpinned = 0;
         entries.retain(|e| {
             if e.pinned {
-                return true;
+                true
+            } else {
+                unpinned += 1;
+                unpinned <= max_items
             }
-            unpinned += 1;
-            unpinned <= max_items
         });
     }
 
-    /// Removes blobs no entry names.
+    /// Removes blobs no entry names without allocating a `PathBuf` per entry.
     fn sweep(&self, entries: &[Entry]) {
-        let keep: std::collections::BTreeSet<PathBuf> =
-            entries.iter().map(|e| self.blob(e)).collect();
+        let keep: std::collections::HashSet<(&str, Kind)> =
+            entries.iter().map(|e| (e.hash.as_str(), e.kind)).collect();
         if let Ok(rd) = std::fs::read_dir(self.dir.join("blobs")) {
             for f in rd.flatten() {
-                let p = f.path();
-                if !keep.contains(&p) && p.extension().is_some_and(|x| x == "txt" || x == "png") {
-                    let _ = std::fs::remove_file(p);
+                let name = f.file_name();
+                let Some(name_s) = name.to_str() else {
+                    continue;
+                };
+                let Some((stem, ext)) = name_s.rsplit_once('.') else {
+                    continue;
+                };
+                let kind = match ext {
+                    "txt" => Kind::Text,
+                    "png" => Kind::Image,
+                    "tmp" => {
+                        let _ = std::fs::remove_file(f.path());
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if !keep.contains(&(stem, kind)) {
+                    let _ = std::fs::remove_file(f.path());
                 }
             }
         }
@@ -329,20 +423,22 @@ impl Store {
 
     pub fn set_pinned(&self, hash: &str, pinned: Option<bool>, now: f64) -> std::io::Result<bool> {
         let _lock = self.lock()?;
-        let mut entries = self.list(now);
+        let mut entries = self.read_for_write()?;
+        entries.retain(|e| e.expires.is_none_or(|t| t > now));
         let mut to = false;
         for e in entries.iter_mut().filter(|e| e.hash == hash) {
             e.pinned = pinned.unwrap_or(!e.pinned);
             to = e.pinned;
         }
         self.write(&entries)?;
+        self.sweep(&entries);
         Ok(to)
     }
 
     pub fn forget(&self, hash: &str, now: f64) -> std::io::Result<()> {
         let _lock = self.lock()?;
-        let mut entries = self.list(now);
-        entries.retain(|e| e.hash != hash);
+        let mut entries = self.read_for_write()?;
+        entries.retain(|e| e.expires.is_none_or(|t| t > now) && e.hash != hash);
         self.write(&entries)?;
         self.sweep(&entries);
         Ok(())
@@ -351,7 +447,8 @@ impl Store {
     /// Forgets everything but the pinned entries.
     pub fn clear(&self, now: f64) -> std::io::Result<usize> {
         let _lock = self.lock()?;
-        let mut entries = self.list(now);
+        let mut entries = self.read_for_write()?;
+        entries.retain(|e| e.expires.is_none_or(|t| t > now));
         let before = entries.len();
         entries.retain(|e| e.pinned);
         self.write(&entries)?;
@@ -359,23 +456,133 @@ impl Store {
         Ok(before - entries.len())
     }
 
+    fn summarize(entries: &[Entry], now: f64) -> (usize, Option<f64>) {
+        let mut active = 0usize;
+        let mut next_expiry: Option<f64> = None;
+        for e in entries {
+            if e.expires.is_none_or(|t| t > now) {
+                active += 1;
+            }
+            if let Some(t) = e.expires {
+                next_expiry = Some(match next_expiry {
+                    Some(b) => b.min(t),
+                    None => t,
+                });
+            }
+        }
+        (active, next_expiry)
+    }
+
+    fn expire_inner(&self, now: f64, always_sweep: bool) -> std::io::Result<(usize, Option<f64>)> {
+        if !self.index().exists() && !(always_sweep && self.dir.join("blobs").exists()) {
+            return Ok((0, None));
+        }
+        let _lock = self.lock()?;
+        let Ok(raw) = self.try_read_raw() else {
+            return Ok((0, None));
+        };
+        let before = raw.len();
+        let mut entries = raw;
+        entries.retain(|e| e.expires.is_none_or(|t| t > now));
+        let changed = entries.len() != before;
+        if changed {
+            self.write(&entries)?;
+        }
+        if changed || always_sweep {
+            self.sweep(&entries);
+        }
+        Ok(Self::summarize(&entries, now))
+    }
+
+    /// Drops expired entries, always sweeps orphaned blobs, and returns the
+    /// updated `(active_count, earliest_expiry)`. Intended for daemon startup.
+    pub fn expire_and_sweep(&self, now: f64) -> std::io::Result<(usize, Option<f64>)> {
+        self.expire_inner(now, true)
+    }
+
+    /// Drops expired entries and their blobs, returning the updated
+    /// `(active_count, earliest_expiry)` without re-parsing `index.json`.
+    pub fn expire_summary(&self, now: f64) -> std::io::Result<(usize, Option<f64>)> {
+        self.expire_inner(now, false)
+    }
+
     /// Drops expired entries and their blobs (the daemon calls it now and
     /// then, so a token's bytes leave the disk on time).
     pub fn expire(&self, now: f64) -> std::io::Result<()> {
-        if !self.index().exists() {
-            return Ok(());
-        }
-        let _lock = self.lock()?;
-        let mut entries = self.read_raw();
-        let before = entries.len();
-        entries.retain(|e| e.expires.is_none_or(|t| t > now));
-        if entries.len() == before {
-            return Ok(());
-        }
-        self.write(&entries)?;
-        self.sweep(&entries);
-        Ok(())
+        self.expire_summary(now).map(|_| ())
     }
+}
+
+fn trim_utf8_ws(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else if b >= 0x80 {
+            let chunk = &s[..s.len().min(4)];
+            let valid_len = match std::str::from_utf8(chunk) {
+                Ok(t) => t.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let Some(c) = std::str::from_utf8(&chunk[..valid_len])
+                .ok()
+                .and_then(|t| t.chars().next())
+            else {
+                break;
+            };
+            if c.is_whitespace() {
+                s = &s[c.len_utf8()..];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else if b >= 0x80 {
+            let mut start = s.len() - 1;
+            let min_start = s.len().saturating_sub(4);
+            while start > min_start && (s[start] & 0xC0) == 0x80 {
+                start -= 1;
+            }
+            let Some(c) = std::str::from_utf8(&s[start..])
+                .ok()
+                .and_then(|t| t.chars().next_back())
+            else {
+                break;
+            };
+            if c.is_whitespace() {
+                s = &s[..s.len() - c.len_utf8()];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let tail = &needle[1..];
+    let end = hay.len() - needle.len();
+    let mut i = 0;
+    while i <= end {
+        if hay[i] == first && hay[i + 1..i + needle.len()] == *tail {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// A short content hash (FNV-1a, 64 bit): names blobs and finds repeats.
@@ -412,7 +619,7 @@ pub fn looks_secret(text: &str) -> bool {
     if t.contains("PRIVATE KEY-----") {
         return true;
     }
-    if t.contains(char::is_whitespace) || t.len() < 20 || t.len() > 400 {
+    if t.len() < 20 || t.len() > 400 || t.contains(char::is_whitespace) {
         return false;
     }
     const PREFIXES: &[&str] = &[
@@ -446,11 +653,22 @@ pub fn looks_secret(text: &str) -> bool {
     if t.contains("://") || t.contains('/') && t.matches('/').count() > 1 {
         return false;
     }
-    let lower = t.chars().filter(|c| c.is_ascii_lowercase()).count();
-    let upper = t.chars().filter(|c| c.is_ascii_uppercase()).count();
-    let digit = t.chars().filter(|c| c.is_ascii_digit()).count();
-    let other = t.chars().filter(|c| !c.is_ascii_alphanumeric()).count();
-    let classes = [lower, upper, digit].iter().filter(|n| **n > 0).count();
+    let mut lower = 0usize;
+    let mut upper = 0usize;
+    let mut digit = 0usize;
+    let mut other = 0usize;
+    for b in t.bytes() {
+        if b.is_ascii_lowercase() {
+            lower += 1;
+        } else if b.is_ascii_uppercase() {
+            upper += 1;
+        } else if b.is_ascii_digit() {
+            digit += 1;
+        } else if (b & 0xC0) != 0x80 {
+            other += 1;
+        }
+    }
+    let classes = usize::from(lower > 0) + usize::from(upper > 0) + usize::from(digit > 0);
     // Long, dense, mixed: a random key, not a word or a path.
     t.len() >= 24 && classes == 3 && other * 4 <= t.len() && digit * 10 >= t.len()
 }
@@ -618,6 +836,7 @@ mod tests {
         assert!(looks_secret("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
         assert!(looks_secret("sk-proj-Abc123Def456Ghi789"));
         assert!(looks_secret("q8Fz2LmP0xR7tYv3Wn9KbC5d"));
+        assert!(looks_secret("Ab1Ab1Ab1Ab1Ab1Ab1éééé"));
         assert!(looks_secret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"));
         assert!(!looks_secret("yard run kepler452b-deploy --at 18:00"));
         assert!(!looks_secret("https://itch.io/dashboard/game/build-412"));
@@ -663,5 +882,142 @@ mod tests {
         assert!(ClipFilter::Images.matches(&img) && !ClipFilter::Images.matches(&url));
         assert!(ClipFilter::Links.matches(&url) && !ClipFilter::Links.matches(&text));
         assert!(ClipFilter::Pinned.matches(&color) && !ClipFilter::Pinned.matches(&url));
+    }
+
+    #[test]
+    fn set_pinned_sweeps_expired_secret_and_handles_unicode_trim() {
+        let (s, d) = store();
+        let plain = s
+            .add(
+                Copied {
+                    data: b"plain entry",
+                    from: "",
+                    at: 0.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        let secret = s
+            .add(
+                Copied {
+                    data: b"ghp_a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuV",
+                    from: "",
+                    at: 0.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(s.blob(&secret).exists());
+        // Pinning another item after expiry must sweep the expired secret blob.
+        s.set_pinned(&plain.hash, Some(true), 601.0).unwrap();
+        assert!(!s.blob(&secret).exists());
+
+        // Non-ASCII whitespace padding > 600 bytes must still detect secrets and preview cleanly.
+        let mut padded = "\u{00a0}".repeat(400);
+        padded.push_str("ghp_z9Y8x7W6v5U4t3S2r1Q0pOnMlKjIhGfE");
+        let padded_e = s
+            .add(
+                Copied {
+                    data: padded.as_bytes(),
+                    from: "",
+                    at: 700.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(padded_e.expires.is_some());
+        assert!(padded_e.preview.starts_with("ghp_"));
+
+        // Over 8 KB of leading whitespace must not yield a blank preview or split UTF-8.
+        let mut ws_big = " ".repeat(9000);
+        ws_big.push_str("hello café");
+        let ws_e = s
+            .add(
+                Copied {
+                    data: ws_big.as_bytes(),
+                    from: "",
+                    at: 701.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws_e.preview, "hello café");
+
+        // Boundary cut inside a multi-byte char must not produce U+FFFD.
+        let mut cut = "a".repeat(8191);
+        cut.push('é');
+        cut.push_str("tail");
+        let cut_e = s
+            .add(
+                Copied {
+                    data: cut.as_bytes(),
+                    from: "",
+                    at: 702.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(!cut_e.preview.contains('\u{fffd}'));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn sweep_removes_tmp_and_preserves_blobs_on_corrupt_index() {
+        let d = std::env::temp_dir().join(format!(
+            "cc-clip-corrupt-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        let s = Store::new(&d);
+        let kept = s
+            .add(
+                Copied {
+                    data: b"keep this pinned entry",
+                    from: "",
+                    at: 10.0,
+                },
+                10,
+                10,
+            )
+            .unwrap()
+            .unwrap();
+        s.set_pinned(&kept.hash, Some(true), 11.0).unwrap();
+        let tmp_blob = d.join("blobs/orphan-secret.tmp");
+        std::fs::write(&tmp_blob, b"ghp_secret").unwrap();
+        s.expire_and_sweep(12.0).unwrap();
+        assert!(!tmp_blob.exists());
+        assert!(s.blob(&kept).exists());
+
+        std::fs::write(d.join("index.json"), b"{not valid json").unwrap();
+        s.expire_and_sweep(13.0).unwrap();
+        assert!(s.blob(&kept).exists());
+        assert!(
+            s.add(
+                Copied {
+                    data: b"new item while corrupt",
+                    from: "",
+                    at: 14.0,
+                },
+                10,
+                10,
+            )
+            .is_err()
+        );
+        assert!(s.set_pinned(&kept.hash, Some(false), 14.0).is_err());
+        assert!(s.forget(&kept.hash, 14.0).is_err());
+        assert!(s.clear(14.0).is_err());
+        assert!(s.blob(&kept).exists());
+        let _ = std::fs::remove_dir_all(d);
     }
 }

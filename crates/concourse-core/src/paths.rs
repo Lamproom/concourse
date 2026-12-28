@@ -3,8 +3,46 @@
 //! alone: `CONCOURSE_RUNTIME_DIR`, `CONCOURSE_STATE_DIR`,
 //! `CONCOURSE_CACHE_DIR` and `CONCOURSE_CONFIG_DIR`.
 
-use std::ffi::OsStr;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+const PROGRAM_CACHE_TTL: Duration = Duration::from_secs(15);
+
+struct ProgramCache {
+    path_env: OsString,
+    home_env: OsString,
+    entries: HashMap<String, (PathBuf, Instant)>,
+}
+
+fn program_cache() -> &'static RwLock<ProgramCache> {
+    static CACHE: OnceLock<RwLock<ProgramCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        RwLock::new(ProgramCache {
+            path_env: OsString::new(),
+            home_env: OsString::new(),
+            entries: HashMap::new(),
+        })
+    })
+}
+
+fn sibling_cache() -> &'static RwLock<HashMap<String, (PathBuf, Instant)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (PathBuf, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn exe_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(Path::to_path_buf)
+    })
+    .as_deref()
+}
 
 fn env_dir(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
@@ -29,8 +67,12 @@ pub fn expand(p: &str) -> PathBuf {
 
 /// `$HOME/x` back to `~/x`, for showing.
 pub fn tilde(p: &Path) -> String {
-    let home = home();
-    match p.strip_prefix(&home) {
+    tilde_with_home(p, &home())
+}
+
+/// Like [`tilde`], reusing an already resolved `home` directory.
+pub fn tilde_with_home(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
         Err(_) => p.display().to_string(),
@@ -109,20 +151,65 @@ pub fn files_index() -> PathBuf {
 /// A sibling binary: next to this one when it is there (a ~/.local/bin or
 /// target/ install), else by name on PATH.
 pub fn sibling(name: &str) -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            let p = exe.parent()?.join(name);
+    let now = Instant::now();
+    if let Ok(cache) = sibling_cache().read()
+        && let Some((path, at)) = cache.get(name)
+        && now.duration_since(*at) < PROGRAM_CACHE_TTL
+        && path.is_file()
+    {
+        return path.clone();
+    }
+    let resolved = exe_dir()
+        .and_then(|dir| {
+            let p = dir.join(name);
             p.exists().then_some(p)
         })
-        .unwrap_or_else(|| PathBuf::from(name))
+        .unwrap_or_else(|| PathBuf::from(name));
+    if resolved.is_absolute()
+        && let Ok(mut cache) = sibling_cache().write()
+    {
+        cache.insert(name.to_string(), (resolved.clone(), now));
+    }
+    resolved
 }
 
 /// A program of another app (yard, waybill): on PATH, else in ~/.local/bin,
 /// where the suite installs by hand.
 pub fn program(name: &str) -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    find_program(name, &path, &home())
+    if name.contains('/') {
+        return PathBuf::from(name);
+    }
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let home_env = std::env::var_os("HOME").unwrap_or_default();
+    let now = Instant::now();
+    if let Ok(cache) = program_cache().read()
+        && cache.path_env == path_env
+        && cache.home_env == home_env
+        && let Some((resolved, at)) = cache.entries.get(name)
+        && now.duration_since(*at) < PROGRAM_CACHE_TTL
+        && resolved.is_file()
+    {
+        return resolved.clone();
+    }
+    let home_dir = if home_env.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(&home_env)
+    };
+    let resolved = find_program(name, &path_env, &home_dir);
+    if resolved.is_absolute()
+        && let Ok(mut cache) = program_cache().write()
+    {
+        if cache.path_env != path_env || cache.home_env != home_env {
+            cache.entries.clear();
+            cache.path_env = path_env;
+            cache.home_env = home_env;
+        }
+        cache
+            .entries
+            .insert(name.to_string(), (resolved.clone(), now));
+    }
+    resolved
 }
 
 fn find_program(name: &str, path: &OsStr, home: &Path) -> PathBuf {

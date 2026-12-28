@@ -167,9 +167,26 @@ pub fn parse(input: &str, base: Mode) -> Query {
     let mut mode = base;
     let mut text = input.trim_start();
     if base == Mode::All {
-        if let Some((pfx, m)) = PREFIXES.iter().find(|(p, _)| text.starts_with(*p)) {
-            mode = *m;
-            text = text[pfx.len()..].trim_start();
+        let hit = match text.as_bytes().first().copied() {
+            Some(b'+') if text.starts_with("++") => Some((2, Mode::Capture)),
+            Some(b'+') => Some((1, Mode::Add)),
+            Some(b';') if text.starts_with(";+") => Some((2, Mode::Capture)),
+            Some(b';') => Some((1, Mode::Notes)),
+            Some(b'?') if text.starts_with("?+") => Some((2, Mode::MarkNote)),
+            Some(b'?') => Some((1, Mode::Transcripts)),
+            Some(b':') => Some((1, Mode::Clip)),
+            Some(b'/') => Some((1, Mode::Files)),
+            Some(b'.') => Some((1, Mode::Symbols)),
+            Some(b'$') => Some((1, Mode::Windows)),
+            Some(b'!') => Some((1, Mode::Notifs)),
+            Some(b'=') => Some((1, Mode::Calc)),
+            Some(b'>') => Some((1, Mode::Run)),
+            Some(b'#') => Some((1, Mode::Yard)),
+            _ => None,
+        };
+        if let Some((len, m)) = hit {
+            mode = m;
+            text = text[len..].trim_start();
         }
     } else if base == Mode::Notes
         && let Some(rest) = text.strip_prefix('+')

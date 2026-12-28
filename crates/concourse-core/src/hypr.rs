@@ -39,7 +39,7 @@ pub struct Bind {
 /// The binds worth a row: described, not mouse drags, not a key's release
 /// half, not in a submap. Each description once (the first keys).
 pub fn binds(raw: &[RawBind], lua: &BTreeMap<String, String>) -> Vec<Bind> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
     for b in raw {
         if !b.has_description
@@ -50,7 +50,7 @@ pub fn binds(raw: &[RawBind], lua: &BTreeMap<String, String>) -> Vec<Bind> {
         {
             continue;
         }
-        if !seen.insert(b.description.clone()) {
+        if !seen.insert(b.description.as_str()) {
             continue;
         }
         let (title, tags) = match b.description.split_once('·') {
