@@ -2483,6 +2483,19 @@ impl Board {
     }
 
     fn power<'a>(&self, d: &'a Data, cfg: &Config) -> power::Power<'a> {
+        let recording =
+            d.logbook
+                .as_ref()
+                .and_then(|lb| match (lb.meeting.is_some(), lb.screen.is_some()) {
+                    (true, true) => Some("meeting and screen recordings are live"),
+                    (true, false) => Some("a meeting recording is live"),
+                    (false, true) => Some("a screen recording is live"),
+                    (false, false) => None,
+                });
+        let lamproom_session = std::env::var_os("LAMPROOM_SESSION_ID")
+            .is_some_and(|v| !v.is_empty())
+            && std::path::Path::new("/usr/bin/lamproom-session").is_file();
+        let update_running = roundhouse_update_active();
         power::Power {
             layover: d.layover.unwrap_or_else(|| {
                 if cfg.lamps.layover && paths::have_program("layover") {
@@ -2492,6 +2505,9 @@ impl Board {
                 }
             }),
             running: &d.running,
+            recording,
+            update_running,
+            lamproom_session,
         }
     }
 
@@ -4398,7 +4414,7 @@ impl Board {
             Action::Launch { argv, terminal, .. } => act::launch(&cfg, &argv, terminal, None),
             Action::Terminal { line, dir } => act::terminal(&cfg, &line, dir.as_deref()),
             Action::Dispatch(expr) => act::dispatch(&expr),
-            Action::ExitSession => act::exit_session(),
+            Action::ExitSession { force } => act::exit_session(force),
             Action::Copy { text, paste: p } => {
                 paste = p;
                 act::copy(text.as_bytes(), None)
@@ -4737,6 +4753,53 @@ fn highlight_attrs(
         }
     }
     attrs
+}
+
+/// Returns `true` when Roundhouse has a live `rh updates run` transaction.
+fn roundhouse_update_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")));
+        let Some(path) = state.map(|s| s.join("roundhouse/update-run.json")) else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return false;
+        };
+        let live_state = matches!(
+            v.get("state").and_then(|s| s.as_str()),
+            Some("queued" | "running" | "waiting")
+        );
+        let pid = v.get("pid").and_then(|p| p.as_u64()).unwrap_or(0);
+        if !live_state || pid == 0 {
+            return false;
+        }
+        let pid_start = v.get("pid_start").and_then(|p| p.as_u64()).unwrap_or(0);
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, after)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        let Some(actual_start) = after
+            .split_whitespace()
+            .nth(19)
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        pid_start == 0 || actual_start == pid_start
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// What a first press is remembered by.

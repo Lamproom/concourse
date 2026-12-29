@@ -27,14 +27,42 @@ pub struct Power<'a> {
     pub layover: Layover,
     /// What Switchyard runs now ("det33 export on hoarfrost").
     pub running: &'a [String],
+    /// Active Logbook recording warning ("meeting recording in progress").
+    pub recording: Option<&'a str>,
+    /// True when Roundhouse has a live `rh updates run` transaction.
+    pub update_running: bool,
+    /// True when running inside a `lamproom-session` managed session.
+    pub lamproom_session: bool,
 }
 
 /// "det33 export is running", or nothing.
 pub fn busy(running: &[String]) -> Option<String> {
+    busy_with_blockers(running, None, false)
+}
+
+/// Combines active Switchyard jobs, an optional active Logbook recording, and
+/// an active Roundhouse package update transaction.
+pub fn busy_with_blockers(
+    running: &[String],
+    recording: Option<&str>,
+    update_running: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
     match running {
-        [] => None,
-        [one] => Some(format!("{one} is running")),
-        [one, rest @ ..] => Some(format!("{one} and {} more are running", rest.len())),
+        [] => {}
+        [one] => parts.push(format!("{one} is running")),
+        [one, rest @ ..] => parts.push(format!("{one} and {} more are running", rest.len())),
+    }
+    if let Some(r) = recording {
+        parts.push(r.to_owned());
+    }
+    if update_running {
+        parts.push("a package update is running".to_owned());
+    }
+    match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(parts.join(", and ")),
     }
 }
 
@@ -51,8 +79,54 @@ fn again(what: &str, busy_msg: Option<&str>, then: Action) -> Action {
 
 pub fn items(p: &Power) -> Vec<Item> {
     let mut v = Vec::with_capacity(8);
-    let busy_msg = busy(p.running);
+    let busy_msg = busy_with_blockers(p.running, p.recording, p.update_running);
     let busy_ref = busy_msg.as_deref();
+    // Pass --force only when the user explicitly confirmed shown blockers.
+    let force_override = busy_ref.is_some();
+    let reboot_action = if p.lamproom_session {
+        if force_override {
+            Action::spawn(&[
+                "/usr/bin/lamproom-session",
+                "stop",
+                "--action",
+                "reboot",
+                "--flush",
+                "--force",
+            ])
+        } else {
+            Action::spawn(&[
+                "/usr/bin/lamproom-session",
+                "stop",
+                "--action",
+                "reboot",
+                "--flush",
+            ])
+        }
+    } else {
+        Action::spawn(&["systemctl", "reboot"])
+    };
+    let shutdown_action = if p.lamproom_session {
+        if force_override {
+            Action::spawn(&[
+                "/usr/bin/lamproom-session",
+                "stop",
+                "--action",
+                "poweroff",
+                "--flush",
+                "--force",
+            ])
+        } else {
+            Action::spawn(&[
+                "/usr/bin/lamproom-session",
+                "stop",
+                "--action",
+                "poweroff",
+                "--flush",
+            ])
+        }
+    } else {
+        Action::spawn(&["systemctl", "poweroff"])
+    };
     // Only a running Layover answers logind; without it nothing would lock,
     // so Layover's own command does.
     let lock = if p.layover == Layover::Running {
@@ -138,7 +212,13 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Log out",
                 Key::Enter,
-                again("log out", busy_ref, Action::ExitSession),
+                again(
+                    "log out",
+                    busy_ref,
+                    Action::ExitSession {
+                        force: force_override,
+                    },
+                ),
             ),
     );
     v.push(
@@ -150,7 +230,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Reboot",
                 Key::Enter,
-                again("reboot", busy_ref, Action::spawn(&["systemctl", "reboot"])),
+                again("reboot", busy_ref, reboot_action),
             ),
     );
     v.push(
@@ -162,11 +242,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .act(
                 "Shut down",
                 Key::Enter,
-                again(
-                    "shut down",
-                    busy_ref,
-                    Action::spawn(&["systemctl", "poweroff"]),
-                ),
+                again("shut down", busy_ref, shutdown_action),
             ),
     );
     v
@@ -197,6 +273,9 @@ mod tests {
         let rows = items(&Power {
             layover: Layover::Running,
             running: &running,
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         });
         let reboot = rows.iter().find(|r| r.id == "power:reboot").unwrap();
         match &reboot.acts[0].action {
@@ -215,6 +294,9 @@ mod tests {
         let rows = items(&Power {
             layover: Layover::Away,
             running: &[],
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         });
         assert!(rows.iter().all(|r| r.id != "power:hold"));
     }
@@ -223,6 +305,9 @@ mod tests {
         let rows = items(&Power {
             layover,
             running: &[],
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         });
         let row = rows.iter().find(|r| r.id == id).unwrap();
         row.action_for(Key::Enter).unwrap().action.clone()
@@ -248,7 +333,7 @@ mod tests {
             Action::spawn(&["layover", "dark", "--delay", "600ms"])
         );
         match enter_of("power:logout", Layover::Away) {
-            Action::Again { then, .. } => assert_eq!(*then, Action::ExitSession),
+            Action::Again { then, .. } => assert_eq!(*then, Action::ExitSession { force: false }),
             a => panic!("log out does not ask twice: {a:?}"),
         }
     }
@@ -259,6 +344,9 @@ mod tests {
             screen(&Power {
                 layover,
                 running: &[],
+                recording: None,
+                update_running: false,
+                lamproom_session: false,
             })
             .into_iter()
             .map(|i| (i.id, i.section.map(std::borrow::Cow::into_owned)))
@@ -286,6 +374,9 @@ mod tests {
         let rows = screen(&Power {
             layover: Layover::Running,
             running: &[],
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         });
         let mut seen = vec![];
         for r in &rows {
@@ -303,6 +394,9 @@ mod tests {
         let rows = screen(&Power {
             layover: Layover::Running,
             running: &[],
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         });
         for (typed, id) in [
             ("l", "power:lock"),
@@ -324,5 +418,64 @@ mod tests {
         assert_eq!(s(&[]), None);
         assert_eq!(s(&["a"]).unwrap(), "a is running");
         assert_eq!(s(&["a", "b", "c"]).unwrap(), "a and 2 more are running");
+    }
+
+    #[test]
+    fn recording_warning_and_lamproom_session_routing() {
+        let clear = items(&Power {
+            layover: Layover::Running,
+            running: &[],
+            recording: None,
+            update_running: false,
+            lamproom_session: true,
+        });
+        let reboot_clear = clear.iter().find(|r| r.id == "power:reboot").unwrap();
+        match &reboot_clear.acts[0].action {
+            Action::Again { then, .. } => assert_eq!(
+                **then,
+                Action::spawn(&[
+                    "/usr/bin/lamproom-session",
+                    "stop",
+                    "--action",
+                    "reboot",
+                    "--flush",
+                ])
+            ),
+            a => panic!("{a:?}"),
+        }
+
+        let running = vec!["det33 export".to_string()];
+        let rows = items(&Power {
+            layover: Layover::Running,
+            running: &running,
+            recording: Some("a meeting recording is live"),
+            update_running: true,
+            lamproom_session: true,
+        });
+        let reboot = rows.iter().find(|r| r.id == "power:reboot").unwrap();
+        match &reboot.acts[0].action {
+            Action::Again { warn, then } => {
+                assert!(warn.contains("det33 export is running"));
+                assert!(warn.contains("a meeting recording is live"));
+                assert!(warn.contains("a package update is running"));
+                assert_eq!(
+                    **then,
+                    Action::spawn(&[
+                        "/usr/bin/lamproom-session",
+                        "stop",
+                        "--action",
+                        "reboot",
+                        "--flush",
+                        "--force",
+                    ])
+                );
+            }
+            a => panic!("{a:?}"),
+        }
+        let logout = rows.iter().find(|r| r.id == "power:logout").unwrap();
+        match &logout.acts[0].action {
+            Action::Again { then, .. } => assert_eq!(**then, Action::ExitSession { force: true }),
+            a => panic!("{a:?}"),
+        }
     }
 }

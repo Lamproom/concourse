@@ -510,6 +510,9 @@ fn main() {
         pool.extend(power::items(&Power {
             layover: Layover::Running,
             running: &running_names,
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         }));
         pool.extend(rows::windows(&clients, &ctx));
         let order = matcher::rank(&pool, "dep", |it| {
@@ -719,6 +722,9 @@ fn main() {
         pool.extend(power::items(&Power {
             layover: Layover::Running,
             running: &running_names,
+            recording: None,
+            update_running: false,
+            lamproom_session: false,
         }));
         pool.extend(rows::windows_flat(&clients, &ctx));
         let order = matcher::rank_top(&pool, "dep", 40, |it| {

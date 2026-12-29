@@ -125,7 +125,22 @@ pub fn dispatch(expr: &str) -> Result<(), String> {
 }
 
 /// Ends the compositor's session, and everything in it.
-pub fn exit_session() -> Result<(), String> {
+pub fn exit_session(force: bool) -> Result<(), String> {
+    if std::env::var_os("LAMPROOM_SESSION_ID").is_some_and(|v| !v.is_empty())
+        && Path::new("/usr/bin/lamproom-session").is_file()
+    {
+        let mut argv = vec![
+            "/usr/bin/lamproom-session".to_owned(),
+            "stop".to_owned(),
+            "--action".to_owned(),
+            "logout".to_owned(),
+            "--flush".to_owned(),
+        ];
+        if force {
+            argv.push("--force".to_owned());
+        }
+        return proc::detach(&argv, None).map_err(|e| format!("lamproom-session: {e}"));
+    }
     bar_anchor::wm::exit_session().map_err(|e| e.to_string())
 }
 
