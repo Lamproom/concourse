@@ -152,11 +152,13 @@ and the OOM killer sees each one alone.
 
 ## Clipboard history
 
-The daemon runs `wl-paste --watch` for text and for images. It skips what
+The daemon watches and serves the Wayland clipboard directly using
+`ext-data-control-v1` (with `zwlr-data-control-v1` fallback). It skips what
 password managers mark sensitive, keeps what looks like a token or a key
 for 10 minutes only, and keeps 200 entries (pinned ones never go). Enter
-on a clip pastes it into the window you came from (Ctrl+Shift+V in a
-terminal); Ctrl+Enter only copies.
+on a clip pastes it into the window you came from via
+`zwp-virtual-keyboard-v1` (Ctrl+Shift+V in a terminal; falls back to
+`wtype`, `ydotool`, or `dotool` when needed); Ctrl+Enter only copies.
 
 The waybar lamp says whether it is recording: dim while it is, amber
 while a screen share hides previews or you paused it, red when the watcher
@@ -192,7 +194,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-concourse-bin
 systemctl --user enable --now concourse.service
 ```
 
-    sudo pacman -S --needed gtk4 gtk4-layer-shell libpipewire clang wl-clipboard wtype fd
+    sudo pacman -S --needed gtk4 gtk4-layer-shell libpipewire clang
     git clone https://github.com/Lamproom/concourse.git ~/Sites/concourse
     cd ~/Sites/concourse && cargo build --release
     install -Dm755 target/release/concourse target/release/concourse-board -t ~/.local/bin/

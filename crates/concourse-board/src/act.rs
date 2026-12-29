@@ -1,14 +1,73 @@
 //! Doing what a row says: starting apps in their own scope, the terminal,
 //! the clipboard and pasting, Hyprland dispatches.
 
-use concourse_core::config::Config;
+use concourse_core::config::{Config, PasteBackend};
 use concourse_core::hypr::Client;
 use concourse_core::paths;
 use concourse_core::proc;
-use std::io::Write;
+use concourse_core::protocol::{self, Request, State};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+const INLINE_COPY_MAX: usize = 32 * 1024;
+const MAX_COPY_BYTES: usize = 32 * 1024 * 1024;
+static COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+enum DaemonErr {
+    ConnectFailed(String),
+    IoFailed(String),
+    Rejected(String),
+}
+
+impl DaemonErr {
+    fn can_fallback_paste(&self) -> bool {
+        match self {
+            DaemonErr::ConnectFailed(_) => true,
+            DaemonErr::Rejected(msg) => msg.starts_with("unavailable:"),
+            DaemonErr::IoFailed(_) => false,
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            DaemonErr::ConnectFailed(s) | DaemonErr::IoFailed(s) | DaemonErr::Rejected(s) => s,
+        }
+    }
+}
+
+fn daemon_request(req: &Request, wait: Duration) -> Result<State, DaemonErr> {
+    let mut s = UnixStream::connect(paths::daemon_socket())
+        .map_err(|e| DaemonErr::ConnectFailed(format!("daemon unavailable: {e}")))?;
+    let _ = s.set_write_timeout(Some(wait));
+    let _ = s.set_read_timeout(Some(wait));
+    let mut buf = serde_json::to_vec(req).map_err(|e| DaemonErr::ConnectFailed(e.to_string()))?;
+    buf.push(b'\n');
+    s.write_all(&buf)
+        .map_err(|e| DaemonErr::IoFailed(format!("daemon write failed: {e}")))?;
+    let mut line = String::new();
+    BufReader::new(s)
+        .read_line(&mut line)
+        .map_err(|e| DaemonErr::IoFailed(format!("daemon reply failed: {e}")))?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonErr::IoFailed(
+            "the daemon closed the connection".into(),
+        ));
+    }
+    if let Ok(state) = serde_json::from_str::<State>(trimmed) {
+        return Ok(state);
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(msg) = val.get("error").and_then(|v| v.as_str())
+    {
+        return Err(DaemonErr::Rejected(msg.to_string()));
+    }
+    Err(DaemonErr::IoFailed("invalid daemon reply".into()))
+}
 
 /// `argv` in its own systemd scope (when the config asks), so the app is
 /// not the box's child and the OOM killer sees it alone.
@@ -70,9 +129,67 @@ pub fn terminal(cfg: &Config, line: &str, dir: Option<&Path>) -> Result<(), Stri
     detach_scoped(cfg, argv, Some(&dir))
 }
 
-/// Puts `data` on the clipboard with wl-copy. wl-copy stays behind to serve
-/// it; this returns once it has the data.
+/// Puts `data` on the clipboard through the daemon's native Wayland data
+/// source, falling back to `wl-copy` if the daemon is unreachable or fails.
 pub fn copy(data: &[u8], mime: Option<&str>) -> Result<(), String> {
+    let daemon_res = if data.len() <= INLINE_COPY_MAX {
+        daemon_request(
+            &Request::Copy {
+                mime: mime.map(str::to_owned),
+                data_b64: protocol::encode_base64(data),
+            },
+            Duration::from_secs(2),
+        )
+        .map(|_| ())
+        .map_err(DaemonErr::into_string)
+    } else if data.len() <= MAX_COPY_BYTES {
+        copy_via_file(data, mime)
+    } else {
+        Err("clipboard copy exceeds 32 MiB limit".into())
+    };
+    match daemon_res {
+        Ok(()) => Ok(()),
+        Err(_) if paths::have_program("wl-copy") => copy_wl_copy(data, mime),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_via_file(data: &[u8], mime: Option<&str>) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = paths::runtime_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("copy temp dir: {e}"))?;
+    let seq = COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("copy-{}-{seq}.tmp", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("copy temp file: {e}"))?;
+    if let Err(e) = f.write_all(data) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("copy temp file: {e}"));
+    }
+    drop(f);
+    let res = daemon_request(
+        &Request::CopyFile {
+            mime: mime.map(str::to_owned),
+            path: tmp.display().to_string(),
+            unlink: true,
+        },
+        Duration::from_secs(3),
+    )
+    .map(|_| ())
+    .map_err(DaemonErr::into_string);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn copy_wl_copy(data: &[u8], mime: Option<&str>) -> Result<(), String> {
     let mut c = Command::new(paths::program("wl-copy"));
     if let Some(m) = mime {
         c.args(["--type", m]);
@@ -95,14 +212,35 @@ pub fn copy(data: &[u8], mime: Option<&str>) -> Result<(), String> {
 /// Presses the paste keys in the focused window: Ctrl+Shift+V in a
 /// terminal, Ctrl+V elsewhere.
 pub fn paste(cfg: &Config, class: &str) -> Result<(), String> {
-    if !paths::have_program("wtype") {
-        return Err("pasting needs wtype; it is on the clipboard".into());
-    }
     let term = cfg
         .launch
         .terminal_classes
         .iter()
         .any(|c| c.eq_ignore_ascii_case(class));
+    match cfg.launch.paste_backend {
+        PasteBackend::Builtin => paste_builtin(term).map_err(DaemonErr::into_string),
+        PasteBackend::Wtype => paste_wtype(term),
+        PasteBackend::Ydotool => paste_ydotool(term),
+        PasteBackend::Dotool => paste_dotool(term),
+        PasteBackend::Auto => match paste_builtin(term) {
+            Ok(()) => Ok(()),
+            Err(err) if !err.can_fallback_paste() => Err(err.into_string()),
+            Err(_) if paths::have_program("wtype") => paste_wtype(term),
+            Err(_) if paths::have_program("ydotool") => paste_ydotool(term),
+            Err(_) if paths::have_program("dotool") => paste_dotool(term),
+            Err(_) => Err("pasting is unavailable (no virtual keyboard, wtype, ydotool, or dotool); it is on the clipboard".into()),
+        },
+    }
+}
+
+fn paste_builtin(term: bool) -> Result<(), DaemonErr> {
+    daemon_request(&Request::Paste { terminal: term }, Duration::from_secs(3)).map(|_| ())
+}
+
+fn paste_wtype(term: bool) -> Result<(), String> {
+    if !paths::have_program("wtype") {
+        return Err("pasting needs wtype; it is on the clipboard".into());
+    }
     let mut argv: Vec<String> = vec![
         paths::program("wtype").display().to_string(),
         "-M".into(),
@@ -117,6 +255,50 @@ pub fn paste(cfg: &Config, class: &str) -> Result<(), String> {
     }
     argv.extend(["-m".into(), "ctrl".into()]);
     proc::detach(&argv, None).map_err(|e| format!("wtype: {e}"))
+}
+
+fn paste_ydotool(term: bool) -> Result<(), String> {
+    if !paths::have_program("ydotool") {
+        return Err("pasting needs ydotool; it is on the clipboard".into());
+    }
+    let mut argv: Vec<String> = vec![
+        paths::program("ydotool").display().to_string(),
+        "key".into(),
+        "29:1".into(),
+    ];
+    if term {
+        argv.push("42:1".into());
+    }
+    argv.extend(["47:1".into(), "47:0".into()]);
+    if term {
+        argv.push("42:0".into());
+    }
+    argv.push("29:0".into());
+    proc::detach(&argv, None).map_err(|e| format!("ydotool: {e}"))
+}
+
+fn paste_dotool(term: bool) -> Result<(), String> {
+    if !paths::have_program("dotool") {
+        return Err("pasting needs dotool; it is on the clipboard".into());
+    }
+    let mut child = Command::new(paths::program("dotool"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("dotool: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let cmd = if term {
+            b"key ctrl+shift+v\n".as_slice()
+        } else {
+            b"key ctrl+v\n".as_slice()
+        };
+        stdin.write_all(cmd).map_err(|e| format!("dotool: {e}"))?;
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// A Hyprland dispatch (a Lua expression).

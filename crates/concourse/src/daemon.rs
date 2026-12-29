@@ -1,28 +1,28 @@
 //! `concourse daemon`: the only part that always runs. It keeps
 //!
-//! - clipboard history: two `wl-paste --watch` children (text and images)
-//!   hand each copy to `concourse __store`;
+//! - clipboard history and selection ownership on a native Wayland
+//!   data-control thread (`ext_data_control_manager_v1` with
+//!   `zwlr_data_control_manager_v1` fallback);
 //! - the screen share watch, from PipeWire and Logbook, and from the
 //!   compositor for clients that copy the screen themselves;
-//! - the file index, rebuilt with `fd` when the box asks and every few
-//!   minutes;
+//! - the file index, rebuilt natively with `ignore` when the box asks and
+//!   every few minutes;
 //!
 //! and answers on `daemon.sock` (see `protocol`). One runs per runtime
 //! folder: a second exits with 75. When its binary is replaced it exits
 //! 0, and systemd (or the next `concourse bar`) starts the new one.
 
+use crate::clipboard::{self, ClipboardHandle};
 use bar_anchor::screencast::{self, WatchHandle, WatchUpdate};
 use concourse_core::clip::Store;
 use concourse_core::config::Config;
 use concourse_core::proc;
-use concourse_core::protocol::{Recording, Request, ScreenWatch, State};
+use concourse_core::protocol::{self, Recording, Request, ScreenWatch, State};
 use concourse_core::share::Shares;
 use concourse_core::{files, paths, time};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -210,7 +210,7 @@ impl Default for Inner {
     }
 }
 
-struct SharedState {
+pub(crate) struct SharedState {
     inner: Mutex<Inner>,
     wake: Condvar,
     /// Eventfd waking the socket `poll` loop when state changes.
@@ -231,7 +231,31 @@ impl Drop for SharedState {
     }
 }
 
-type Shared = Arc<SharedState>;
+pub(crate) type Shared = Arc<SharedState>;
+
+pub(crate) fn is_paused(d: &Shared) -> bool {
+    let now = time::now();
+    d.inner
+        .lock()
+        .unwrap()
+        .paused_until
+        .is_some_and(|t| t == 0.0 || t > now)
+}
+
+pub(crate) fn set_watcher(d: &Shared, problem: Option<String>) {
+    let changed = {
+        let mut i = d.inner.lock().unwrap();
+        if i.watcher == problem {
+            false
+        } else {
+            i.watcher = problem;
+            true
+        }
+    };
+    if changed {
+        publish(d);
+    }
+}
 
 fn state(i: &Inner, now: f64) -> State {
     let recording = if !i.record {
@@ -415,12 +439,8 @@ pub fn run() -> i32 {
         sock_wake,
         screen: Mutex::new(None),
     });
-    if cfg.clip.record {
-        for kind in ["text", "image"] {
-            let d = d.clone();
-            std::thread::spawn(move || watch_clipboard(d, kind));
-        }
-    }
+    sweep_stale_copy_tmp(&dir);
+    let clip = clipboard::spawn(d.clone(), cfg.clip.clone());
     {
         let d = d.clone();
         std::thread::spawn(move || watch_clip_dir(d));
@@ -452,13 +472,14 @@ pub fn run() -> i32 {
     }
     eprintln!("concourse {}: daemon up", concourse_core::VERSION);
     #[cfg(target_os = "linux")]
-    serve_loop(&d, listener, &index_tx);
+    serve_loop(&d, listener, &index_tx, &clip);
     #[cfg(not(target_os = "linux"))]
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let d = d.clone();
         let tx = index_tx.clone();
-        std::thread::spawn(move || serve(d, stream, tx));
+        let clip = clip.clone();
+        std::thread::spawn(move || serve(d, stream, tx, clip));
     }
     0
 }
@@ -469,14 +490,89 @@ enum ReqOutcome {
     Quit,
 }
 
-fn handle_request_line(d: &Shared, raw: &str, index: &Sender<u64>) -> (Arc<str>, ReqOutcome) {
+fn error_line(msg: &str) -> Arc<str> {
+    let mut s = serde_json::json!({ "error": msg }).to_string();
+    s.push('\n');
+    Arc::from(s)
+}
+
+fn is_safe_copy_tmp(path: &std::path::Path) -> bool {
+    if path.parent() != Some(paths::runtime_dir().as_path()) {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !(name.starts_with("copy-") && name.ends_with(".tmp")) {
+        return false;
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn sweep_stale_copy_tmp(runtime_dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_s) = name.to_str() else {
+            continue;
+        };
+        if (name_s.starts_with("copy-") || name_s.starts_with("owned-clip-"))
+            && name_s.ends_with(".tmp")
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn read_copy_file(path: &str, unlink: bool) -> Result<Vec<u8>, String> {
+    let p = std::path::Path::new(path);
+    let safe_unlink = unlink && is_safe_copy_tmp(p);
+    let cleanup = || {
+        if safe_unlink {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    let res = (|| -> Result<Vec<u8>, String> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let f = opts.open(p).map_err(|e| format!("copy file: {e}"))?;
+        let meta = f.metadata().map_err(|e| format!("copy file: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err("copy file is not a regular file".into());
+        }
+        if meta.len() > clipboard::MAX_BYTES as u64 {
+            return Err("clipboard copy exceeds 32 MiB limit".into());
+        }
+        let mut data = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+        f.take(clipboard::MAX_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("copy file: {e}"))?;
+        if data.len() > clipboard::MAX_BYTES {
+            return Err("clipboard copy exceeds 32 MiB limit".into());
+        }
+        Ok(data)
+    })();
+    cleanup();
+    res
+}
+
+fn handle_request_line(
+    d: &Shared,
+    raw: &str,
+    index: &Sender<u64>,
+    clip: &ClipboardHandle,
+) -> (Arc<str>, ReqOutcome) {
     let req: Request = match serde_json::from_str(raw.trim()) {
         Ok(r) => r,
-        Err(e) => {
-            let mut s = serde_json::json!({ "error": e.to_string() }).to_string();
-            s.push('\n');
-            return (Arc::from(s), ReqOutcome::Close);
-        }
+        Err(e) => return (error_line(&e.to_string()), ReqOutcome::Close),
     };
     let now = time::now();
     let mut changed_pause = false;
@@ -507,6 +603,38 @@ fn handle_request_line(d: &Shared, raw: &str, index: &Sender<u64>) -> (Arc<str>,
         }
         Request::Reindex { fresh } => {
             let _ = index.send(*fresh);
+            None
+        }
+        Request::Copy { mime, data_b64 } => {
+            let data = match protocol::decode_base64(data_b64) {
+                Ok(b) => b,
+                Err(e) => return (error_line(&e), ReqOutcome::Close),
+            };
+            if data.len() > clipboard::MAX_BYTES {
+                return (
+                    error_line("clipboard copy exceeds 32 MiB limit"),
+                    ReqOutcome::Close,
+                );
+            }
+            if let Err(e) = clip.copy(data, mime.clone()) {
+                return (error_line(&e), ReqOutcome::Close);
+            }
+            None
+        }
+        Request::CopyFile { mime, path, unlink } => {
+            let data = match read_copy_file(path, *unlink) {
+                Ok(b) => b,
+                Err(e) => return (error_line(&e), ReqOutcome::Close),
+            };
+            if let Err(e) = clip.copy(data, mime.clone()) {
+                return (error_line(&e), ReqOutcome::Close);
+            }
+            None
+        }
+        Request::Paste { terminal } => {
+            if let Err(e) = crate::paste::paste_chord(*terminal) {
+                return (error_line(&e), ReqOutcome::Close);
+            }
             None
         }
     };
@@ -584,9 +712,25 @@ fn queue_subscriber_update(c: &mut ClientConn, latest_line: &Arc<str>, latest_ge
 }
 
 #[cfg(target_os = "linux")]
-fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>) {
-    use std::io::Read;
+fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>, clip: &ClipboardHandle) {
     use std::os::fd::AsRawFd;
+
+    let (work_tx, work_rx) = mpsc::sync_channel::<(UnixStream, String)>(16);
+    {
+        let d = d.clone();
+        let index = index.clone();
+        let clip = clip.clone();
+        let _ = std::thread::Builder::new()
+            .name("concourse-clip-ipc".into())
+            .spawn(move || {
+                for (mut stream, raw) in work_rx {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+                    let (reply, _) = handle_request_line(&d, &raw, &index, &clip);
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+    }
 
     let _ = listener.set_nonblocking(true);
     let listener_fd = listener.as_raw_fd();
@@ -755,7 +899,29 @@ fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>) {
                             .position(|&b| b == b'\n')
                             .unwrap_or(clients[idx].read_buf.len());
                         let raw = String::from_utf8_lossy(&clients[idx].read_buf[..line_end]);
-                        let (reply, outcome) = handle_request_line(d, &raw, index);
+                        let is_slow = matches!(
+                            serde_json::from_str::<Request>(raw.trim()),
+                            Ok(Request::Copy { .. }
+                                | Request::CopyFile { .. }
+                                | Request::Paste { .. })
+                        );
+                        if is_slow {
+                            let raw_owned = raw.into_owned();
+                            let client = clients.swap_remove(idx);
+                            if let Err(
+                                mpsc::TrySendError::Full((mut stream, _))
+                                | mpsc::TrySendError::Disconnected((mut stream, _)),
+                            ) = work_tx.try_send((client.stream, raw_owned))
+                            {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = stream.write_all(
+                                    error_line("unavailable: clipboard worker busy").as_bytes(),
+                                );
+                            }
+                            continue;
+                        }
+                        let (reply, outcome) = handle_request_line(d, &raw, index, clip);
                         let c = &mut clients[idx];
                         c.read_buf.clear();
                         match outcome {
@@ -834,13 +1000,13 @@ fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serve(d: Shared, stream: UnixStream, index: Sender<u64>) {
+fn serve(d: Shared, stream: UnixStream, index: Sender<u64>, clip: ClipboardHandle) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
-    let (reply, outcome) = handle_request_line(&d, &line, &index);
+    let (reply, outcome) = handle_request_line(&d, &line, &index, &clip);
     let mut s = &stream;
     if s.write_all(reply.as_bytes()).is_err() {
         return;
@@ -934,48 +1100,6 @@ fn ensure_wayland_display() {
             // SAFETY: set before any thread starts.
             unsafe { std::env::set_var("WAYLAND_DISPLAY", s) };
         }
-    }
-}
-
-/// Keeps one `wl-paste --type KIND --watch concourse __store` running.
-fn watch_clipboard(d: Shared, kind: &'static str) {
-    let me = std::env::current_exe().unwrap_or_else(|_| "concourse".into());
-    let mut backoff = 1;
-    loop {
-        let start = std::time::Instant::now();
-        let mut c = Command::new(paths::program("wl-paste"));
-        c.args(["--type", kind, "--watch"])
-            .arg(&me)
-            .arg("__store")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null());
-        // Die with the daemon.
-        unsafe {
-            c.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                Ok(())
-            });
-        }
-        let why = match c.spawn() {
-            Ok(mut child) => {
-                if d.inner.lock().unwrap().watcher.take().is_some() {
-                    publish(&d);
-                }
-                match child.wait() {
-                    Ok(s) => format!("wl-paste ({kind}) exited ({s})"),
-                    Err(e) => format!("wl-paste ({kind}): {e}"),
-                }
-            }
-            Err(e) => format!("wl-paste: {e}"),
-        };
-        eprintln!("concourse: {why}");
-        d.inner.lock().unwrap().watcher = Some(why);
-        publish(&d);
-        if start.elapsed() > Duration::from_secs(60) {
-            backoff = 1;
-        }
-        std::thread::sleep(Duration::from_secs(backoff));
-        backoff = (backoff * 2).min(30);
     }
 }
 
@@ -1132,6 +1256,11 @@ fn watch_compositor_screencast(d: Shared) {
 }
 
 fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
+    #[cfg(unix)]
+    // SAFETY: lowering only the indexer thread's nice priority matches old `fd` behavior.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+    }
     while let Ok(fresh) = rx.recv() {
         let now = time::now();
         let idx_path = paths::files_index();
@@ -1177,62 +1306,119 @@ fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
 }
 
 fn build_index(cfg: &Config) -> Result<(usize, bool), String> {
-    struct ChildGuard(Option<std::process::Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
-
-    let mut args = files::fd_args(&cfg.files);
-    args.insert(0, "1".into());
-    args.insert(0, "--threads".into());
-    let mut c = Command::new(paths::program("fd"));
-    c.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    unsafe {
-        c.pre_exec(|| {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 15);
-            Ok(())
-        });
-    }
-    let mut child = c.spawn().map_err(|e| format!("fd: {e}"))?;
-    let out = child.stdout.take().unwrap();
-    let mut guard = ChildGuard(Some(child));
-    let mut reader = BufReader::with_capacity(64 * 1024, out);
-    let mut raw = Vec::with_capacity(256);
-    let res = files::write_index_if_changed_stream(&paths::files_index(), |buf| {
-        loop {
-            raw.clear();
-            if reader.read_until(b'\n', &mut raw)? == 0 {
-                if let Some(mut child) = guard.0.take() {
-                    let st = child.wait()?;
-                    if !st.success() {
-                        return Err(std::io::Error::other(format!("fd exited ({st})")));
-                    }
-                }
-                return Ok(false);
-            }
-            if let Ok(s) = std::str::from_utf8(&raw) {
-                buf.clear();
-                buf.push_str(s);
-                return Ok(true);
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    if let Some(mut child) = guard.0.take() {
-        let _ = child.wait();
-    }
-    Ok(res)
+    build_index_to(&cfg.files, &paths::files_index())
 }
 
-fn refresh_clips(d: &Shared, store: &Store) {
+#[cfg(target_os = "linux")]
+fn build_index_to(
+    cfg: &concourse_core::config::Files,
+    out: &std::path::Path,
+) -> Result<(usize, bool), String> {
+    use ignore::WalkBuilder;
+    use ignore::overrides::OverrideBuilder;
+
+    let cwd = std::env::current_dir().ok();
+    let mut roots: Vec<std::path::PathBuf> = Vec::with_capacity(cfg.roots.len());
+    for raw in &cfg.roots {
+        let mut root = paths::expand(raw);
+        if root.is_relative()
+            && let Some(base) = &cwd
+        {
+            root = base.join(root);
+        }
+        if root.exists() {
+            roots.push(root);
+        }
+    }
+    if roots.is_empty() {
+        return Err("no configured file roots exist".into());
+    }
+
+    // Use `build_parallel()` with 1 thread rather than serial `build()`:
+    // serial `ignore::Walk` calls `skip_current_dir()` on hidden/ignored dirs
+    // on another device under `same_file_system(true)`, which drops the rest
+    // of the parent directory.
+    let entries: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+    for root in roots {
+        let mut ob = OverrideBuilder::new(&root);
+        for pat in &cfg.exclude {
+            if !pat.is_empty() {
+                ob.add(&format!("!{pat}")).map_err(|e| e.to_string())?;
+            }
+        }
+        let overrides = ob.build().map_err(|e| e.to_string())?;
+        let mut wb = WalkBuilder::new(&root);
+        wb.hidden(true)
+            .ignore(true)
+            .git_ignore(true)
+            .git_global(true)
+            .git_exclude(true)
+            .parents(true)
+            .require_git(false)
+            .same_file_system(cfg.one_file_system)
+            .follow_links(false)
+            .threads(1)
+            .overrides(overrides);
+        let entries_ref = &entries;
+        wb.build_parallel().run(|| {
+            Box::new(move |result| {
+                let Ok(entry) = result else {
+                    return ignore::WalkState::Continue;
+                };
+                if entry.depth() == 0 {
+                    return ignore::WalkState::Continue;
+                }
+                let Some(ft) = entry.file_type() else {
+                    return ignore::WalkState::Continue;
+                };
+                let is_dir = ft.is_dir();
+                if !(ft.is_file() || is_dir) {
+                    return ignore::WalkState::Continue;
+                }
+                let Some(path_str) = entry.path().to_str() else {
+                    return ignore::WalkState::Continue;
+                };
+                if path_str.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t')) {
+                    return ignore::WalkState::Continue;
+                }
+                let mut s = path_str.to_string();
+                if is_dir && !s.ends_with('/') {
+                    s.push('/');
+                }
+                let mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs());
+                entries_ref.lock().unwrap().push((s, mtime));
+                ignore::WalkState::Continue
+            })
+        });
+    }
+    let mut entries = entries.into_inner().unwrap();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut iter = entries.into_iter();
+    files::write_index_entries_if_changed(out, |buf| match iter.next() {
+        Some((path, mtime)) => {
+            buf.clear();
+            buf.push_str(&path);
+            Ok(Some(mtime))
+        }
+        None => Ok(None),
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_index_to(
+    _cfg: &concourse_core::config::Files,
+    _out: &std::path::Path,
+) -> Result<(usize, bool), String> {
+    Err("native file indexer is only supported on Linux".into())
+}
+
+pub(crate) fn refresh_clips(d: &Shared, store: &Store) {
     let now = time::now();
     let (clips, next_expiry) = store.summary(now);
     {
@@ -1700,5 +1886,81 @@ mod tests {
         // Grace ends at 100 + 2.0 = 102.0; stop at 99.5 ends at 101.5.
         i.shares.feed("screencast>>0,0", 99.5);
         assert_eq!(next_deadline(&i, 100.0), Some(101.5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_index_matches_hidden_gitignore_exclude_and_symlink_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "cc-indexer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("sub/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/top")).unwrap();
+        std::fs::create_dir_all(root.join("go/pkg/mod")).unwrap();
+        std::fs::create_dir_all(root.join("go/src/app")).unwrap();
+        std::fs::create_dir_all(root.join(".hidden")).unwrap();
+
+        std::fs::write(root.join("keep.txt"), "ok").unwrap();
+        std::fs::write(root.join("sub/nested.txt"), "ok").unwrap();
+        std::fs::write(root.join("sub/node_modules/pkg/skip.js"), "x").unwrap();
+        std::fs::write(root.join("node_modules/top/skip.js"), "x").unwrap();
+        std::fs::write(root.join("go/pkg/mod/skip.go"), "x").unwrap();
+        std::fs::write(root.join("go/src/app/main.go"), "ok").unwrap();
+        std::fs::write(root.join(".secret"), "no").unwrap();
+        std::fs::write(root.join(".hidden/inside.txt"), "no").unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(root.join("ignored.log"), "no").unwrap();
+        std::os::unix::fs::symlink(root.join("keep.txt"), root.join("link.txt")).unwrap();
+
+        let cfg = concourse_core::config::Files {
+            roots: vec![root.display().to_string()],
+            exclude: vec!["node_modules".into(), "go/pkg".into()],
+            fresh: 60,
+            every: 60,
+            one_file_system: true,
+        };
+        let out = base.join("files.idx");
+        let (count, changed) = build_index_to(&cfg, &out).unwrap();
+        assert!(changed);
+        assert_eq!(build_index_to(&cfg, &out).unwrap(), (count, false));
+
+        let raw = std::fs::read_to_string(&out).unwrap();
+        let rels: Vec<String> = raw
+            .lines()
+            .map(|l| {
+                let p = l.split_once('\t').unwrap().1;
+                p.strip_prefix(&format!("{}/", root.display()))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(rels.contains(&"keep.txt".to_string()), "{rels:?}");
+        assert!(rels.contains(&"sub/".to_string()), "{rels:?}");
+        assert!(rels.contains(&"sub/nested.txt".to_string()), "{rels:?}");
+        assert!(rels.contains(&"go/".to_string()), "{rels:?}");
+        assert!(rels.contains(&"go/src/".to_string()), "{rels:?}");
+        assert!(rels.contains(&"go/src/app/".to_string()), "{rels:?}");
+        assert!(rels.contains(&"go/src/app/main.go".to_string()), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("node_modules")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.starts_with("go/pkg")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains(".secret")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains(".hidden")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("ignored.log")), "{rels:?}");
+        assert!(!rels.iter().any(|r| r.contains("link.txt")), "{rels:?}");
+        assert!(!rels.iter().any(String::is_empty), "{rels:?}");
+        // Missing roots must fail instead of overwriting the index with an empty one.
+        let missing_cfg = concourse_core::config::Files {
+            roots: vec![base.join("does-not-exist").display().to_string()],
+            exclude: vec![],
+            fresh: 60,
+            every: 60,
+            one_file_system: true,
+        };
+        assert!(build_index_to(&missing_cfg, &out).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

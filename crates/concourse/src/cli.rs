@@ -269,17 +269,65 @@ pub fn doctor() -> i32 {
             bad += 1;
         }
     };
-    let (_, cfg_err) = concourse_core::config::Config::load();
+    let (cfg, cfg_err) = concourse_core::config::Config::load();
     check(
         cfg_err.is_none(),
         "config",
         cfg_err.as_deref().unwrap_or(""),
     );
+    check(true, "file indexer (native ignore)", "");
+    let vkbd_ok = crate::paste::has_virtual_keyboard().unwrap_or(false);
+    let fallback_paste = ["wtype", "ydotool", "dotool"]
+        .into_iter()
+        .find(|p| paths::have_program(p));
+    match cfg.launch.paste_backend {
+        concourse_core::config::PasteBackend::Auto => {
+            if vkbd_ok {
+                check(true, "paste (native zwp-virtual-keyboard-v1)", "");
+            } else if let Some(fb) = fallback_paste {
+                check(true, &format!("paste (fallback {fb})"), "");
+            } else if !cfg.clip.paste {
+                println!(
+                    "info  paste: disabled in config (no virtual keyboard or fallback installed)"
+                );
+            } else {
+                check(
+                    false,
+                    "paste",
+                    "compositor lacks zwp-virtual-keyboard-v1 and no wtype, ydotool, or dotool found",
+                );
+            }
+        }
+        concourse_core::config::PasteBackend::Builtin => {
+            check(
+                vkbd_ok,
+                "paste (native zwp-virtual-keyboard-v1)",
+                "compositor lacks zwp-virtual-keyboard-v1",
+            );
+        }
+        concourse_core::config::PasteBackend::Wtype => {
+            check(
+                paths::have_program("wtype"),
+                "paste (wtype)",
+                "install wtype or set launch.paste_backend = \"auto\"",
+            );
+        }
+        concourse_core::config::PasteBackend::Ydotool => {
+            check(
+                paths::have_program("ydotool"),
+                "paste (ydotool)",
+                "install ydotool or set launch.paste_backend = \"auto\"",
+            );
+        }
+        concourse_core::config::PasteBackend::Dotool => {
+            check(
+                paths::have_program("dotool"),
+                "paste (dotool)",
+                "install dotool or set launch.paste_backend = \"auto\"",
+            );
+        }
+    }
     for (p, why) in [
-        ("wl-paste", "clipboard history needs wl-clipboard"),
-        ("wl-copy", "pasting from history needs wl-clipboard"),
-        ("fd", "file search needs fd"),
-        ("wtype", "pasting into the window you came from needs wtype"),
         (
             "systemd-run",
             "apps start in their own scope with systemd-run",
@@ -310,11 +358,15 @@ pub fn doctor() -> i32 {
     .iter()
     .any(|p| std::path::Path::new(p).exists() || std::path::Path::new(&format!("{p}.0")).exists());
     check(lib, "gtk4-layer-shell", "sudo pacman -S gtk4-layer-shell");
+    let clip_label = match crate::clipboard::probe_data_control() {
+        Ok(Some(proto)) => format!("daemon and clipboard watcher (native {proto})"),
+        _ => "daemon and clipboard watcher (native Wayland)".into(),
+    };
     match daemon::request(&Request::State, false) {
         Ok(s) => {
             check(
                 s.recording != Recording::Broken,
-                "daemon and clipboard watcher",
+                &clip_label,
                 s.problem.as_deref().unwrap_or("not recording"),
             );
             let blind = s.screen.problem();

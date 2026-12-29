@@ -17,10 +17,13 @@ scope = true
 terminal = ["kitty"]
 # Window classes that paste with Ctrl+Shift+V instead of Ctrl+V.
 terminal_classes = ["kitty", "float-term", "foot", "Alacritty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty"]
+# How paste chords are sent: "auto" (native virtual keyboard, falling back to
+# wtype, ydotool, or dotool), "builtin", "wtype", "ydotool", or "dotool".
+paste_backend = "auto"
 
 [files]
-# Folders to index, and fd --exclude globs to leave out below them. Hidden
-# files and what .gitignore lists are left out too.
+# Folders to index, and glob patterns to leave out below them (matching
+# fd --exclude semantics). Hidden files and what .gitignore lists are left out too.
 roots = ["~"]
 exclude = ["go/pkg", "Android/Sdk", "Rime/backups", "node_modules", "target", ".godot", "__pycache__", ".venv", "venv"]
 # Rebuild when file search opens and the index is older than this (seconds).

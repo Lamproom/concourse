@@ -17,9 +17,11 @@ the clipboard daemon and the waybar lamp.
   paths (`art.rs`), the lamps' JSON
   (`lamps.rs`), the share verdict (`share.rs`), the socket protocol and the
   bar line. No UI. `proc.rs` is the one place that starts processes.
-- `concourse`: the CLI, the daemon (`daemon.rs`: wl-paste watchers, the
-  screen share watch, the fd indexer) and the waybar module. `__store` is
-  what wl-paste runs for each copy.
+- `concourse`: the CLI, the daemon (`daemon.rs`: native Wayland clipboard
+  watcher and selection owner in `clipboard.rs`, the screen share watch, the
+  native `ignore` file indexer, and `zwp-virtual-keyboard-v1` paste chords in
+  `paste.rs`) and the waybar module. `__store` remains for backwards
+  compatibility.
 - `concourse-board`: the GTK4 box. `sources.rs` reads each source on a
   thread; `board.rs` draws rows and handles keys; `tiles.rs` draws the tile
   view; `act.rs` runs actions.

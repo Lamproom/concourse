@@ -80,7 +80,7 @@ fn paused() -> bool {
 }
 
 /// The class of the focused window: where the copy most likely came from.
-fn active_class() -> String {
+pub(crate) fn active_class() -> String {
     bar_anchor::active_window()
         .ok()
         .flatten()

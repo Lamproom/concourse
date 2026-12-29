@@ -31,6 +31,20 @@ pub struct Board {
     pub max_rows: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PasteBackend {
+    /// Try the daemon's native zwp-virtual-keyboard-v1 chord, falling back to
+    /// wtype, ydotool, or dotool if unavailable.
+    #[default]
+    Auto,
+    /// Only the daemon's native zwp-virtual-keyboard-v1 chord.
+    Builtin,
+    Wtype,
+    Ydotool,
+    Dotool,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Launch {
@@ -40,6 +54,9 @@ pub struct Launch {
     pub terminal: Vec<String>,
     /// Window classes that paste with Ctrl+Shift+V.
     pub terminal_classes: Vec<String>,
+    /// How paste chords are sent into the previously focused window.
+    #[serde(default)]
+    pub paste_backend: PasteBackend,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -47,7 +64,8 @@ pub struct Launch {
 pub struct Files {
     /// Folders to index (`~` works).
     pub roots: Vec<String>,
-    /// Paths to leave out: fd --exclude globs, matched anywhere below a root.
+    /// Paths to leave out: glob patterns matched below each root (matching
+    /// fd --exclude semantics).
     pub exclude: Vec<String>,
     /// Rebuild the index when file search opens and it is older than this
     /// many seconds.
@@ -170,6 +188,7 @@ impl Default for Launch {
             ]
             .map(String::from)
             .to_vec(),
+            paste_backend: PasteBackend::Auto,
         }
     }
 }
@@ -319,6 +338,22 @@ mod tests {
         assert_eq!(Config::default().board.width, 1120.0);
         let c = Config::parse("[board]\nscrim = false\n").unwrap();
         assert!(!c.board.scrim);
+    }
+
+    #[test]
+    fn paste_backend_parses_all_variants_and_rejects_unknown() {
+        assert_eq!(Config::default().launch.paste_backend, PasteBackend::Auto);
+        for (raw, expected) in [
+            ("auto", PasteBackend::Auto),
+            ("builtin", PasteBackend::Builtin),
+            ("wtype", PasteBackend::Wtype),
+            ("ydotool", PasteBackend::Ydotool),
+            ("dotool", PasteBackend::Dotool),
+        ] {
+            let c = Config::parse(&format!("[launch]\npaste_backend = \"{raw}\"\n")).unwrap();
+            assert_eq!(c.launch.paste_backend, expected);
+        }
+        assert!(Config::parse("[launch]\npaste_backend = \"xdotool\"\n").is_err());
     }
 
     #[test]

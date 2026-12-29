@@ -3,8 +3,10 @@
 
 mod board;
 mod cli;
+mod clipboard;
 mod daemon;
 mod lamp;
+mod paste;
 mod store;
 
 const HELP: &str = "concourse: one box for apps, binds, tasks, files, windows and the clipboard

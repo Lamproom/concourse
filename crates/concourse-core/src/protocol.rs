@@ -27,8 +27,122 @@ pub enum Request {
     Reindex {
         fresh: u64,
     },
+    /// Put inline bytes (base64-encoded) on the Wayland clipboard.
+    Copy {
+        #[serde(default)]
+        mime: Option<String>,
+        data_b64: String,
+    },
+    /// Put a file's bytes on the Wayland clipboard (used for large payloads).
+    CopyFile {
+        #[serde(default)]
+        mime: Option<String>,
+        path: String,
+        #[serde(default)]
+        unlink: bool,
+    },
+    /// Send a paste key chord via the compositor's virtual keyboard protocol.
+    Paste {
+        #[serde(default)]
+        terminal: bool,
+    },
     /// Leave: the binary was replaced, or `concourse restart`.
     Quit,
+}
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes bytes as standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(B64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some(u32::from(b - b'A')),
+        b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+        b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decodes standard RFC 4648 base64 with strict alphabet, length, and padding checks.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length".into());
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3 - pad);
+    let last_idx = bytes.len() / 4 - 1;
+    for (ci, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = ci == last_idx;
+        let v0 = b64_val(chunk[0]).ok_or_else(|| "invalid base64 character".to_string())?;
+        let v1 = b64_val(chunk[1]).ok_or_else(|| "invalid base64 character".to_string())?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (v1 & 0x0f) != 0 {
+                    return Err("invalid base64 padding bits".into());
+                }
+                let n = (v0 << 18) | (v1 << 12);
+                out.push((n >> 16) as u8);
+            }
+            (c2, b'=') if is_last => {
+                let v2 = b64_val(c2).ok_or_else(|| "invalid base64 character".to_string())?;
+                if (v2 & 0x03) != 0 {
+                    return Err("invalid base64 padding bits".into());
+                }
+                let n = (v0 << 18) | (v1 << 12) | (v2 << 6);
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+            }
+            (c2, c3) => {
+                if c2 == b'=' || c3 == b'=' {
+                    return Err("unexpected base64 padding".into());
+                }
+                let v2 = b64_val(c2).ok_or_else(|| "invalid base64 character".to_string())?;
+                let v3 = b64_val(c3).ok_or_else(|| "invalid base64 character".to_string())?;
+                let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -41,7 +155,7 @@ pub enum Recording {
     Paused,
     /// Off in the config.
     Off,
-    /// The watcher (wl-paste) is not running.
+    /// The clipboard watcher is not running.
     Broken,
 }
 
@@ -159,5 +273,67 @@ mod tests {
         );
         let tp: Request = serde_json::from_str(r#"{"cmd":"toggle-pause","secs":1800}"#).unwrap();
         assert_eq!(tp, Request::TogglePause { secs: 1800 });
+        let p_def: Request = serde_json::from_str(r#"{"cmd":"paste"}"#).unwrap();
+        assert_eq!(p_def, Request::Paste { terminal: false });
+        let p_term: Request = serde_json::from_str(r#"{"cmd":"paste","terminal":true}"#).unwrap();
+        assert_eq!(p_term, Request::Paste { terminal: true });
+        assert_eq!(
+            serde_json::to_string(&p_term).unwrap(),
+            r#"{"cmd":"paste","terminal":true}"#
+        );
+        let c_plain: Request = serde_json::from_str(r#"{"cmd":"copy","data_b64":"aGk="}"#).unwrap();
+        assert_eq!(
+            c_plain,
+            Request::Copy {
+                mime: None,
+                data_b64: "aGk=".into()
+            }
+        );
+        let c_mime: Request =
+            serde_json::from_str(r#"{"cmd":"copy","mime":"image/png","data_b64":"AQID"}"#).unwrap();
+        assert_eq!(
+            c_mime,
+            Request::Copy {
+                mime: Some("image/png".into()),
+                data_b64: "AQID".into()
+            }
+        );
+        let cf: Request =
+            serde_json::from_str(r#"{"cmd":"copy-file","path":"/tmp/x.tmp","unlink":true}"#)
+                .unwrap();
+        assert_eq!(
+            cf,
+            Request::CopyFile {
+                mime: None,
+                path: "/tmp/x.tmp".into(),
+                unlink: true
+            }
+        );
+    }
+
+    #[test]
+    fn base64_round_trips_and_rejects_invalid() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(decode_base64("").unwrap(), b"");
+        for sample in [
+            b"a".as_slice(),
+            b"ab",
+            b"abc",
+            b"abcd",
+            b"hello world",
+            &(0u8..=255u8).collect::<Vec<_>>(),
+        ] {
+            let enc = encode_base64(sample);
+            assert_eq!(decode_base64(&enc).unwrap(), sample);
+        }
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("ab$d").is_err());
+        assert!(decode_base64("ab==").is_err());
+        assert!(decode_base64("AA==AAAA").is_err());
+        assert!(decode_base64("a===").is_err());
+        assert!(decode_base64("AB==").is_err());
+        assert!(decode_base64("AAB=").is_err());
     }
 }
