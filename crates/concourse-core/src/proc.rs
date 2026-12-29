@@ -180,6 +180,12 @@ fn reap_later(mut child: Child) {
 /// Runs `argv` and returns its stdout, or an error with its stderr. Gives
 /// up after `limit`.
 pub fn output(argv: &[&str], limit: Duration) -> Result<String, String> {
+    output_split(argv, limit).map(|(o, _)| o)
+}
+
+/// Runs `argv` and returns `(stdout, stderr)` on exit 0, or an error message
+/// on non-zero exit or timeout.
+pub fn output_split(argv: &[&str], limit: Duration) -> Result<(String, String), String> {
     let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
     let mut child = command(prog)
         .args(rest)
@@ -245,7 +251,7 @@ fn output_linux_poll(
     prog: &str,
     child: &mut Child,
     limit: Duration,
-) -> Option<Result<String, String>> {
+) -> Option<Result<(String, String), String>> {
     use std::os::fd::AsRawFd;
     let pidfd = pidfd_open(child.id())?;
     let out_pipe = child.stdout.take()?;
@@ -372,18 +378,27 @@ fn output_linux_poll(
             )));
         }
     };
+    let out_s = String::from_utf8(out_buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let err_s = String::from_utf8(err_buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     if status.success() {
-        Some(Ok(String::from_utf8(out_buf).unwrap_or_else(|e| {
-            String::from_utf8_lossy(e.as_bytes()).into_owned()
-        })))
+        Some(Ok((out_s, err_s)))
     } else {
-        let e = String::from_utf8(err_buf)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        Some(Err(e.trim().to_string()))
+        let msg = if err_s.trim().is_empty() {
+            out_s.trim()
+        } else {
+            err_s.trim()
+        };
+        Some(Err(msg.to_string()))
     }
 }
 
-fn output_threaded(prog: &str, mut child: Child, limit: Duration) -> Result<String, String> {
+fn output_threaded(
+    prog: &str,
+    mut child: Child,
+    limit: Duration,
+) -> Result<(String, String), String> {
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -401,9 +416,14 @@ fn output_threaded(prog: &str, mut child: Child, limit: Duration) -> Result<Stri
             let s = reader.join().unwrap_or_default();
             let e = err_reader.join().unwrap_or_default();
             if status.success() {
-                Ok(s)
+                Ok((s, e))
             } else {
-                Err(e.trim().to_string())
+                let msg = if e.trim().is_empty() {
+                    s.trim()
+                } else {
+                    e.trim()
+                };
+                Err(msg.to_string())
             }
         }
         Ok(None) => Err(format!("{prog} took longer than {} s", limit.as_secs())),
@@ -464,5 +484,16 @@ mod tests {
             "flood took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn output_split_separates_stdout_and_stderr() {
+        let (out, err) = output_split(
+            &["sh", "-c", "printf out-data; printf err-warn >&2"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out, "out-data");
+        assert_eq!(err, "err-warn");
     }
 }

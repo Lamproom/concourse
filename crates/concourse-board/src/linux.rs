@@ -26,6 +26,7 @@ pub fn main() -> glib::ExitCode {
             .cloned()
     };
     let shoot = flag("--shoot").map(std::path::PathBuf::from);
+    let open_with = flag("--open-with").map(std::path::PathBuf::from);
     let mode = flag("--mode")
         .and_then(|m| concourse_core::query::Mode::from_word(&m))
         .unwrap_or_default();
@@ -71,7 +72,7 @@ pub fn main() -> glib::ExitCode {
             Msg::OtherDrawerOpened
         });
         if let Some(out) = shoot.clone() {
-            board.shoot(out, mode, &query);
+            board.shoot(out, mode, &query, open_with.clone());
         }
         boot::on_terminate({
             let (drawer, app, saver) = (board.drawer().clone(), app.clone(), board.history_saver());

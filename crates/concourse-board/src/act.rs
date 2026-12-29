@@ -89,6 +89,11 @@ pub fn launch(
 }
 
 fn detach_scoped(cfg: &Config, mut argv: Vec<String>, dir: Option<&Path>) -> Result<(), String> {
+    if let Some(d) = dir
+        && !d.is_dir()
+    {
+        return Err(format!("{}: folder does not exist", d.display()));
+    }
     // systemd-run only looks on PATH, and nobody sees it fail.
     if let Some(prog) = argv.first_mut() {
         *prog = paths::program(prog).display().to_string();
@@ -100,6 +105,7 @@ fn detach_scoped(cfg: &Config, mut argv: Vec<String>, dir: Option<&Path>) -> Res
             "--scope",
             "--quiet",
             "--collect",
+            "--expand-environment=no",
             "--slice=app.slice",
             "--",
         ]
@@ -299,6 +305,26 @@ fn paste_dotool(term: bool) -> Result<(), String> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// Sets the default application for `mime` via `lamproom defaults set`, returning
+/// `Ok(Some(warning))` when warnings are printed to stderr.
+pub fn set_default_app(mime: &str, desktop_id: &str) -> Result<Option<String>, String> {
+    let prog = paths::program("lamproom");
+    if !prog.exists() {
+        return Err("lamproom is not installed".into());
+    }
+    let prog_s = prog.display().to_string();
+    match proc::output_split(
+        &[&prog_s, "defaults", "set", mime, desktop_id],
+        Duration::from_secs(5),
+    ) {
+        Ok((_out, err)) => {
+            let w = concourse_core::text::one_line(&err, 220);
+            Ok((!w.is_empty()).then_some(w))
+        }
+        Err(e) => Err(concourse_core::text::one_line(&e, 220)),
+    }
 }
 
 /// A Hyprland dispatch (a Lua expression).

@@ -94,6 +94,7 @@ pub fn apps(entries: &[desktop::Entry]) -> Vec<Item> {
                         argv: e.exec.clone(),
                         terminal: e.terminal,
                         name: e.id.trim_end_matches(".desktop").to_string(),
+                        dir: None,
                     },
                 )
                 .act(
@@ -103,6 +104,7 @@ pub fn apps(entries: &[desktop::Entry]) -> Vec<Item> {
                         argv: e.exec.clone(),
                         terminal: true,
                         name: e.id.trim_end_matches(".desktop").to_string(),
+                        dir: None,
                     },
                 )
         })
@@ -501,6 +503,137 @@ pub fn repos(repos: &[Repo], tasks: &[YardTask], open_cards: &[Card], cfg: &Conf
                 .act("folder", Key::ShiftEnter, folder_act)
         })
         .collect()
+}
+
+pub fn reselect_index(items: &[Item], prev_id: Option<&str>, fallback: usize) -> usize {
+    if let Some(id) = prev_id
+        && let Some(pos) = items.iter().position(|it| it.id == id)
+    {
+        return pos;
+    }
+    fallback.min(items.len().saturating_sub(1))
+}
+
+pub fn open_with(
+    target: &Item,
+    path: &Path,
+    work_dir: Option<&Path>,
+    mime: &str,
+    list: &desktop::OpenWithList,
+) -> Vec<Item> {
+    let rec_sec: Cow<'static, str> = if mime.is_empty() {
+        Cow::Borrowed("Recommended")
+    } else {
+        Cow::Owned(format!("Recommended · {mime}"))
+    };
+    let mut apps = Vec::with_capacity(list.recommended.len() + list.others.len());
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (entry, is_default) in &list.recommended {
+        if let Some(argv) = desktop::exec_argv_for_file(entry, path) {
+            *name_counts
+                .entry(entry.name.to_ascii_lowercase())
+                .or_insert(0) += 1;
+            apps.push((entry, *is_default, rec_sec.clone(), argv));
+        }
+    }
+    for entry in &list.others {
+        if let Some(argv) = desktop::exec_argv_for_file(entry, path) {
+            *name_counts
+                .entry(entry.name.to_ascii_lowercase())
+                .or_insert(0) += 1;
+            apps.push((entry, false, Cow::Borrowed("Other apps"), argv));
+        }
+    }
+
+    let mut out = Vec::with_capacity(apps.len() + target.acts.len());
+    for (entry, is_default, section, argv) in apps {
+        let dup_name = name_counts
+            .get(&entry.name.to_ascii_lowercase())
+            .is_some_and(|&n| n > 1);
+        let sub = if dup_name {
+            if !entry.generic.is_empty() {
+                format!("{} · {}", entry.generic, entry.id)
+            } else {
+                entry.id.clone()
+            }
+        } else if !entry.generic.is_empty() {
+            entry.generic.clone()
+        } else {
+            entry.id.clone()
+        };
+        let icon = if entry.icon.is_empty() {
+            Icon::Text(Cow::Owned(crate::item::initials(&entry.name)), Tone::Fg)
+        } else {
+            Icon::Named(entry.icon.clone())
+        };
+        let mut hay = String::with_capacity(
+            entry.name.len()
+                + entry.id.len()
+                + entry.generic.len()
+                + entry.keywords.iter().map(|k| k.len() + 1).sum::<usize>()
+                + 8,
+        );
+        hay.push_str(&entry.name);
+        hay.push(' ');
+        hay.push_str(&entry.id);
+        hay.push(' ');
+        hay.push_str(&entry.generic);
+        for k in &entry.keywords {
+            hay.push(' ');
+            hay.push_str(k);
+        }
+        let mut it = Item::new(
+            format!("openwith:{}:{}", entry.id, path.display()),
+            Source::App,
+            entry.name.clone(),
+        )
+        .sub(sub)
+        .icon(icon)
+        .section(section)
+        .hay(hay)
+        .act(
+            "open",
+            Key::Enter,
+            Action::Launch {
+                argv,
+                terminal: entry.terminal,
+                name: entry.id.trim_end_matches(".desktop").to_string(),
+                dir: work_dir.map(Path::to_path_buf),
+            },
+        );
+        if is_default {
+            it = it.meta("default", Some(Tone::Go));
+        }
+        if !mime.is_empty() {
+            it = it.act(
+                "set default",
+                Key::Ctrl('d'),
+                Action::SetDefaultApp {
+                    mime: mime.to_owned(),
+                    desktop_id: entry.id.clone(),
+                    app_name: entry.name.clone(),
+                },
+            );
+        }
+        out.push(it);
+    }
+    for a in &target.acts {
+        if a.key == Key::Enter {
+            continue;
+        }
+        out.push(
+            Item::new(
+                format!("openwith:act:{}:{}", a.label, target.id),
+                Source::File,
+                capitalize(&a.label),
+            )
+            .sub(a.key.label())
+            .text_icon("›", Tone::Frost)
+            .section("File actions")
+            .act(a.label.clone(), Key::Enter, a.action.clone()),
+        );
+    }
+    out
 }
 
 pub fn files(index: &FileIndex, order: &[usize], ctx: &Ctx) -> Vec<Item> {
@@ -2082,5 +2215,170 @@ mod tests {
         let mn = mark_note("ask about KMS", st.meeting.as_ref());
         assert_eq!(mn[0].title, "Mark: ask about KMS");
         assert!(mn[0].private);
+    }
+
+    #[test]
+    fn open_with_builds_default_launch_and_file_actions() {
+        let path = Path::new("/tmp/notes/report.pdf");
+        let dir = Path::new("/tmp/notes");
+        let target = Item::new("file:/tmp/notes/report.pdf", Source::File, "report.pdf")
+            .act(
+                "open",
+                Key::Enter,
+                Action::spawn(&["xdg-open", "/tmp/notes/report.pdf"]),
+            )
+            .act(
+                "terminal there",
+                Key::CtrlEnter,
+                Action::Terminal {
+                    line: String::new(),
+                    dir: Some(dir.to_path_buf()),
+                },
+            )
+            .act(
+                "copy the path",
+                Key::ShiftEnter,
+                Action::Copy {
+                    text: "/tmp/notes/report.pdf".into(),
+                    paste: false,
+                },
+            );
+        let list = desktop::OpenWithList {
+            recommended: vec![(
+                desktop::Entry {
+                    id: "okular.desktop".into(),
+                    name: "Okular".into(),
+                    generic: "Document Viewer".into(),
+                    raw_exec: "okular %U".into(),
+                    ..Default::default()
+                },
+                true,
+            )],
+            others: vec![desktop::Entry {
+                id: "chrome.desktop".into(),
+                name: "Chrome".into(),
+                raw_exec: "google-chrome %f".into(),
+                ..Default::default()
+            }],
+        };
+        let rows = open_with(&target, path, Some(dir), "application/pdf", &list);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].meta, "default");
+        assert_eq!(rows[0].meta_tone, Some(Tone::Go));
+        assert_eq!(
+            rows[0].section.as_deref(),
+            Some("Recommended · application/pdf")
+        );
+        assert_eq!(
+            rows[0].action_for(Key::Enter).unwrap().action,
+            Action::Launch {
+                argv: vec!["okular".into(), "file:///tmp/notes/report.pdf".into()],
+                terminal: false,
+                name: "okular".into(),
+                dir: Some(dir.to_path_buf()),
+            }
+        );
+        assert_eq!(
+            rows[0].action_for(Key::Ctrl('d')).unwrap().action,
+            Action::SetDefaultApp {
+                mime: "application/pdf".into(),
+                desktop_id: "okular.desktop".into(),
+                app_name: "Okular".into(),
+            }
+        );
+        assert_eq!(rows[1].section.as_deref(), Some("Other apps"));
+        assert_eq!(rows[2].section.as_deref(), Some("File actions"));
+        assert_eq!(rows[3].section.as_deref(), Some("File actions"));
+    }
+
+    #[test]
+    fn reselect_index_follows_promoted_default() {
+        let path = Path::new("/tmp/notes/report.pdf");
+        let target = Item::new("file:/tmp/notes/report.pdf", Source::File, "report.pdf");
+        let chrome = desktop::Entry {
+            id: "google-chrome.desktop".into(),
+            name: "Google Chrome".into(),
+            raw_exec: "chrome %U".into(),
+            ..Default::default()
+        };
+        let obsidian = desktop::Entry {
+            id: "obsidian.desktop".into(),
+            name: "Obsidian".into(),
+            raw_exec: "obsidian %U".into(),
+            ..Default::default()
+        };
+        let okular = desktop::Entry {
+            id: "okularApplication_pdf.desktop".into(),
+            name: "Okular".into(),
+            raw_exec: "okular %U".into(),
+            ..Default::default()
+        };
+        let before = open_with(
+            &target,
+            path,
+            None,
+            "application/pdf",
+            &desktop::OpenWithList {
+                recommended: vec![(chrome.clone(), true), (obsidian.clone(), false)],
+                others: vec![okular.clone()],
+            },
+        );
+        let prev_id = before[2].id.clone();
+        let after = open_with(
+            &target,
+            path,
+            None,
+            "application/pdf",
+            &desktop::OpenWithList {
+                recommended: vec![(okular, true), (chrome, false), (obsidian, false)],
+                others: vec![],
+            },
+        );
+        assert_eq!(reselect_index(&after, Some(&prev_id), 2), 0);
+        assert_eq!(reselect_index(&after, Some("missing"), 99), 2);
+        assert_eq!(reselect_index(&[], Some("missing"), 5), 0);
+    }
+
+    #[test]
+    fn open_with_disambiguates_colliding_names() {
+        let path = Path::new("/tmp/notes/report.pdf");
+        let target = Item::new("file:/tmp/notes/report.pdf", Source::File, "report.pdf");
+        let list = desktop::OpenWithList {
+            recommended: vec![
+                (
+                    desktop::Entry {
+                        id: "okularApplication_pdf.desktop".into(),
+                        name: "Okular".into(),
+                        generic: "Document Viewer".into(),
+                        raw_exec: "okular %U".into(),
+                        ..Default::default()
+                    },
+                    true,
+                ),
+                (
+                    desktop::Entry {
+                        id: "org.kde.okular.desktop".into(),
+                        name: "Okular".into(),
+                        raw_exec: "okular %U".into(),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            ],
+            others: vec![desktop::Entry {
+                id: "unique.desktop".into(),
+                name: "Unique".into(),
+                generic: "Editor".into(),
+                raw_exec: "unique %f".into(),
+                ..Default::default()
+            }],
+        };
+        let rows = open_with(&target, path, None, "application/pdf", &list);
+        assert_eq!(
+            rows[0].sub,
+            "Document Viewer · okularApplication_pdf.desktop"
+        );
+        assert_eq!(rows[1].sub, "org.kde.okular.desktop");
+        assert_eq!(rows[2].sub, "Editor");
     }
 }

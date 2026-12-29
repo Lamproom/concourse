@@ -47,6 +47,13 @@ pub enum LogbookTab {
     Transcript,
 }
 
+pub struct OpenWithPreview<'a> {
+    pub path: &'a Path,
+    pub mime: &'a str,
+    pub current_default: Option<&'a str>,
+    pub private: bool,
+}
+
 pub struct PreviewCtx<'a> {
     pub item: Option<&'a Item>,
     pub hidden: bool,
@@ -71,6 +78,7 @@ pub struct PreviewCtx<'a> {
     pub recording_title: Option<&'a str>,
     pub is_live_recording: bool,
     pub workspace: i64,
+    pub open_with: Option<OpenWithPreview<'a>>,
 }
 
 /// Bounded LRU cache for decoded GTK textures.
@@ -1016,6 +1024,17 @@ impl Preview {
                 .unwrap_or_default(),
             _ => String::new(),
         };
+        let extra = if let Some(ow) = &ctx.open_with {
+            format!(
+                "{}|ow:{}:{:?}:{}",
+                extra,
+                ow.mime,
+                ow.current_default,
+                ow.path.display()
+            )
+        } else {
+            extra
+        };
         let io_rev = if matches!(it.source, Source::File | Source::Transcript) {
             self.io_rev.get()
         } else {
@@ -1093,40 +1112,46 @@ impl Preview {
             return;
         }
 
-        match it.source {
-            Source::Clip => {
-                if let Some(e) = ctx.clip_entry {
-                    self.render_clip(e, ctx.clip_excerpt, it, ctx.now, on_redraw);
-                } else {
-                    self.render_fallback(it);
+        if let Some(ow) = &ctx.open_with
+            && it.id.starts_with("openwith:")
+        {
+            self.render_open_with(it, ow, ctx.hidden);
+        } else {
+            match it.source {
+                Source::Clip => {
+                    if let Some(e) = ctx.clip_entry {
+                        self.render_clip(e, ctx.clip_excerpt, it, ctx.now, on_redraw);
+                    } else {
+                        self.render_fallback(it);
+                    }
                 }
-            }
-            Source::File => {
-                if let Some(p) = it.id.strip_prefix("file:") {
-                    self.render_file(Path::new(p), it);
-                } else {
-                    self.render_fallback(it);
+                Source::File => {
+                    if let Some(p) = it.id.strip_prefix("file:") {
+                        self.render_file(Path::new(p), it);
+                    } else {
+                        self.render_fallback(it);
+                    }
                 }
-            }
-            Source::Doc => {
-                if let Some(d) = ctx.doc {
-                    self.render_doc(d, ctx.doc_line, ctx.query, ctx.now, on_redraw);
-                } else {
-                    self.render_fallback(it);
+                Source::Doc => {
+                    if let Some(d) = ctx.doc {
+                        self.render_doc(d, ctx.doc_line, ctx.query, ctx.now, on_redraw);
+                    } else {
+                        self.render_fallback(it);
+                    }
                 }
+                Source::Capture => {
+                    self.render_capture(it, ctx.capture_plan, ctx.hidden);
+                }
+                Source::Repo => self.render_repo(it, &ctx),
+                Source::Task => self.render_yard(it, &ctx),
+                Source::Bind => self.render_bind(it),
+                Source::Card => self.render_card(it, ctx.card),
+                Source::Calc => self.render_calc(it),
+                Source::Window => self.render_window(it, ctx.workspace),
+                Source::Notif => self.render_notif(it, ctx.notif, ctx.now),
+                Source::Transcript => self.render_logbook(it, &ctx, on_redraw),
+                _ => self.render_fallback(it),
             }
-            Source::Capture => {
-                self.render_capture(it, ctx.capture_plan, ctx.hidden);
-            }
-            Source::Repo => self.render_repo(it, &ctx),
-            Source::Task => self.render_yard(it, &ctx),
-            Source::Bind => self.render_bind(it),
-            Source::Card => self.render_card(it, ctx.card),
-            Source::Calc => self.render_calc(it),
-            Source::Window => self.render_window(it, ctx.workspace),
-            Source::Notif => self.render_notif(it, ctx.notif, ctx.now),
-            Source::Transcript => self.render_logbook(it, &ctx, on_redraw),
-            _ => self.render_fallback(it),
         }
 
         if ctx.empty_home {
@@ -2157,6 +2182,49 @@ impl Preview {
             ),
             ("Folder", paths::tilde(Path::new(&r.path))),
         ]));
+    }
+
+    fn render_open_with(&self, it: &Item, ow: &OpenWithPreview<'_>, hidden: bool) {
+        self.root
+            .append(&head_row("OPEN WITH", Some(Tone::Frost), &it.meta));
+        let name = label(&it.title, &["ptitle"]);
+        name.set_ellipsize(pango::EllipsizeMode::End);
+        self.root.append(&name);
+        if !it.sub.is_empty() {
+            let sub = label(&it.sub, &["pk"]);
+            sub.set_wrap(true);
+            sub.set_wrap_mode(pango::WrapMode::WordChar);
+            self.root.append(&sub);
+        }
+        let veil = hidden && ow.private;
+        let file_name = if veil {
+            "Hidden while sharing".to_owned()
+        } else {
+            ow.path.file_name().map_or_else(
+                || ow.path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
+        let folder = if veil {
+            "Hidden while sharing".to_owned()
+        } else {
+            ow.path.parent().map(paths::tilde).unwrap_or_default()
+        };
+        let mime_text = if ow.mime.is_empty() {
+            "unknown"
+        } else {
+            ow.mime
+        };
+        let def_text = ow.current_default.unwrap_or("unset");
+        self.root.append(&meta_grid(&[
+            ("File", file_name),
+            ("Folder", folder),
+            ("Type", mime_text.to_owned()),
+            ("Default", def_text.to_owned()),
+        ]));
+        let sp = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sp.set_vexpand(true);
+        self.root.append(&sp);
     }
 
     fn render_fallback(&self, it: &Item) {

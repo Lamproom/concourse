@@ -5,7 +5,8 @@ use crate::act;
 use crate::footer::KeyFooter;
 use crate::grid::{self, AppsGrid, SymbolInspector, SymbolsGrid};
 use crate::preview::{
-    self, DecodedThumb, Preview, PreviewCtx, PreviewIoData, ThumbCache, ThumbLoader,
+    self, DecodedThumb, OpenWithPreview, Preview, PreviewCtx, PreviewIoData, ThumbCache,
+    ThumbLoader,
 };
 use crate::sources::{self, ClipCache, Here, Part, SymbolBundle, WorkerPool};
 use crate::tiles::{Head, Said, TileView, drawing};
@@ -32,7 +33,7 @@ use concourse_core::share::{CheckAction, OpenPrivacy, Verdict};
 use concourse_core::symbols::{Symbol, SymbolGroup};
 use concourse_core::tiles::{self, Dir};
 use concourse_core::yard::{self, Place};
-use concourse_core::{calc, files, matcher, paths, power, time};
+use concourse_core::{calc, desktop, files, matcher, paths, power, time};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 use std::borrow::Cow;
@@ -82,6 +83,22 @@ pub enum Msg {
     Cwd(u64, Option<PathBuf>),
     /// A `Run` row finished.
     Ran(Result<(), String>),
+    /// Background MIME type and default handler lookup finished for Open with.
+    OpenWithReady {
+        epoch: u64,
+        token: u64,
+        mime: String,
+        current_default: Option<String>,
+    },
+    /// `lamproom defaults set` finished for Open with.
+    DefaultSet {
+        epoch: u64,
+        token: u64,
+        mime: String,
+        desktop_id: String,
+        app_name: String,
+        result: Result<(Option<String>, Option<String>), String>,
+    },
     /// The screen share check after an open, tagged with `(open_epoch, check_token)`.
     ShareCheck(u64, u64, Option<State>),
     ConfigChanged,
@@ -212,6 +229,8 @@ impl Default for SubbarState {
 #[derive(Default)]
 struct Data {
     apps: Vec<Item>,
+    desktop_entries: Option<Arc<Vec<desktop::Entry>>>,
+    mime_db: Option<Arc<desktop::MimeDb>>,
     all_apps_rows: Vec<Item>,
     app_letters: Vec<String>,
     binds: Vec<Item>,
@@ -264,6 +283,21 @@ impl Data {
     }
 }
 
+#[derive(Clone)]
+struct OpenWithState {
+    target: Item,
+    path: PathBuf,
+    work_dir: Option<PathBuf>,
+    private: bool,
+    mime: String,
+    current_default: Option<String>,
+    loading: bool,
+    prev_query: String,
+    prev_selected: usize,
+    prev_selected_id: Option<String>,
+    token: u64,
+}
+
 /// One open's state, forgotten on close.
 #[derive(Default)]
 struct Open {
@@ -275,6 +309,8 @@ struct Open {
     privacy: OpenPrivacy,
     /// The actions of this row are listed instead of the rows.
     acts_of: Option<Item>,
+    /// Inline "Open with..." menu state for a file row.
+    open_with: Option<OpenWithState>,
     busy: bool,
     /// The focused window's working directory, for a new task's project.
     cwd: Option<PathBuf>,
@@ -288,6 +324,7 @@ pub struct Board {
     history_saver: HistorySaver,
     daemon_subscribed: Cell<bool>,
     open_epoch: Cell<u64>,
+    open_with_gen: Cell<u64>,
     clip_gen: Cell<u64>,
     cfg: RefCell<Config>,
     data: RefCell<Data>,
@@ -321,6 +358,8 @@ pub struct Board {
     width: Cell<f64>,
     /// Enter is down: a press now is the key repeating.
     enter_down: Cell<bool>,
+    /// Last Ctrl+<char> pressed while held down, to ignore key repeat.
+    ctrl_key_down: Cell<Option<char>>,
     again: RefCell<Again>,
     linger: RefCell<Option<glib::SourceId>>,
     thumb_loader: Rc<ThumbLoader>,
@@ -657,6 +696,7 @@ impl Board {
             history_saver: start_history_saver(),
             daemon_subscribed: Cell::new(false),
             open_epoch: Cell::new(0),
+            open_with_gen: Cell::new(0),
             clip_gen: Cell::new(0),
             cfg: RefCell::new(cfg),
             data: RefCell::new(Data {
@@ -684,6 +724,7 @@ impl Board {
             width: Cell::new(width),
             typed: Cell::new(false),
             enter_down: Cell::new(false),
+            ctrl_key_down: Cell::new(None),
             again: RefCell::new(Again::default()),
             linger: RefCell::new(None),
             thumb_loader,
@@ -783,7 +824,9 @@ impl Board {
         let w = Rc::downgrade(self);
         click.connect_released(move |_, _, _, _| {
             if let Some(d) = w.upgrade() {
-                if d.open.borrow().acts_of.is_some() {
+                if d.open.borrow().open_with.is_some() {
+                    d.leave_open_with();
+                } else if d.open.borrow().acts_of.is_some() {
                     d.toggle_acts();
                 } else {
                     d.enter(Mode::All);
@@ -802,20 +845,27 @@ impl Board {
         });
         let w = Rc::downgrade(self);
         keys.connect_key_released(move |_, key, _, _| {
-            if let Some(d) = w.upgrade()
-                && matches!(
+            if let Some(d) = w.upgrade() {
+                if matches!(
                     key,
                     gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter
-                )
-            {
-                d.enter_down.set(false);
-            }
-            if let Some(d) = w.upgrade()
-                && matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R)
-                && d.open.borrow().alt_tab
-                && d.drawer.is_open()
-            {
-                d.activate(Key::Enter, false);
+                ) {
+                    d.enter_down.set(false);
+                }
+                if matches!(key, gdk::Key::Control_L | gdk::Key::Control_R)
+                    || key
+                        .to_lower()
+                        .to_unicode()
+                        .is_some_and(|c| d.ctrl_key_down.get() == Some(c))
+                {
+                    d.ctrl_key_down.set(None);
+                }
+                if matches!(key, gdk::Key::Alt_L | gdk::Key::Alt_R)
+                    && d.open.borrow().alt_tab
+                    && d.drawer.is_open()
+                {
+                    d.activate(Key::Enter, false);
+                }
             }
         });
         self.drawer.window().add_controller(keys);
@@ -913,6 +963,90 @@ impl Board {
                     && matches!(self.cur_mode.get(), Mode::Files | Mode::Add | Mode::All)
                 {
                     self.schedule_render();
+                }
+            }
+            Msg::OpenWithReady {
+                epoch,
+                token,
+                mime,
+                current_default,
+            } => {
+                if epoch != self.open_epoch.get() {
+                    return;
+                }
+                let updated = {
+                    let mut o = self.open.borrow_mut();
+                    if let Some(ow) = o.open_with.as_mut()
+                        && ow.token == token
+                    {
+                        ow.mime = mime;
+                        ow.current_default = current_default;
+                        ow.loading = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated && self.drawer.is_open() {
+                    self.render();
+                }
+            }
+            Msg::DefaultSet {
+                epoch,
+                token,
+                mime,
+                desktop_id,
+                app_name,
+                result,
+            } => {
+                if let Err(e) = &result {
+                    eprintln!("concourse-board: defaults set {mime} {desktop_id}: {e}");
+                }
+                if epoch != self.open_epoch.get() {
+                    return;
+                }
+                self.open.borrow_mut().busy = false;
+                match result {
+                    Ok((warning, resolved)) => {
+                        let next_def = resolved.or_else(|| warning.is_none().then_some(desktop_id));
+                        if let Some(ow) = self.open.borrow_mut().open_with.as_mut()
+                            && ow.token == token
+                        {
+                            ow.current_default = next_def;
+                        }
+                        if let Some(w) = warning {
+                            self.notice.flash(
+                                &format!("Set default, warning: {w}"),
+                                NoticeTone::Error,
+                                NoticeTone::Error.lasts(),
+                            );
+                        } else {
+                            self.notice.flash(
+                                &format!("Default for {mime} set to {app_name}"),
+                                NoticeTone::Info,
+                                NoticeTone::Info.lasts(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        self.notice.flash(
+                            &format!("Cannot set default: {e}"),
+                            NoticeTone::Error,
+                            NoticeTone::Error.lasts(),
+                        );
+                    }
+                }
+                if self.drawer.is_open() {
+                    let prev_idx = self.selected.get();
+                    let prev_id = self.shown.borrow().get(prev_idx).map(|it| it.id.clone());
+                    self.render();
+                    let idx =
+                        rows::reselect_index(&self.shown.borrow(), prev_id.as_deref(), prev_idx);
+                    if idx != self.selected.get() {
+                        self.select(idx);
+                    } else {
+                        self.footer_hints();
+                    }
                 }
             }
             Msg::Ran(r) => {
@@ -1101,22 +1235,30 @@ impl Board {
     }
 
     fn part(self: &Rc<Self>, p: Part) {
-        let used = part_used_in(&p, self.cur_mode.get());
+        let used = part_used_in(&p, self.cur_mode.get())
+            || (matches!(p, Part::Apps { .. }) && self.open.borrow().open_with.is_some());
         let cfg = self.cfg.borrow().clone();
         let now = time::now();
         let mut daemon_check: Option<(bool, CheckAction)> = None;
         let changed = {
             let mut d = self.data.borrow_mut();
             match p {
-                Part::Apps(v) => {
-                    if d.apps == v {
-                        false
-                    } else {
-                        d.all_apps_rows = rows::all_apps(&v);
-                        d.app_letters = rows::app_letters(&v);
-                        d.apps = v;
-                        true
+                Part::Apps {
+                    rows,
+                    entries,
+                    mime_db,
+                } => {
+                    let ch = d.apps != rows
+                        || d.desktop_entries.as_deref().map(Vec::as_slice)
+                            != Some(entries.as_slice());
+                    d.desktop_entries = Some(entries);
+                    d.mime_db = Some(mime_db);
+                    if d.apps != rows {
+                        d.all_apps_rows = rows::all_apps(&rows);
+                        d.app_letters = rows::app_letters(&rows);
+                        d.apps = rows;
                     }
+                    ch
                 }
                 Part::Binds(v) => {
                     if d.binds == v {
@@ -1320,17 +1462,71 @@ impl Board {
 
     /// Screenshot mode: opens on `mode` with `text`, waits for the sources,
     /// saves the panel and quits.
-    pub fn shoot(self: &Rc<Self>, out: PathBuf, mode: Mode, text: &str) {
+    pub fn shoot(
+        self: &Rc<Self>,
+        out: PathBuf,
+        mode: Mode,
+        text: &str,
+        open_with: Option<PathBuf>,
+    ) {
         self.show(mode, "", false, None);
-        let w = Rc::downgrade(self);
-        let text = text.to_string();
-        // The text goes in once the sources have answered, as if typed.
-        glib::timeout_add_local_once(Duration::from_millis(1500), move || {
-            if let Some(d) = w.upgrade() {
-                d.entry.set_text(&text);
-                d.entry.set_position(-1);
+        if let Some(path) = open_with {
+            let w = Rc::downgrade(self);
+            let text = text.to_string();
+            glib::timeout_add_local_once(Duration::from_millis(900), move || {
+                if let Some(d) = w.upgrade() {
+                    let p_s = path.display().to_string();
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| p_s.clone(), |n| n.to_string_lossy().into_owned());
+                    let dir = if path.is_dir() {
+                        path.clone()
+                    } else {
+                        path.parent()
+                            .map(std::path::Path::to_path_buf)
+                            .unwrap_or_default()
+                    };
+                    let it = Item::new(format!("file:{p_s}"), Source::File, name)
+                        .act("open", Key::Enter, Action::spawn(&["xdg-open", &p_s]))
+                        .act(
+                            "terminal there",
+                            Key::CtrlEnter,
+                            Action::Terminal {
+                                line: String::new(),
+                                dir: Some(dir),
+                            },
+                        )
+                        .act(
+                            "copy the path",
+                            Key::ShiftEnter,
+                            Action::Copy {
+                                text: p_s,
+                                paste: false,
+                            },
+                        );
+                    d.enter_open_with(it);
+                }
+            });
+            if !text.is_empty() {
+                let w = Rc::downgrade(self);
+                glib::timeout_add_local_once(Duration::from_millis(1600), move || {
+                    if let Some(d) = w.upgrade() {
+                        d.entry.set_text(&text);
+                        d.entry.set_position(-1);
+                    }
+                });
             }
-        });
+        } else {
+            let w = Rc::downgrade(self);
+            let text = text.to_string();
+            // The text goes in once the sources have answered, as if typed.
+            glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                if let Some(d) = w.upgrade() {
+                    d.entry.set_text(&text);
+                    d.entry.set_position(-1);
+                }
+            });
+        }
         self.drawer
             .shoot(out, Duration::from_millis(2200), self.app.clone());
     }
@@ -1401,6 +1597,7 @@ impl Board {
                 dmenu_rows,
                 privacy,
                 acts_of: None,
+                open_with: None,
                 busy: false,
                 cwd,
             };
@@ -1412,6 +1609,7 @@ impl Board {
         self.entry.set_placeholder_text(Some(&placeholder));
         self.again.borrow_mut().reset();
         self.enter_down.set(false);
+        self.ctrl_key_down.set(None);
         self.clip_filter.set(ClipFilter::All);
         self.sym_group.set(SymbolGroup::All);
         *self.app_letter.borrow_mut() = None;
@@ -1483,9 +1681,11 @@ impl Board {
         self.files_inflight.borrow_mut().take();
         self.cancel_files_timer();
         self.answer(None);
+        self.ctrl_key_down.set(None);
         let mut o = self.open.borrow_mut();
         o.alt_tab = false;
         o.acts_of = None;
+        o.open_with = None;
     }
 
     fn cancel_pending_thumbs(&self) {
@@ -1581,7 +1781,7 @@ impl Board {
         if !self.daemon_subscribed.get() && due("daemon", 1) {
             ask(&self.pool, &self.tx, || vec![sources::daemon()]);
         }
-        if matches!(mode, Mode::All | Mode::Apps) && due("apps", 300) {
+        if matches!(mode, Mode::All | Mode::Apps | Mode::Files) && due("apps", 300) {
             ask(&self.pool, &self.tx, || vec![sources::apps()]);
         }
         if mode == Mode::All && due("binds", 300) {
@@ -1775,6 +1975,47 @@ impl Board {
 
     /// The rows for what is typed, along with the resolved mode and query text.
     fn rows(self: &Rc<Self>) -> (Vec<Item>, Mode, String) {
+        if let Some(ow) = self.open.borrow().open_with.clone() {
+            if ow.loading {
+                return (
+                    vec![say("Detecting file type…", "")],
+                    Mode::All,
+                    String::new(),
+                );
+            }
+            let (entries, mime_db) = {
+                let d = self.data.borrow();
+                (d.desktop_entries.clone(), d.mime_db.clone())
+            };
+            let (Some(entries), Some(mime_db)) = (entries, mime_db) else {
+                return (vec![say("Loading apps…", "")], Mode::All, String::new());
+            };
+            let list = desktop::handlers_for_mime(
+                &entries,
+                &mime_db,
+                &ow.mime,
+                ow.current_default.as_deref(),
+            );
+            let all = rows::open_with(
+                &ow.target,
+                &ow.path,
+                ow.work_dir.as_deref(),
+                &ow.mime,
+                &list,
+            );
+            let q = self.entry.text().trim().to_string();
+            if q.is_empty() {
+                return (all, Mode::All, String::new());
+            }
+            let order = matcher::rank(&all, &q, |_| 0.0);
+            let mut ranked = Vec::with_capacity(order.len());
+            for i in order {
+                let mut it = all[i].clone();
+                it.section = None;
+                ranked.push(it);
+            }
+            return (ranked, Mode::All, q);
+        }
         if let Some(it) = self.open.borrow().acts_of.clone() {
             let rows = it
                 .acts
@@ -2475,6 +2716,9 @@ impl Board {
     /// How the rows on show are drawn.
     fn view(&self) -> View {
         let o = self.open.borrow();
+        if o.open_with.is_some() {
+            return View::List;
+        }
         match o.base {
             Mode::Power if o.acts_of.is_none() => self.cfg.borrow().screens.power.view,
             Mode::Yard if o.acts_of.is_none() => View::Tiles,
@@ -2595,10 +2839,19 @@ impl Board {
         // The mode chip.
         let base = self.open.borrow().base;
         let in_acts = self.open.borrow().acts_of.is_some();
+        let ow_mime = self
+            .open
+            .borrow()
+            .open_with
+            .as_ref()
+            .map(|ow| ow.mime.clone());
+        let in_open_with = ow_mime.is_some();
         let alt_tab = self.open.borrow().alt_tab;
         self.cur_mode.set(mode);
         *self.cur_query.borrow_mut() = parsed_text;
-        let chip = if in_acts {
+        let chip = if in_open_with {
+            Some("OPEN WITH".to_string())
+        } else if in_acts {
             Some("ACTIONS".to_string())
         } else if mode != Mode::All && !(mode == Mode::Dmenu) {
             Some(mode.name().to_uppercase())
@@ -2615,20 +2868,26 @@ impl Board {
             Mode::Transcripts | Mode::MarkNote => self.chip.add_css_class("stop"),
             _ => {}
         }
-        self.count_label.set_text(&match n {
+        let count_str = match n {
             0 => String::new(),
             1 => "1 item".to_string(),
             k => format!("{k} shown"),
-        });
+        };
+        let count_text = match ow_mime.as_deref() {
+            Some(m) if !m.is_empty() && !count_str.is_empty() => format!("{m} · {count_str}"),
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => count_str,
+        };
+        self.count_label.set_text(&count_text);
         if mode != base && mode != Mode::All {
             self.entry.set_placeholder_text(Some(mode.placeholder()));
         }
-        let show_rail = !in_acts && !alt_tab && mode != Mode::Dmenu;
+        let show_rail = !in_acts && !in_open_with && !alt_tab && mode != Mode::Dmenu;
         self.rail.set_visible(show_rail);
         if show_rail {
             self.render_rail(mode);
         }
-        self.render_subbar(mode, in_acts || alt_tab);
+        self.render_subbar(mode, in_acts || in_open_with || alt_tab);
         // The share banner.
         let share = self
             .data
@@ -2653,6 +2912,7 @@ impl Board {
         // The cards over the empty box.
         let empty_all = mode == Mode::All
             && !in_acts
+            && !in_open_with
             && self.entry.text().trim().is_empty()
             && base == Mode::All;
         self.render_cards(empty_all);
@@ -2692,19 +2952,22 @@ impl Board {
         }
         *self.tiles.borrow_mut() = None;
 
-        let next_view =
-            if !in_acts && mode == Mode::Symbols && !self.shown_symbols.borrow().is_empty() {
-                self.symbols_grid.borrow_mut().update(&items);
-                ActiveView::Symbols
-            } else if !in_acts && mode == Mode::Apps && !items.is_empty() {
-                self.apps_grid
-                    .borrow_mut()
-                    .update(&items, |ic, title| self.icon(ic, title));
-                ActiveView::Apps
-            } else {
-                self.render_rows_pooled(&items, mode);
-                ActiveView::Rows
-            };
+        let next_view = if !in_acts
+            && !in_open_with
+            && mode == Mode::Symbols
+            && !self.shown_symbols.borrow().is_empty()
+        {
+            self.symbols_grid.borrow_mut().update(&items);
+            ActiveView::Symbols
+        } else if !in_acts && !in_open_with && mode == Mode::Apps && !items.is_empty() {
+            self.apps_grid
+                .borrow_mut()
+                .update(&items, |ic, title| self.icon(ic, title));
+            ActiveView::Apps
+        } else {
+            self.render_rows_pooled(&items, mode);
+            ActiveView::Rows
+        };
         self.set_active_view(next_view);
         *self.shown.borrow_mut() = items;
         self.mark_selected();
@@ -2874,7 +3137,10 @@ impl Board {
         }
         let mut idx_buf = self.hl_idx_buf.borrow_mut();
         let mut runs_buf = self.hl_runs_buf.borrow_mut();
-        let mixed = mode == Mode::All;
+        let mixed = {
+            let o = self.open.borrow();
+            mode == Mode::All && o.acts_of.is_none() && o.open_with.is_none()
+        };
 
         let mut slots = self.row_slots.borrow_mut();
         let mut prev_section: Option<&str> = None;
@@ -3427,10 +3693,18 @@ impl Board {
             });
         let recording_title = recording.map(|r| lamps::resolve_meeting_title(r, &data.agenda));
         let hidden = self.open.borrow().privacy.hidden;
+        let ow_state = self.open.borrow().open_with.clone();
         let empty_home = mode == Mode::All
             && self.open.borrow().acts_of.is_none()
+            && ow_state.is_none()
             && self.entry.text().trim().is_empty()
             && self.open.borrow().base == Mode::All;
+        let open_with = ow_state.as_ref().map(|ow| OpenWithPreview {
+            path: &ow.path,
+            mime: &ow.mime,
+            current_default: ow.current_default.as_deref(),
+            private: ow.private,
+        });
         let ctx = PreviewCtx {
             item: item.as_ref(),
             hidden,
@@ -3455,6 +3729,7 @@ impl Board {
             recording_title: recording_title.as_deref(),
             is_live_recording,
             workspace: self.here.borrow().workspace,
+            open_with,
         };
         let w3 = Rc::downgrade(self);
         let on_redraw = move || {
@@ -3964,7 +4239,9 @@ impl Board {
             m => m.name().to_string(),
         });
         let tiled = self.view() == View::Tiles;
-        let esc_label = if self.open.borrow().acts_of.is_some() {
+        let in_acts = self.open.borrow().acts_of.is_some();
+        let in_open_with = self.open.borrow().open_with.is_some();
+        let esc_label = if in_acts || in_open_with {
             "back"
         } else if tiled && !self.entry.text().is_empty() {
             "clear"
@@ -3995,7 +4272,9 @@ impl Board {
             .map(|a| (a.key.label().into_owned(), a.label.as_ref().to_owned()))
             .collect();
         let mut right: Vec<(String, String)> = vec![];
-        if it.acts.len() > 1 && self.open.borrow().acts_of.is_none() {
+        if !in_acts && !in_open_with && it.source == Source::File && it.id.starts_with("file:") {
+            right.push(("Alt ⏎".to_string(), "open with".to_string()));
+        } else if it.acts.len() > 1 && !in_acts && !in_open_with {
             right.push(("Alt ⏎".to_string(), "actions".to_string()));
         }
         if let Some(n) = next {
@@ -4102,18 +4381,21 @@ impl Board {
         if self.view() == View::Tiles && !ctrl && !alt && self.key_on_tiles(key) {
             return stop;
         }
-        let grid_cols = if self.open.borrow().acts_of.is_none() {
-            match self.cur_mode.get() {
-                Mode::Symbols => Some(grid::SYM_COLS as i64),
-                Mode::Apps => Some(grid::APP_COLS as i64),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let grid_cols =
+            if self.open.borrow().acts_of.is_none() && self.open.borrow().open_with.is_none() {
+                match self.cur_mode.get() {
+                    Mode::Symbols => Some(grid::SYM_COLS as i64),
+                    Mode::Apps => Some(grid::APP_COLS as i64),
+                    _ => None,
+                }
+            } else {
+                None
+            };
         match key {
             K::Escape => {
-                if self.open.borrow().acts_of.is_some() {
+                if self.open.borrow().open_with.is_some() {
+                    self.leave_open_with();
+                } else if self.open.borrow().acts_of.is_some() {
                     self.open.borrow_mut().acts_of = None;
                     self.selected.set(0);
                     self.render();
@@ -4190,6 +4472,9 @@ impl Board {
                 stop
             }
             K::BackSpace if self.entry.text().is_empty() && self.open.borrow().dmenu.is_none() => {
+                if self.open.borrow().open_with.is_some() || self.open.borrow().acts_of.is_some() {
+                    return stop;
+                }
                 // Backspace on an empty mode steps out to the mixed box.
                 if self.open.borrow().base != Mode::All {
                     self.enter(Mode::All);
@@ -4212,7 +4497,8 @@ impl Board {
                     .get(self.selected.get())
                     .is_some_and(|it| it.action_for(Key::Ctrl(c)).is_some());
                 if has {
-                    self.activate(Key::Ctrl(c), false);
+                    let repeat = self.ctrl_key_down.replace(Some(c)) == Some(c);
+                    self.activate(Key::Ctrl(c), repeat);
                     return stop;
                 }
                 match c {
@@ -4235,7 +4521,7 @@ impl Board {
     /// is a question to answer, and in Alt+Tab, where Tab steps windows.
     fn tab_to(&self, back: bool) -> Option<Mode> {
         let o = self.open.borrow();
-        if o.dmenu.is_some() || o.alt_tab {
+        if o.dmenu.is_some() || o.alt_tab || o.open_with.is_some() {
             return None;
         }
         Some(query::parse(&self.entry.text(), o.base).mode.neighbor(back))
@@ -4249,6 +4535,7 @@ impl Board {
             let mut o = self.open.borrow_mut();
             o.base = mode;
             o.acts_of = None;
+            o.open_with = None;
         }
         self.again.borrow_mut().reset();
         self.entry.set_placeholder_text(Some(mode.placeholder()));
@@ -4271,10 +4558,21 @@ impl Board {
     }
 
     fn toggle_acts(self: &Rc<Self>) {
+        if self.open.borrow().open_with.is_some() {
+            self.leave_open_with();
+            return;
+        }
         let cur = self.shown.borrow().get(self.selected.get()).cloned();
         let leaving = self.open.borrow().acts_of.is_some();
         if leaving {
             self.open.borrow_mut().acts_of = None;
+        } else if let Some(it) = cur
+            .as_ref()
+            .filter(|it| it.source == Source::File && it.id.starts_with("file:"))
+            .cloned()
+        {
+            self.enter_open_with(it);
+            return;
         } else if let Some(it) = cur.filter(|it| it.acts.len() > 1) {
             self.open.borrow_mut().acts_of = Some(it);
         } else {
@@ -4283,6 +4581,92 @@ impl Board {
         self.preview.reset(false);
         self.selected.set(0);
         self.render();
+    }
+
+    fn enter_open_with(self: &Rc<Self>, it: Item) {
+        let Some(raw_path) = it.id.strip_prefix("file:") else {
+            return;
+        };
+        let path = PathBuf::from(raw_path);
+        let work_dir = it
+            .acts
+            .iter()
+            .find_map(|a| match &a.action {
+                Action::Terminal { dir: Some(d), .. } => Some(d.clone()),
+                _ => None,
+            })
+            .or_else(|| path.parent().map(std::path::Path::to_path_buf));
+        let private = it.private;
+        let prev_query = self.entry.text().to_string();
+        let prev_selected = self.selected.get();
+        let prev_selected_id = Some(it.id.clone());
+        let token = self.open_with_gen.get().wrapping_add(1);
+        self.open_with_gen.set(token);
+        let epoch = self.open_epoch.get();
+        let placeholder = if private {
+            "Filter apps…".to_owned()
+        } else {
+            format!("Filter apps for {}…", it.title)
+        };
+        self.suppress_changed.set(true);
+        self.entry.set_text("");
+        self.suppress_changed.set(false);
+        self.entry.set_placeholder_text(Some(&placeholder));
+        self.open.borrow_mut().acts_of = None;
+        self.open.borrow_mut().open_with = Some(OpenWithState {
+            target: it,
+            path: path.clone(),
+            work_dir,
+            private,
+            mime: String::new(),
+            current_default: None,
+            loading: true,
+            prev_query,
+            prev_selected,
+            prev_selected_id,
+            token,
+        });
+        if self.data.borrow().desktop_entries.is_none() {
+            ask(&self.pool, &self.tx, || vec![sources::apps()]);
+        }
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let (mime, current_default) = sources::probe_open_with(&path);
+            let _ = tx.send_blocking(Msg::OpenWithReady {
+                epoch,
+                token,
+                mime,
+                current_default,
+            });
+        });
+        self.preview.reset(false);
+        self.selected.set(0);
+        self.render();
+        self.entry.grab_focus_without_selecting();
+    }
+
+    fn leave_open_with(self: &Rc<Self>) {
+        let Some(ow) = self.open.borrow_mut().open_with.take() else {
+            return;
+        };
+        let base = self.open.borrow().base;
+        self.suppress_changed.set(true);
+        self.entry.set_text(&ow.prev_query);
+        self.entry.set_position(-1);
+        self.suppress_changed.set(false);
+        self.entry.set_placeholder_text(Some(base.placeholder()));
+        self.preview.reset(false);
+        self.selected.set(ow.prev_selected);
+        self.render();
+        let idx = rows::reselect_index(
+            &self.shown.borrow(),
+            ow.prev_selected_id.as_deref(),
+            ow.prev_selected,
+        );
+        if idx != self.selected.get() {
+            self.select(idx);
+        }
+        self.entry.grab_focus_without_selecting();
     }
 
     // ------------------------------------------------------------ doing
@@ -4303,6 +4687,9 @@ impl Board {
     /// down or the click is part of a double click, so it can't confirm.
     fn activate(self: &Rc<Self>, key: Key, repeat: bool) {
         if self.open.borrow().busy {
+            return;
+        }
+        if repeat && key == Key::Enter && self.open.borrow().open_with.is_some() {
             return;
         }
         // Nothing typed finds this tile, so Enter is not about it.
@@ -4350,6 +4737,7 @@ impl Board {
                         .flash(&warn, NoticeTone::Error, bar_anchor::widgets::AGAIN);
                 }
             }
+            Action::SetDefaultApp { .. } if repeat => {}
             a => {
                 self.again.borrow_mut().reset();
                 self.run(&it, a);
@@ -4363,6 +4751,7 @@ impl Board {
             it.source,
             Source::Line | Source::Calc | Source::Web | Source::Run | Source::Capture
         ) && !it.id.ends_with(":empty")
+            && !it.id.starts_with("openwith:")
             && !matches!(
                 action,
                 Action::Say(_)
@@ -4370,6 +4759,7 @@ impl Board {
                     | Action::Mode(_)
                     | Action::ClipForget(_)
                     | Action::ClipPin(_)
+                    | Action::SetDefaultApp { .. }
             );
         if remember {
             let snap = {
@@ -4411,7 +4801,44 @@ impl Board {
                 });
                 Ok(())
             }
-            Action::Launch { argv, terminal, .. } => act::launch(&cfg, &argv, terminal, None),
+            Action::Launch {
+                argv,
+                terminal,
+                dir,
+                ..
+            } => act::launch(&cfg, &argv, terminal, dir.as_deref()),
+            Action::SetDefaultApp {
+                mime,
+                desktop_id,
+                app_name,
+            } => {
+                self.open.borrow_mut().busy = true;
+                self.footer_hints();
+                let epoch = self.open_epoch.get();
+                let token = self
+                    .open
+                    .borrow()
+                    .open_with
+                    .as_ref()
+                    .map_or(0, |ow| ow.token);
+                let tx = self.tx.clone();
+                self.pool.spawn(move || {
+                    let result = act::set_default_app(&mime, &desktop_id).map(|warning| {
+                        let resolved = sources::query_default_app(&mime)
+                            .or_else(|| warning.is_none().then(|| desktop_id.clone()));
+                        (warning, resolved)
+                    });
+                    let _ = tx.send_blocking(Msg::DefaultSet {
+                        epoch,
+                        token,
+                        mime,
+                        desktop_id,
+                        app_name,
+                        result,
+                    });
+                });
+                Ok(())
+            }
             Action::Terminal { line, dir } => act::terminal(&cfg, &line, dir.as_deref()),
             Action::Dispatch(expr) => act::dispatch(&expr),
             Action::ExitSession { force } => act::exit_session(force),
@@ -4694,7 +5121,7 @@ fn find_again_action(items: &[Item], armed: &str) -> Option<Action> {
 fn part_used_in(part: &Part, mode: Mode) -> bool {
     match part {
         Part::Daemon(_) => true,
-        Part::Apps(_) => matches!(mode, Mode::All | Mode::Apps),
+        Part::Apps { .. } => matches!(mode, Mode::All | Mode::Apps | Mode::Files),
         Part::Binds(_) => mode == Mode::All,
         Part::YardAll { .. } => matches!(mode, Mode::All | Mode::Yard | Mode::Power),
         Part::Cards(_) => matches!(mode, Mode::All | Mode::Add),

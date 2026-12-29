@@ -203,6 +203,13 @@ pub enum Action {
         argv: Vec<String>,
         terminal: bool,
         name: String,
+        dir: Option<PathBuf>,
+    },
+    /// Set the default application for `mime` via `lamproom defaults set`.
+    SetDefaultApp {
+        mime: String,
+        desktop_id: String,
+        app_name: String,
     },
     /// A shell line in the terminal (`>`), held open after it ends; an
     /// empty line opens a shell there.
@@ -286,6 +293,7 @@ impl Action {
                 | Action::ClipPin(_)
                 | Action::ClipForget(_)
                 | Action::CloseWindow(_)
+                | Action::SetDefaultApp { .. }
         )
     }
 }

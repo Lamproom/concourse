@@ -121,7 +121,11 @@ fn symbol_group_slot(grp: SymbolGroup) -> usize {
 }
 
 pub enum Part {
-    Apps(Vec<Item>),
+    Apps {
+        rows: Vec<Item>,
+        entries: Arc<Vec<desktop::Entry>>,
+        mime_db: Arc<desktop::MimeDb>,
+    },
     Binds(Vec<Item>),
     YardAll {
         tasks: Option<Vec<YardTask>>,
@@ -236,8 +240,79 @@ fn json<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> Option<T> 
 }
 
 pub fn apps() -> Part {
-    let entries = desktop::load(&desktop::dirs(), &desktop::current_desktops());
-    Part::Apps(rows::apps(&entries))
+    let data_dirs = desktop::data_dirs();
+    let app_dirs: Vec<PathBuf> = data_dirs.iter().map(|d| d.join("applications")).collect();
+    let all = desktop::load_all(&app_dirs, &desktop::current_desktops());
+    let visible: Vec<_> = all
+        .iter()
+        .filter(|e| !e.no_display && !e.wrong_desktop)
+        .cloned()
+        .collect();
+    let mime_db = Arc::new(desktop::MimeDb::load(&data_dirs));
+    Part::Apps {
+        rows: rows::apps(&visible),
+        entries: Arc::new(all),
+        mime_db,
+    }
+}
+
+/// Queries the effective default `.desktop` id for `mime`. Prefers `lamproom
+/// defaults get` (which reads live files directly without GLib's stat cache)
+/// and falls back to `gio::AppInfo::default_for_type`.
+pub fn query_default_app(mime: &str) -> Option<String> {
+    use gtk::gio::prelude::AppInfoExt;
+    if mime.is_empty() {
+        return None;
+    }
+    if let Some(val) = json::<serde_json::Value>("lamproom", &["defaults", "get", mime, "--json"]) {
+        return val
+            .get("effective")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+    gtk::gio::AppInfo::default_for_type(mime, false)
+        .and_then(|a| a.id())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Detects the MIME type and effective default handler for `path` off-thread.
+pub fn probe_open_with(path: &Path) -> (String, Option<String>) {
+    use gtk::gio::prelude::FileExt;
+    let file = gtk::gio::File::for_path(path);
+    let raw = file
+        .query_info(
+            "standard::content-type,standard::fast-content-type",
+            gtk::gio::FileQueryInfoFlags::NONE,
+            gtk::gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|info| {
+            info.content_type()
+                .or_else(|| info.attribute_string("standard::fast-content-type"))
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if path.is_dir() {
+                "inode/directory".to_owned()
+            } else {
+                gtk::gio::content_type_guess(Some(path), None).0.to_string()
+            }
+        });
+    let mut mime = raw.trim().to_owned();
+    if mime.eq_ignore_ascii_case("application/x-zerosize") {
+        let guessed = gtk::gio::content_type_guess(Some(path), None).0.to_string();
+        let g = guessed.trim();
+        if !g.is_empty()
+            && !g.eq_ignore_ascii_case("application/octet-stream")
+            && !g.eq_ignore_ascii_case("application/x-zerosize")
+        {
+            mime = g.to_owned();
+        }
+    }
+    let current_default = query_default_app(&mime);
+    (mime, current_default)
 }
 
 /// Compositor binds with their descriptions, and the dispatch each runs

@@ -100,7 +100,9 @@ Every row has more than one thing to do. Enter is the main one, and
 Ctrl+Enter, Shift+Enter and Ctrl+letter do the rest: a repo opens a
 terminal there, the editor or the folder; a task shows its log in the terminal (Ctrl+Enter),
 acks (Ctrl+A) or stops (Ctrl+S); a clip pins (Ctrl+P) or forgets (Ctrl+D);
-a window comes here (Shift+Enter) or closes (Ctrl+W). Alt+Enter lists them all.
+a window comes here (Shift+Enter) or closes (Ctrl+W). Alt+Enter lists them all,
+and on a file row opens an inline Open with picker (Ctrl+D sets the default
+through `lamproom defaults set`).
 The footer always says what the keys do to the selected row. Reboot and
 shut down ask for a second Enter, and say which builds are still running.
 
