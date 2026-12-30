@@ -304,7 +304,8 @@ impl Config {
     fn fallback(text: &str) -> Config {
         let off = |line: &str| {
             let set = line.split('#').next().unwrap_or("");
-            let set = set.replace([' ', '\t'], "");
+            let set = set.to_lowercase().replace([' ', '\t', '"'], "");
+            let set = set.replace(':', "=");
             set.split_once("record=")
                 .is_some_and(|(_, v)| !v.starts_with("true"))
         };
@@ -345,6 +346,7 @@ mod tests {
         assert!(Config::parse(text).is_err());
         assert!(!Config::fallback(text).clip.record);
         assert!(!Config::fallback("[clip]\nrecord = off").clip.record);
+        assert!(!Config::fallback("[clip]\nRecord: false").clip.record);
         assert!(Config::fallback("# record = false\noops").clip.record);
     }
 
