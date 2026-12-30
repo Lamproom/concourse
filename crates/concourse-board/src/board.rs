@@ -5435,7 +5435,8 @@ impl Board {
                 self.drawer.close(Close::Asked);
                 if paste {
                     let class = self.here.borrow().class.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(140), move || {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(140));
                         if let Err(e) = act::paste(&cfg, &class) {
                             act::notify(&e);
                         }
