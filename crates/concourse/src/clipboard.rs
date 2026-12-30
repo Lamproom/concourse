@@ -2,13 +2,12 @@
 //!
 //! Binds `ext_data_control_manager_v1` (with `zwlr_data_control_manager_v1`
 //! fallback) and `wl_seat` on a single persistent daemon thread. Receives
-//! copied payloads on bounded reader threads (32 MiB cap, 5 s timeout) and
+//! copied payloads on bounded reader threads (32 MiB cap, 5 s without a byte) and
 //! serves outgoing copies requested over `daemon.sock` on bounded writer
 //! threads so a hung client never stalls the event loop.
 
 use crate::daemon::Shared;
 use concourse_core::clip::holds_secret;
-use concourse_core::config::Clip;
 
 #[cfg(target_os = "linux")]
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -127,7 +126,7 @@ pub(crate) fn copy_mimes(mime: Option<&str>) -> Vec<&str> {
 mod linux {
     use super::*;
     use crate::{daemon, store};
-    use concourse_core::clip::{Copied, Store};
+    use concourse_core::clip::{Copied, SLOWEST_COPY, Store};
     use concourse_core::{paths, time};
     use std::io::ErrorKind;
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -155,6 +154,7 @@ mod linux {
 
     const MAX_READERS: usize = 8;
     const MAX_WRITERS: usize = 16;
+    /// How long a transfer may stand still.
     const RECEIVE_TIMEOUT: Duration = Duration::from_secs(5);
     const HINT_TIMEOUT: Duration = Duration::from_millis(500);
     const HINT_MAX_BYTES: usize = 64;
@@ -256,8 +256,16 @@ mod linux {
         Ok((rfd, wfd))
     }
 
-    fn read_fd_limited(fd: OwnedFd, max_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
-        let deadline = Instant::now() + timeout;
+    /// Reads to the end, giving up after `idle` without a byte or `total`
+    /// altogether.
+    fn read_fd_limited(
+        fd: OwnedFd,
+        max_bytes: usize,
+        idle: Duration,
+        total: Duration,
+    ) -> Option<Vec<u8>> {
+        let last = Instant::now() + total;
+        let mut deadline = last.min(Instant::now() + idle);
         let raw = fd.as_raw_fd();
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
@@ -299,6 +307,7 @@ mod linux {
                             return None;
                         }
                         out.extend_from_slice(&buf[..got]);
+                        deadline = last.min(Instant::now() + idle);
                     } else if n == 0 {
                         return Some(out);
                     } else {
@@ -319,12 +328,14 @@ mod linux {
         }
     }
 
-    fn write_fd_timeout(fd: OwnedFd, data: &[u8], timeout: Duration) {
+    /// Writes all of `data`, giving up after `idle` in which nothing was read:
+    /// a slow reader still gets everything.
+    fn write_fd_timeout(fd: OwnedFd, data: &[u8], idle: Duration) {
         let raw = fd.as_raw_fd();
         if !set_nonblock(raw) {
             return;
         }
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + idle;
         let mut off = 0usize;
         while off < data.len() {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -358,6 +369,7 @@ mod linux {
                         if off >= data.len() {
                             return;
                         }
+                        deadline = Instant::now() + idle;
                     } else if n == 0 {
                         return;
                     } else {
@@ -373,6 +385,58 @@ mod linux {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const IDLE: Duration = Duration::from_millis(150);
+
+        /// Longer in all than [`IDLE`], and never still for that long.
+        #[test]
+        fn a_slow_reader_gets_everything() {
+            use std::io::Read;
+            let (rfd, wfd) = make_pipe().unwrap();
+            let data = vec![7u8; 640 * 1024];
+            let len = data.len();
+            let writer = std::thread::spawn(move || write_fd_timeout(wfd, &data, IDLE));
+            let mut r = std::fs::File::from(rfd);
+            let (mut got, mut buf) = (0, vec![0u8; 64 * 1024]);
+            loop {
+                std::thread::sleep(Duration::from_millis(30));
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            writer.join().unwrap();
+            assert_eq!(got, len);
+        }
+
+        #[test]
+        fn a_slow_source_is_read_to_its_end_but_not_for_ever() {
+            use std::io::Write;
+            let slow = |total| {
+                let (rfd, wfd) = make_pipe().unwrap();
+                let writer = std::thread::spawn(move || {
+                    let mut w = std::fs::File::from(wfd);
+                    for _ in 0..10 {
+                        std::thread::sleep(Duration::from_millis(30));
+                        if w.write_all(b"x").is_err() {
+                            break;
+                        }
+                    }
+                });
+                let got = read_fd_limited(rfd, 1024, IDLE, total);
+                writer.join().unwrap();
+                got
+            };
+            assert_eq!(slow(Duration::from_secs(10)).unwrap().len(), 10);
+            assert!(slow(Duration::from_millis(200)).is_none());
         }
     }
 
@@ -564,6 +628,8 @@ mod linux {
         ReceiveAfterHint {
             offer_gen: u64,
             mimes: Vec<String>,
+            /// When it was copied.
+            at: f64,
         },
     }
 
@@ -647,7 +713,8 @@ mod linux {
         (!data.is_empty()).then_some((data, mime))
     }
 
-    fn record_clip_bytes(d: &Shared, clip_cfg: &Clip, data: &[u8]) {
+    fn record_clip_bytes(d: &Shared, data: &[u8], from: &str, at: f64) {
+        let clip_cfg = &daemon::config(d).clip;
         if !clip_cfg.record
             || data.is_empty()
             || data.iter().all(u8::is_ascii_whitespace)
@@ -655,14 +722,9 @@ mod linux {
         {
             return;
         }
-        let from = store::active_class();
         let s = Store::with(paths::clip_dir(), clip_cfg);
         match s.add(
-            Copied {
-                data,
-                from: &from,
-                at: time::now(),
-            },
+            Copied { data, from, at },
             clip_cfg.max_items,
             clip_cfg.secret_minutes,
         ) {
@@ -701,15 +763,13 @@ mod linux {
         }
     }
 
-    pub fn spawn(d: Shared, clip_cfg: Clip) -> ClipboardHandle {
+    pub fn spawn(d: Shared) -> ClipboardHandle {
         let (tx, rx) = mpsc::channel();
         let wake = match EventFd::new() {
             Ok(e) => Arc::new(e),
             Err(e) => {
                 eprintln!("concourse: eventfd (clipboard): {e}");
-                if clip_cfg.record {
-                    daemon::set_watcher(&d, Some(format!("clipboard eventfd: {e}")));
-                }
+                daemon::set_watcher(&d, Some(format!("clipboard eventfd: {e}")));
                 // Return a dummy disconnected handle; caller errors cleanly on copy.
                 let (dead_tx, _dead_rx) = mpsc::channel();
                 // SAFETY: fall back only if kernel eventfd creation failed; never polled.
@@ -723,7 +783,7 @@ mod linux {
         let wake_bg = wake.clone();
         std::thread::Builder::new()
             .name("concourse-clip".into())
-            .spawn(move || run_watcher(d, clip_cfg, rx, wake_bg))
+            .spawn(move || run_watcher(d, rx, wake_bg))
             .expect("spawn concourse-clip thread");
         ClipboardHandle { tx, wake }
     }
@@ -798,7 +858,6 @@ mod linux {
 
     struct ClipState {
         d: Shared,
-        clip_cfg: Clip,
         seat: Option<wl_seat::WlSeat>,
         ext_mgr: Option<ExtDataControlManagerV1>,
         wlr_mgr: Option<ZwlrDataControlManagerV1>,
@@ -834,9 +893,10 @@ mod linux {
             if !mimes.iter().any(|m| m == OWNED_MIME) {
                 clear_owned_clip();
             }
-            if !self.clip_cfg.record || daemon::is_paused(&self.d) {
+            if !daemon::config(&self.d).clip.record || daemon::is_paused(&self.d) {
                 return;
             }
+            let at = time::now();
             match decide_selection(&mimes) {
                 SelectionAction::Skip => {}
                 SelectionAction::CheckHintThenReceive(chosen) => {
@@ -856,11 +916,12 @@ mod linux {
                     let wake = self.wake.clone();
                     std::thread::spawn(move || {
                         let _guard = guard;
-                        let hint = read_fd_limited(rfd, HINT_MAX_BYTES, HINT_TIMEOUT);
+                        let hint = read_fd_limited(rfd, HINT_MAX_BYTES, HINT_TIMEOUT, HINT_TIMEOUT);
                         if !is_secret_hint(hint.as_deref()) {
                             let _ = tx.send(ClipCmd::ReceiveAfterHint {
                                 offer_gen,
                                 mimes: chosen,
+                                at,
                             });
                             wake.signal();
                         }
@@ -868,14 +929,14 @@ mod linux {
                 }
                 SelectionAction::Receive(chosen) => {
                     for mime in chosen {
-                        self.start_receive_payload(mime, conn);
+                        self.start_receive_payload(mime, at, conn);
                     }
                 }
             }
         }
 
-        fn start_receive_payload(&self, mime: String, conn: &Connection) {
-            if !self.clip_cfg.record || daemon::is_paused(&self.d) {
+        fn start_receive_payload(&self, mime: String, at: f64, conn: &Connection) {
+            if !daemon::config(&self.d).clip.record || daemon::is_paused(&self.d) {
                 return;
             }
             let Some(cur) = self.current_offer.as_ref() else {
@@ -890,13 +951,14 @@ mod linux {
             cur.receive(mime, wfd);
             let _ = conn.flush();
             let d = self.d.clone();
-            let clip_cfg = self.clip_cfg.clone();
             std::thread::spawn(move || {
                 let _guard = guard;
-                let Some(data) = read_fd_limited(rfd, MAX_BYTES, RECEIVE_TIMEOUT) else {
+                let from = store::active_class();
+                let total = Duration::from_secs(SLOWEST_COPY);
+                let Some(data) = read_fd_limited(rfd, MAX_BYTES, RECEIVE_TIMEOUT, total) else {
                     return;
                 };
-                record_clip_bytes(&d, &clip_cfg, &data);
+                record_clip_bytes(&d, &data, &from, at);
             });
         }
     }
@@ -1232,7 +1294,6 @@ mod linux {
 
     fn run_session(
         d: &Shared,
-        clip_cfg: &Clip,
         rx: &mpsc::Receiver<ClipCmd>,
         wake: &Arc<EventFd>,
         active_readers: &Arc<AtomicUsize>,
@@ -1246,7 +1307,6 @@ mod linux {
         let _registry = conn.display().get_registry(&qh, ());
         let mut state = ClipState {
             d: d.clone(),
-            clip_cfg: clip_cfg.clone(),
             seat: None,
             ext_mgr: None,
             wlr_mgr: None,
@@ -1300,21 +1360,23 @@ mod linux {
             let _ = set_selection_cmd(&mgr, &dev, &mut state, &qh, &conn, Arc::new(data), mime);
         }
         *last_problem = None;
-        if clip_cfg.record {
-            daemon::set_watcher(d, None);
-        }
+        daemon::set_watcher(d, None);
 
         while !state.finished {
             if let Some(err) = conn.protocol_error() {
                 return Err(format!("Wayland protocol error: {err}"));
             }
             while let Ok(cmd) = hint_rx.try_recv() {
-                if let ClipCmd::ReceiveAfterHint { offer_gen, mimes } = cmd
+                if let ClipCmd::ReceiveAfterHint {
+                    offer_gen,
+                    mimes,
+                    at,
+                } = cmd
                     && state.offer_gen == offer_gen
                     && state.current_offer.is_some()
                 {
                     for mime in mimes {
-                        state.start_receive_payload(mime, &conn);
+                        state.start_receive_payload(mime, at, &conn);
                     }
                 }
             }
@@ -1330,13 +1392,17 @@ mod linux {
                             return Err("clipboard selection update failed".into());
                         }
                         save_owned_clip(persisted_mime.as_deref(), &persisted);
-                        record_clip_bytes(d, clip_cfg, &persisted);
+                        record_clip_bytes(d, &persisted, "", time::now());
                         let _ = reply.send(Ok(()));
                     }
-                    Ok(ClipCmd::ReceiveAfterHint { offer_gen, mimes }) => {
+                    Ok(ClipCmd::ReceiveAfterHint {
+                        offer_gen,
+                        mimes,
+                        at,
+                    }) => {
                         if state.offer_gen == offer_gen && state.current_offer.is_some() {
                             for mime in mimes {
-                                state.start_receive_payload(mime, &conn);
+                                state.start_receive_payload(mime, at, &conn);
                             }
                         }
                     }
@@ -1409,7 +1475,7 @@ mod linux {
         Err("Wayland data-control device finished".into())
     }
 
-    fn run_watcher(d: Shared, clip_cfg: Clip, rx: mpsc::Receiver<ClipCmd>, wake: Arc<EventFd>) {
+    fn run_watcher(d: Shared, rx: mpsc::Receiver<ClipCmd>, wake: Arc<EventFd>) {
         let active_readers = Arc::new(AtomicUsize::new(0));
         let active_writers = Arc::new(AtomicUsize::new(0));
         let mut backoff = 1u64;
@@ -1418,7 +1484,6 @@ mod linux {
             let started = Instant::now();
             match run_session(
                 &d,
-                &clip_cfg,
                 &rx,
                 &wake,
                 &active_readers,
@@ -1431,9 +1496,7 @@ mod linux {
                         eprintln!("concourse: {why}");
                         last_problem = Some(why.clone());
                     }
-                    if clip_cfg.record {
-                        daemon::set_watcher(&d, Some(why));
-                    }
+                    daemon::set_watcher(&d, Some(why));
                     if started.elapsed() > Duration::from_secs(60) {
                         backoff = 1;
                     }
@@ -1464,7 +1527,7 @@ impl ClipboardHandle {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn spawn(_d: Shared, _clip_cfg: Clip) -> ClipboardHandle {
+pub fn spawn(_d: Shared) -> ClipboardHandle {
     ClipboardHandle
 }
 

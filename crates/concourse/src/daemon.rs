@@ -176,6 +176,8 @@ struct Inner {
     index_problem: Option<String>,
     config_problem: Option<String>,
     record: bool,
+    /// Seconds between index runs, 0 for none.
+    reindex_every: u64,
     indexing: bool,
     files: usize,
     indexed_at: Option<f64>,
@@ -203,6 +205,7 @@ impl Default for Inner {
             index_problem: None,
             config_problem: None,
             record: false,
+            reindex_every: 0,
             indexing: false,
             files: 0,
             indexed_at: None,
@@ -220,8 +223,16 @@ impl Default for Inner {
     }
 }
 
+/// The config file as it was last read, and when it was changed then.
+struct Loaded {
+    changed: Option<std::time::SystemTime>,
+    cfg: Config,
+}
+
 pub(crate) struct SharedState {
     inner: Mutex<Inner>,
+    /// Never locked while `inner` is.
+    loaded: Mutex<Loaded>,
     wake: Condvar,
     /// Eventfd waking the socket `poll` loop when state changes.
     #[cfg(target_os = "linux")]
@@ -242,6 +253,43 @@ impl Drop for SharedState {
 }
 
 pub(crate) type Shared = Arc<SharedState>;
+
+fn config_changed() -> Option<std::time::SystemTime> {
+    std::fs::metadata(paths::config_file())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+/// The config, read again when its file changed. One that does not parse is
+/// reported, and what ran before stays: `record = false` must not turn back
+/// on over a typo.
+pub(crate) fn config(d: &Shared) -> Config {
+    let changed = config_changed();
+    let (cfg, problem) = {
+        let mut l = d.loaded.lock().unwrap();
+        if l.changed == changed {
+            return l.cfg.clone();
+        }
+        l.changed = changed;
+        let (cfg, problem) = Config::load();
+        if problem.is_none() {
+            l.cfg = cfg;
+        }
+        (l.cfg.clone(), problem)
+    };
+    if let Some(p) = &problem {
+        eprintln!("concourse: {p}; keeping the last one that worked");
+    }
+    {
+        let mut i = d.inner.lock().unwrap();
+        i.config_problem = problem;
+        i.record = cfg.clip.record;
+        i.reindex_every = cfg.files.every.saturating_mul(60);
+    }
+    d.wake.notify_all();
+    publish(d);
+    cfg
+}
 
 pub(crate) fn is_paused(d: &Shared) -> bool {
     let now = time::now();
@@ -294,8 +342,10 @@ fn state(i: &Inner, now: f64) -> State {
         files: i.files,
         indexed_at: i.indexed_at,
         indexing: i.indexing,
-        problem: [&i.watcher, &i.store_problem, &i.config_problem]
+        problem: [&i.watcher, &i.store_problem]
             .into_iter()
+            .filter(|_| i.record)
+            .chain([&i.config_problem])
             .find_map(Clone::clone),
         index_problem: i.index_problem.clone(),
     }
@@ -428,6 +478,7 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    let changed = config_changed();
     let (cfg, problem) = Config::load();
     if let Some(p) = &problem {
         eprintln!("concourse: {p}; using the defaults");
@@ -455,6 +506,7 @@ pub fn run() -> i32 {
             paused_until: read_pause(),
             config_problem: problem,
             record: cfg.clip.record,
+            reindex_every: cfg.files.every.saturating_mul(60),
             indexed_at,
             last_scan_at: indexed_at,
             files: count_lines(&paths::files_index()),
@@ -462,13 +514,14 @@ pub fn run() -> i32 {
             next_expiry,
             ..Inner::starting(now)
         }),
+        loaded: Mutex::new(Loaded { changed, cfg }),
         wake: Condvar::new(),
         #[cfg(target_os = "linux")]
         sock_wake,
         screen: Mutex::new(None),
     });
     sweep_stale_copy_tmp(&dir);
-    let clip = clipboard::spawn(d.clone(), cfg.clip.clone());
+    let clip = clipboard::spawn(d.clone());
     {
         let d = d.clone();
         std::thread::spawn(move || watch_clip_dir(d));
@@ -485,14 +538,12 @@ pub fn run() -> i32 {
     let (index_tx, index_rx) = mpsc::channel::<u64>();
     {
         let d = d.clone();
-        let cfg = cfg.clone();
-        std::thread::spawn(move || indexer(d, cfg, index_rx));
+        std::thread::spawn(move || indexer(d, index_rx));
     }
     {
         let d = d.clone();
         let tx = index_tx.clone();
-        let every_secs = cfg.files.every.saturating_mul(60);
-        std::thread::spawn(move || ticker(d, tx, every_secs));
+        std::thread::spawn(move || ticker(d, tx));
     }
     {
         let d = d.clone();
@@ -602,6 +653,8 @@ fn handle_request_line(
         Ok(r) => r,
         Err(e) => return (error_line(&e.to_string()), ReqOutcome::Close),
     };
+    // The box asks at every open, so an edited config shows on the lamp then.
+    config(d);
     let now = time::now();
     let mut changed_pause = false;
     let pause_write: Option<Option<f64>> = match &req {
@@ -1283,7 +1336,7 @@ fn watch_compositor_screencast(d: Shared) {
     }
 }
 
-fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
+fn indexer(d: Shared, rx: mpsc::Receiver<u64>) {
     #[cfg(unix)]
     // SAFETY: lowering only the indexer thread's nice priority matches old `fd` behavior.
     unsafe {
@@ -1306,7 +1359,7 @@ fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
         d.inner.lock().unwrap().indexing = true;
         publish(&d);
         let started = std::time::Instant::now();
-        let result = build_index(&cfg);
+        let result = build_index(&config(&d));
         {
             let mut i = d.inner.lock().unwrap();
             i.indexing = false;
@@ -1616,15 +1669,20 @@ fn next_deadline(i: &Inner, now: f64) -> Option<f64> {
 
 /// Sleeps until the next real state, clipboard-expiry, or periodic reindex
 /// deadline instead of polling every second. Sleeps indefinitely when idle.
-fn ticker(d: Shared, index_tx: Sender<u64>, every_secs: u64) {
+fn ticker(d: Shared, index_tx: Sender<u64>) {
     let store = Store::new(paths::clip_dir());
     let mut retry_after: Option<f64> = None;
+    let mut every_secs = d.inner.lock().unwrap().reindex_every;
     let mut next_reindex: Option<f64> = (every_secs > 0).then(|| time::now() + 60.0);
     loop {
         let (do_expire, do_reindex) = {
             let mut guard = d.inner.lock().unwrap();
             loop {
                 let now = time::now();
+                if guard.reindex_every != every_secs {
+                    every_secs = guard.reindex_every;
+                    next_reindex = (every_secs > 0).then_some(now + every_secs as f64);
+                }
                 let expired = guard.next_expiry.is_some_and(|t| t <= now);
                 let reindex_due = next_reindex.is_some_and(|t| now >= t);
                 if reindex_due {

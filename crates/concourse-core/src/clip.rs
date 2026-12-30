@@ -221,9 +221,15 @@ fn set_mode(_: &Path, _: u32) {}
 /// What the watcher hands over.
 pub struct Copied<'a> {
     pub data: &'a [u8],
+    /// The window it came from, empty when not known. A copy already in the
+    /// history then keeps the one it had.
     pub from: &'a str,
+    /// When it was copied, which a slow transfer ends well after.
     pub at: f64,
 }
+
+/// The longest a copy's bytes may take to arrive, in seconds.
+pub const SLOWEST_COPY: u64 = 60;
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Store {
@@ -402,7 +408,7 @@ impl Store {
 
     /// Stores what was copied. Returns the entry, or `None` when it was
     /// empty or neither text nor a picture. Copying something already there
-    /// moves it to the top.
+    /// moves it to the top, under what was copied while this one arrived.
     pub fn add(
         &self,
         c: Copied,
@@ -422,22 +428,27 @@ impl Store {
         let raw = self.read_for_write()?;
         let mut entries = Vec::with_capacity(raw.len() + 1);
         let mut pinned = false;
+        let mut from = c.from.to_string();
         for e in raw {
             if !e.alive(c.at) {
                 continue;
             } else if e.hash == hash {
                 pinned |= e.pinned;
+                if from.is_empty() {
+                    from = e.from;
+                }
             } else {
                 entries.push(e);
             }
         }
-        let mut e = describe(hash, data, c.from, c.at, secret_minutes);
+        let mut e = describe(hash, data, &from, c.at, secret_minutes);
         if pinned {
             e.pinned = true;
             e.expires = None;
         }
         let blob = self.blob(&e);
-        if !blob.exists() {
+        // One of another length is what a power cut left of it.
+        if !std::fs::metadata(&blob).is_ok_and(|m| m.len() == data.len() as u64) {
             let tmp = blob.with_extension("tmp");
             let write = || private_file(&tmp).and_then(|mut f| f.write_all(data));
             if let Err(err) = write() {
@@ -457,7 +468,11 @@ impl Store {
                 return Err(err);
             }
         }
-        entries.insert(0, e.clone());
+        // Only as far down as a slow transfer explains: a clock set back must
+        // not bury what is copied next.
+        let newer = |x: &&Entry| x.at > e.at && x.at - e.at <= SLOWEST_COPY as f64;
+        let place = entries.iter().take_while(newer).count();
+        entries.insert(place, e.clone());
         self.prune(&mut entries, max_items);
         self.write(&entries)?;
         self.sweep(&entries);
@@ -765,6 +780,24 @@ pub fn image_kind(d: &[u8]) -> Option<Option<(u32, u32)>> {
     Some(None)
 }
 
+/// An AWS secret access key: 40 letters, digits, `/` and `+` with no prefix
+/// to know it by. A key's kinds of letters alternate far more than a path's
+/// or a long name's.
+fn aws_secret(w: &str) -> bool {
+    let kind = |b: u8| match b {
+        b'a'..=b'z' => 1,
+        b'A'..=b'Z' => 2,
+        b'0'..=b'9' => 3,
+        b'/' | b'+' => 4,
+        _ => 0,
+    };
+    let kinds: Vec<u8> = w.bytes().map(kind).collect();
+    kinds.len() == 40
+        && !kinds.contains(&0)
+        && (1..=3).all(|k| kinds.contains(&k))
+        && kinds.windows(2).filter(|p| p[0] != p[1]).count() >= 16
+}
+
 /// Whether copied text looks like a secret: a known token anywhere in it, a
 /// private key, or one long unbroken run of mixed letters and digits.
 pub fn looks_secret(text: &str) -> bool {
@@ -804,6 +837,9 @@ pub fn looks_secret(text: &str) -> bool {
     if t.split(split)
         .any(|w| w.len() >= 20 && known(w) && w.bytes().any(|b| b.is_ascii_digit()))
     {
+        return true;
+    }
+    if t.split(split).any(aws_secret) {
         return true;
     }
     if t.len() < 20 || t.len() > 400 || t.contains(char::is_whitespace) {
@@ -1260,5 +1296,62 @@ mod tests {
         s.expire_and_sweep(13.0).unwrap();
         assert!(s.blob(&kept).exists());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    fn stored(s: &Store, text: &str, from: &str, at: f64) -> Entry {
+        let data = text.as_bytes();
+        s.add(Copied { data, from, at }, 50, 10).unwrap().unwrap()
+    }
+
+    fn previews(s: &Store) -> Vec<String> {
+        s.list(0.0).into_iter().map(|e| e.preview).collect()
+    }
+
+    /// A big screenshot can arrive after the path copied right behind it.
+    #[test]
+    fn a_slow_copy_goes_under_the_ones_made_after_it() {
+        let (s, d) = store();
+        stored(&s, "second", "", 101.0);
+        stored(&s, "first, slowly", "", 100.0);
+        assert_eq!(previews(&s), ["second", "first, slowly"]);
+        // The clock went back an hour: what is copied next is still on top.
+        stored(&s, "after", "", 101.0 - 3600.0);
+        assert_eq!(previews(&s)[0], "after");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pasting_from_history_keeps_where_it_came_from() {
+        let (s, d) = store();
+        stored(&s, "hello", "Slack", 1.0);
+        assert_eq!(stored(&s, "hello", "", 2.0).from, "Slack");
+        assert_eq!(stored(&s, "hello", "kitty", 3.0).from, "kitty");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_blob_cut_short_is_written_again() {
+        let (s, d) = store();
+        let e = stored(&s, "hello", "", 1.0);
+        std::fs::write(s.blob(&e), b"").unwrap();
+        stored(&s, "hello", "", 2.0);
+        assert_eq!(s.text(&e).as_deref(), Some("hello"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn aws_secret_keys_are_secrets() {
+        // The example from AWS's own documentation.
+        let key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        assert!(looks_secret(key));
+        assert!(looks_secret(&format!("export AWS_SECRET_ACCESS_KEY={key}")));
+        for plain in [
+            "8d8582183c973b402cbcf68c58f0d370d424eb2b",
+            "crates/concourse2/src/Clipboard/HistoryS",
+            "handleNotificationSettingsChanged2Times4",
+        ] {
+            assert_eq!(plain.len(), 40, "{plain}");
+            assert!(!aws_secret(plain), "{plain}");
+        }
     }
 }
