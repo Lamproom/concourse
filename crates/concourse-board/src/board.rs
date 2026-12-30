@@ -1399,7 +1399,6 @@ impl Board {
                     if let Some(s) = summary
                         && d.summary.as_ref() != Some(&s)
                     {
-                        d.running = s.running();
                         d.summary = Some(s);
                         ch = true;
                     }
@@ -1412,6 +1411,14 @@ impl Board {
                         let open: Vec<Card> = v.iter().filter(|c| c.open()).cloned().collect();
                         d.card_rows = rows::cards(&open);
                         d.open_cards = open;
+                    // Jobs of a Switchyard that went quiet would stand in for
+                    // the ones it runs now.
+                    let running = summary.as_ref().map(YardSummary::running);
+                    let running = running.unwrap_or_default();
+                    if d.running != running {
+                        d.running = running;
+                        ch = true;
+                    }
                         d.cards = v;
                         d.rebuild_repo_rows(&cfg);
                         true
@@ -3179,6 +3186,7 @@ impl Board {
     fn follow(&self, items: &[Item], mode: Mode, text: &str) {
         let key = {
             let o = self.open.borrow();
+        self.ask_anew(&items);
             format!(
                 "{mode:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{text}",
                 o.base,
@@ -3198,6 +3206,17 @@ impl Board {
             return;
         }
         let settled = matches!(mode, Mode::Clip | Mode::Windows | Mode::Notifs)
+    /// Forgets a first press when what it asked about has changed: a job that
+    /// started since was never shown.
+    fn ask_anew(&self, next: &[Item]) {
+        let armed = self.again.borrow().armed(Instant::now()).map(String::from);
+        if let Some(armed) = armed
+            && find_again_action(&self.shown.borrow(), &armed) != find_again_action(next, &armed)
+        {
+            self.again.borrow_mut().reset();
+        }
+    }
+
             && self.rows_since.get().elapsed() >= SETTLED;
         if !(self.anchored.get() || settled) || self.view() == View::Tiles {
             return;
@@ -4011,14 +4030,7 @@ impl Board {
             None => false,
         };
         if updated_in_place {
-            let armed = self.again.borrow().armed(Instant::now()).map(String::from);
-            if let Some(armed) = armed {
-                let prev_act = find_again_action(&self.shown.borrow(), &armed);
-                let next_act = find_again_action(&items, &armed);
-                if prev_act != next_act {
-                    self.again.borrow_mut().reset();
-                }
-            }
+            self.ask_anew(&items);
         } else {
             if tiles_slot.is_some() {
                 // Hold on to the tile that was selected, wherever it is now.
@@ -4283,6 +4295,9 @@ impl Board {
             "SWITCHYARD" => Action::spawn(&[prog("yard"), "show".into(), "--center".into()]),
             "TANNOY" => Action::spawn(&[prog("tannoy"), "play-pause".into()]),
             "LOGBOOK" => Action::Mode(Mode::Transcripts),
+        if self.open.borrow().busy {
+            return;
+        }
             _ => return,
         };
         let it = Item::new(format!("card:{which}"), Source::Verb, which);
@@ -5149,7 +5164,10 @@ impl Board {
                     })
                     .map(|a| press_id(it, &a.label))
                     .unwrap_or_default();
-                if let Some((_, _, more)) = &self.open.borrow().leave_asks {
+                // What was said about another way out was not said about this.
+                if let Some((w, _, more)) = &self.open.borrow().leave_asks
+                    && *w == what
+                {
                     shown.extend(more.iter().cloned());
                 }
                 self.open.borrow_mut().busy = true;
