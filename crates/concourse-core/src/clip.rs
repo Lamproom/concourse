@@ -429,11 +429,15 @@ impl Store {
         let mut entries = Vec::with_capacity(raw.len() + 1);
         let mut pinned = false;
         let mut from = c.from.to_string();
+        let mut at = c.at;
         for e in raw {
             if !e.alive(c.at) {
                 continue;
             } else if e.hash == hash {
                 pinned |= e.pinned;
+                if e.at - at <= SLOWEST_COPY as f64 {
+                    at = at.max(e.at);
+                }
                 if from.is_empty() {
                     from = e.from;
                 }
@@ -441,7 +445,7 @@ impl Store {
                 entries.push(e);
             }
         }
-        let mut e = describe(hash, data, &from, c.at, secret_minutes);
+        let mut e = describe(hash, data, &from, at, secret_minutes);
         if pinned {
             e.pinned = true;
             e.expires = None;
