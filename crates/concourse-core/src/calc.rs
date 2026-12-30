@@ -236,7 +236,8 @@ impl<'a> P<'a> {
                 }
                 let name = &lower[..n.len()];
                 // sin(pi) is 0: its pi is only as near as an `f64` gets.
-                let turn = |v: f64| if v.abs() < 1e-15 * a.abs() { 0.0 } else { v };
+                let dust = (1e-15 * a.abs()).min(1e-9);
+                let turn = |v: f64| if v.abs() < dust { 0.0 } else { v };
                 Some(match (name, b) {
                     (b"sqrt", None) => a.sqrt(),
                     (b"abs", None) => a.abs(),
@@ -332,10 +333,10 @@ pub fn format(v: f64) -> String {
         return format!("{}", v as i128);
     }
     // An `f64` holds 15 digits for certain. A result past the point needs no
-    // more than ten of them there, and a longer one keeps all it has.
+    // more than ten of them there, and one with 16 before it keeps all.
     let whole = size.log10().floor().max(-1.0) as i32 + 1;
     let digits = match whole {
-        16.. => 17,
+        16 => 17,
         _ => (whole + 10).clamp(10, 15) as usize,
     };
     let Ok(short) = format!("{v:.*e}", digits - 1).parse::<f64>() else {
@@ -387,6 +388,7 @@ mod tests {
         assert_eq!(e("sin(pi) + cos(pi/2)"), "0");
         assert_eq!(e("1e15+1-1e15"), "1");
         assert_eq!(e("1e16/3"), "3333333333333333.5");
+        assert_eq!(e("1e25*0.1"), "1e24");
     }
 
     #[test]
