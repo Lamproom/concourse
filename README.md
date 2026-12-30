@@ -21,8 +21,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/concourse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/concourse?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.1)-ebcb8b" alt="Early, version 0.1">
-  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <img src="https://img.shields.io/badge/niri%20%C2%B7%20Hyprland%20%C2%B7%20sway-Linux%20%C2%B7%20Wayland-a3be8c" alt="niri, Hyprland and sway; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
@@ -42,20 +41,21 @@ builds or meetings.
 
 Concourse's daemon holds clipboard history and the file index and stays
 small. The box is GTK, like every other drawer in the suite, and leaves
-memory 90 seconds after it closes.
+memory 90 seconds after it closes (`board.linger`; the suite's
+`idle_exit_secs`, when set, decides for every drawer).
 
 ## The box
 
-Type and it searches everything at once: apps, Hyprland binds (by their
-descriptions, with the keys shown), Switchyard tasks with their last
+Type and it searches everything at once: apps, niri or Hyprland key binds (by
+their descriptions, with the keys shown), Switchyard tasks with their last
 result, open Waybill cards, git repos under `~/Sites`, windows, the lamps'
 verbs (join the meeting, pause the music, connect the VPN), power, and the
 top few files. With nothing typed it shows what you usually pick at this
-hour, and cards for the next meeting, red Switchyard tasks and what is
-playing (F1 to F3).
+hour, and cards for the next meeting, red Switchyard tasks, what is playing
+and a live recording (F1 to F4).
 
-Concourse dims the screen behind the open box by default (`scrim = true`
-under `[board]`), and pairs an XL Comfort list or grid with a live
+Whether the screen dims behind the open box follows the suite's setting
+(`scrim` under `[board]` overrides it). The box pairs an XL Comfort list or grid with a live
 right-hand preview pane for clipboard items (images, color swatches, URLs,
 expiring secrets with a reveal toggle, and text), files, notes (native
 Markdown blocks with match highlights and heading chips), quick-capture diffs,
@@ -83,7 +83,7 @@ A prefix narrows it to one source:
 | `:` | clipboard | text and images, newest first |
 | `/` | files | the index, fresh and at-work paths first |
 | `.` | symbols | emoji with GTK's keywords, arrows, math, Greek |
-| `$` | windows | grouped by workspace; workspace 10 is the agents' |
+| `$` | windows | grouped by workspace; `board.agent_workspace` names your agents' |
 | `!` | notifications | Telegraph's, `!2d deploy` for two days |
 | `;` | notes | titles, headings, tags and text in `~/Sites/notes` with live Markdown preview |
 | `++` / `;+` | capture | append to `@note#heading`, create `/folder/slug`, or add to `inbox.md` |
@@ -94,7 +94,9 @@ A prefix narrows it to one source:
 | `>` | shell | Enter runs it quietly, Ctrl+Enter in the terminal |
 | `#` | Switchyard | only its tasks, as rows |
 
-A Switchyard task with ` @fri 17:30` after its name runs then.
+A Switchyard task with ` @fri 17:30` after its name runs then. A task that
+asks before it runs or stops asks here too: a second Enter, or Switchyard's own
+board when it wants its name typed.
 
 Every row has more than one thing to do. Enter is the main one, and
 Ctrl+Enter, Shift+Enter and Ctrl+letter do the rest: a repo opens a
@@ -103,8 +105,8 @@ acks (Ctrl+A) or stops (Ctrl+S); a clip pins (Ctrl+P) or forgets (Ctrl+D);
 a window comes here (Shift+Enter) or closes (Ctrl+W). Alt+Enter lists them all,
 and on a file row opens an inline Open with picker (Ctrl+D sets the default
 through `lamproom defaults set`).
-The footer always says what the keys do to the selected row. Reboot and
-shut down ask for a second Enter, and say which builds are still running.
+The footer always says what the keys do to the selected row. A failure that
+comes after the box has closed arrives as a notification.
 
 ### The power screen
 
@@ -112,8 +114,9 @@ shut down ask for a second Enter, and say which builds are still running.
 each with its own drawing and its own place. The top four keep the session
 (lock, screens off, hold the idle line, screensaver) and take one Enter. The
 bottom four leave it (suspend, log out, reboot, shut down) and take two
-within 4 seconds. Over them it says what Switchyard is still running, before
-you press anything. Holding Enter down or double-clicking does not count as
+within 4 seconds. Over them it says what would be cut off, before you press
+anything: a build, a recording, a package update, a drive still writing. The
+second press looks again, and asks once more about anything new. Holding Enter down or double-clicking does not count as
 the second press.
 
 The arrows go between tiles. Letters pick the best match and dim the rest,
@@ -131,7 +134,8 @@ instead, set `view = "list"` under `[screens.power]` in the config.
 
 `concourse yard` (or Shift+Tab from search) is every Switchyard task as a
 small tile, with the box wider to fit four a row. What needs you comes first,
-under Now: failed, then missed, then running, then waiting its turn. The rest
+under Now: failed, then missed, then waiting for your approval, then running,
+then waiting its turn. The rest
 sit under their first tag, the tags with number keys first, then the untagged
 under Other and the shelf last.
 
@@ -142,7 +146,8 @@ to pull (↓). The corner says when it runs next, "asks" or "heavy". A running
 task shows its step, its clock against its usual length and the memory it
 holds, with a line along the bottom that fills as it goes; a queued one has a
 dashed line and its place in line. Over the tiles, each machine's lamp says
-what it runs. It asks Switchyard again every two seconds while it is open.
+what it runs. It asks Switchyard again every two seconds while it is open, and
+when Switchyard stops answering it says when it last heard and stops the clocks.
 
 The keys are the task rows': Enter runs, Ctrl+Enter shows the log, Ctrl+A
 acks a failure, Ctrl+S stops. With nothing typed, 1 to 9 run the task with
@@ -157,14 +162,16 @@ and the OOM killer sees each one alone.
 The daemon watches and serves the Wayland clipboard directly using
 `ext-data-control-v1` (with `zwlr-data-control-v1` fallback). It skips what
 password managers mark sensitive, keeps what looks like a token or a key
-for 10 minutes only, and keeps 200 entries (pinned ones never go). Enter
+for 10 minutes only, and keeps 200 entries or 512 MB, whichever comes first.
+Pinned ones never go, a pinned token included, until you unpin them. Tokens are
+masked in the list, and only you can read the folder they are in. Enter
 on a clip pastes it into the window you came from via
 `zwp-virtual-keyboard-v1` (Ctrl+Shift+V in a terminal; falls back to
 `wtype`, `ydotool`, or `dotool` when needed); Ctrl+Enter only copies.
 
-The waybar lamp says whether it is recording: dim while it is, amber
+The lamp in Gantry or waybar says whether it is recording: dim while it is, amber
 while a screen share hides previews or you paused it, red when the watcher
-is down. A click opens the history; a right click pauses it for 30
+is down. A click opens the history under the lamp; a right click pauses it for 30
 minutes or resumes it. Its tooltip also says which keys open the launcher.
 
 While the screen is shared or recorded, clipboard, window and notification
@@ -202,7 +209,7 @@ systemctl --user enable --now concourse.service
     install -Dm755 target/release/concourse target/release/concourse-board -t ~/.local/bin/
     concourse doctor
 
-The daemon starts the first time waybar runs `concourse bar`. To start it
+The daemon starts the first time the bar runs `concourse bar`. To start it
 with the session instead, copy `packaging/systemd/concourse.service` to
 `~/.config/systemd/user/`, set `ExecStart=%h/.local/bin/concourse daemon`
 and `systemctl --user enable --now concourse`. With the unit enabled,
@@ -216,8 +223,11 @@ lamp, a launcher button for the start of the bar, a power button, their colors, 
 
 `~/.config/concourse/config.toml`; every key is optional and
 `packaging/examples/config.toml` explains each one. The ones people change:
-`files.roots` and `files.exclude` (what the index covers), `repos.roots`,
-`launch.terminal`, `clip.paste`, `board.width`, `board.scrim`, `screens.power.view` and `board.linger`. A config that does not
+`files.roots` and `files.exclude` (what the index covers; local disks mounted
+under a root are read, network shares are not), `repos.roots`,
+`launch.terminal`, `launch.editor_workspace` (where notes open),
+`board.agent_workspace`, `clip.paste`, `clip.max_mb`, `board.width`,
+`board.scrim`, `board.linger` and `screens.power.view`. A config that does not
 parse is reported in the box, and the defaults run.
 
 The box takes the suite's look from bar-anchor. Restyle every drawer in

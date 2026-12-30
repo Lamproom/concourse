@@ -33,20 +33,25 @@ data and draws what `rows.rs` returns.
 
 `cargo build --workspace --locked`, `cargo test --workspace --locked`,
 `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`.
-CI also runs `cargo deny check`.
+`.githooks/pre-push` runs all of it and `cargo deny check`; there is no CI.
 
 A release is a `build: X.Y.Z` commit (the workspace version and the lock)
-with its notes in `docs/releases/X.Y.Z.md`, written for users, then the tag
-`vX.Y.Z`. `.github/workflows/release.yml` calls bar-anchor's shared release
-workflow. `.githooks/pre-push` is a verbatim copy of bar-anchor's
-`tools/pre-push`: change it there and copy it back.
+with its notes in `docs/releases/X.Y.Z.md`, written for users. Then
+`lamproom-release` (bar-anchor's `tools/release.sh`, set up by `release.toml`)
+tests, builds, publishes to GitHub Releases, updates lamproom-pkgbuilds and
+installs it here. `.githooks/pre-push` is a verbatim copy of bar-anchor's
+`tools/pre-push`, and `docker/yard.Dockerfile` of its `tools/yard.Dockerfile`:
+change them there and copy them back.
 
 ## Isolation
 
 The machine you work on runs an installed Concourse. Point a dev build
 elsewhere with `CONCOURSE_RUNTIME_DIR` (keep it short: a Unix socket path
 must fit in 108 bytes), `CONCOURSE_STATE_DIR`, `CONCOURSE_CACHE_DIR` and
-`CONCOURSE_CONFIG_DIR`.
+`CONCOURSE_CONFIG_DIR`. Those folders do not isolate the clipboard: a dev
+daemon on the real `WAYLAND_DISPLAY` records and owns the real one. Run it, and
+anything that copies or pastes, under a headless compositor with an
+`XDG_RUNTIME_DIR` of its own.
 
 Never open the dev box on the real desktop: it is an overlay that takes the
 keyboard. See it with GTK's broadway backend instead, which draws nothing on
@@ -60,19 +65,14 @@ screen:
 PNG and quits. The CLI talks to a broadway box the same way
 (`concourse open`, `concourse hide`, `concourse --dmenu`). Before pressing
 anything on the power screen of a dev box, put stubs of `systemctl`,
-`loginctl` and `layover` first in its `PATH`: they are real. No stub stops
+`loginctl`, `lamproom-session` and `layover` first in its `PATH`: they are real. No stub stops
 Log out: it asks the compositor on its socket, so never confirm it there.
 
 ## The installed copy
 
 This desk runs the released package, `lamproom-concourse-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
-
-```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
-paru -Sy --pkgbuilds && paru -S lamproom-concourse-bin
-```
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`;
+`lamproom-release` installs each new version.
 
 Never copy a build into `~/.local/bin`: a shell would find that one and the
 bar the other. Test a build from `target/`, isolated as above.
