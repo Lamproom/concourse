@@ -194,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "concourse"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "bar-anchor",
  "concourse-core",
@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "concourse-board"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "concourse-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "bar-anchor",
  "libc",
