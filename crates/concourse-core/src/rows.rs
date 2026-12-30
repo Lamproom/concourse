@@ -1017,7 +1017,7 @@ pub fn docs(docs: &[Doc], hits: &[DocHit], cfg: &Config, now: f64) -> Vec<Item> 
             .act(
                 "append",
                 Key::Ctrl('a'),
-                Action::Query(format!("++ @{} ", d.stem)),
+                Action::Query(crate::capture::append_to(&d.rel)),
             );
             if cfg.notes.private {
                 it = it.private();

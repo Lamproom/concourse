@@ -77,17 +77,29 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
     }
 
     if let Some(rest) = trimmed.strip_prefix('@') {
-        let (spec, body) = split_target_body(rest);
-        if spec.is_empty() {
-            return None;
-        }
-        let (note_q, heading) = match spec.split_once('#') {
+        // `@"a note.md"#heading text`: a quoted name may hold spaces and `#`.
+        let quoted = rest.strip_prefix('"').and_then(|r| r.split_once('"'));
+        let (note_q, spec, body) = match quoted {
+            Some((name, rest)) => {
+                let (spec, body) = split_target_body(rest);
+                (Some(name.trim()), spec, body)
+            }
+            None => {
+                let (spec, body) = split_target_body(rest);
+                (None, spec, body)
+            }
+        };
+        let (before, heading) = match spec.split_once('#') {
             Some((n, h)) => (
                 n.trim(),
                 (!h.trim().is_empty()).then(|| h.trim().to_string()),
             ),
             None => (spec.trim(), None),
         };
+        let note_q = note_q.unwrap_or(before);
+        if note_q.is_empty() {
+            return None;
+        }
         let doc = resolve_doc(note_q, docs)?;
         let text = body.trim().to_string();
         let tags = docs::extract_hashtags(&text);
@@ -122,6 +134,16 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
         line,
         existing,
     ))
+}
+
+/// The box's text that appends to the note at `rel`, by its path: two
+/// folders may hold notes of one name.
+pub fn append_to(rel: &str) -> String {
+    if rel.contains(|c: char| c.is_whitespace() || c == '#') {
+        format!("++ @\"{rel}\" ")
+    } else {
+        format!("++ @{rel} ")
+    }
 }
 
 fn split_target_body(s: &str) -> (&str, &str) {
@@ -232,7 +254,13 @@ pub fn plan_append(
                 .enumerate()
                 .map(|(i, l)| (start + i + 1, (*l).to_string()))
                 .collect();
-            let insert_line = insert_at + 1 + usize::from(adds_heading.is_some());
+            // As `apply` writes it: a new heading has a blank line before it.
+            let new_head = match insert_at.checked_sub(1).map(|i| lines[i].trim()) {
+                _ if adds_heading.is_none() => 0,
+                Some(last) if !last.is_empty() => 2,
+                _ => 1,
+            };
+            let insert_line = insert_at + 1 + new_head;
             (insert_line, context_before, adds_heading)
         };
     CapturePlan {
@@ -261,55 +289,29 @@ fn placement(lines: &[&str], heading: Option<&str>) -> (usize, Option<String>) {
             .then(|| docs::parse_heading_slice(lines[i].trim()))
             .flatten()
     };
-    for idx in 0..lines.len() {
-        let Some((lvl, text)) = heading_at(idx) else {
-            continue;
-        };
-        if docs::contains_lower(text, &hl) {
-            // Insert right before the next heading of equal or higher level.
-            let mut end = lines.len();
-            for j in idx + 1..lines.len() {
-                if let Some((nlvl, _)) = heading_at(j)
-                    && nlvl <= lvl
-                {
-                    end = j;
-                    break;
-                }
-            }
-            while end > idx + 1 && lines[end - 1].trim().is_empty() {
-                end -= 1;
-            }
-            return (end, None);
+    // `#Ports` means "Ports" before "Old ports", wherever they stand.
+    let named = |same: &dyn Fn(&str) -> bool| {
+        (0..lines.len()).find_map(|i| heading_at(i).filter(|(_, t)| same(t)).map(|(l, _)| (i, l)))
+    };
+    let found =
+        named(&|t| eq_lower(t.trim(), &hl)).or_else(|| named(&|t| docs::contains_lower(t, &hl)));
+    if let Some((idx, lvl)) = found {
+        // Insert right before the next heading of equal or higher level.
+        let mut end = (idx + 1..lines.len())
+            .find(|j| heading_at(*j).is_some_and(|(l, _)| l <= lvl))
+            .unwrap_or(lines.len());
+        while end > idx + 1 && lines[end - 1].trim().is_empty() {
+            end -= 1;
         }
+        return (end, None);
     }
     (lines.len(), Some(format!("## {h}")))
 }
 
 /// Which lines are in a fenced code block, where `# comment` is no heading.
 fn fenced(lines: &[&str]) -> Vec<bool> {
-    let mut open: Option<(char, usize)> = None;
-    lines
-        .iter()
-        .map(|l| {
-            let t = l.trim();
-            let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'));
-            let run = mark.map_or(0, |m| t.chars().take_while(|c| *c == m).count());
-            match open {
-                Some((m, n)) => {
-                    // Only a bare fence at least as long closes it.
-                    if mark == Some(m) && run >= n && t.len() == run {
-                        open = None;
-                    }
-                    true
-                }
-                None if run >= 3 => {
-                    open = mark.map(|m| (m, run));
-                    true
-                }
-                None => false,
-            }
-        })
-        .collect()
+    let mut fence = docs::Fence::default();
+    lines.iter().map(|l| fence.holds(l.trim())).collect()
 }
 
 /// Finds up to `limit` existing notes related to `body` (excluding `exclude`).
@@ -609,5 +611,47 @@ mod tests {
         assert!(apply(&created.target, None, "dup", true).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_named_heading_wins_and_the_line_shown_is_the_line_written() {
+        let d = scratch("place");
+        let note = d.join("a.md");
+        let text = "# Old ports\n\n- 1\n\n# Ports\n\n- 2\n";
+        for (heading, line) in [("ports", 8), ("new", 10), ("old", 4)] {
+            std::fs::write(&note, text).unwrap();
+            let p = plan_append(
+                note.clone(),
+                "a.md".into(),
+                Some(heading.into()),
+                String::new(),
+                vec![],
+                "- x".into(),
+                None,
+            );
+            let wrote = apply(&note, Some(heading), "- x", false).unwrap();
+            assert_eq!((p.insert_line, wrote), (line, line), "{heading}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// "append" on one of two notes with one name must not write to the other.
+    #[test]
+    fn append_names_the_note_by_its_path() {
+        let doc = |rel: &str| {
+            docs::build_doc(Path::new("/n").join(rel), rel.into(), String::new(), 0.0, 0)
+        };
+        let docs = [
+            doc("a/README.md"),
+            doc("b/README.md"),
+            doc("c d/to do #1.md"),
+        ];
+        let cfg = Notes::default();
+        for d in &docs {
+            let typed = append_to(&d.rel);
+            let text = format!("{}hello", typed.strip_prefix("++").unwrap());
+            let p = parse(&text, &docs, &cfg, 0.0).unwrap();
+            assert_eq!((p.target, p.body.as_str()), (d.path.clone(), "hello"));
+        }
     }
 }

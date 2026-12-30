@@ -318,6 +318,33 @@ fn count_words(s: &str) -> usize {
     words
 }
 
+/// Follows fenced code blocks down a note, where `# comment` is no heading.
+#[derive(Default)]
+pub struct Fence(Option<(char, usize)>);
+
+impl Fence {
+    /// Whether this trimmed line is a fence or inside one.
+    pub fn holds(&mut self, line: &str) -> bool {
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = mark.map_or(0, |m| line.chars().take_while(|c| *c == m).count());
+        match self.0 {
+            Some((m, n)) => {
+                // Only a bare fence at least as long closes it.
+                if mark == Some(m) && run >= n && line.len() == run {
+                    self.0 = None;
+                }
+                true
+            }
+            // Backticks after the opening ones make it inline code: ```x```.
+            None if run >= 3 && !(mark == Some('`') && line[run..].contains('`')) => {
+                self.0 = mark.map(|m| (m, run));
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Parses one note's metadata from its body. Pure helper for tests and scan.
 pub fn build_doc(path: PathBuf, rel: String, body: String, mtime: f64, bytes: u64) -> Doc {
     let folder = rel
@@ -334,7 +361,7 @@ pub fn build_doc(path: PathBuf, rel: String, body: String, mtime: f64, bytes: u6
     let mut tags = fm_tags;
     let mut first_h1: Option<String> = None;
     let mut snippet = String::new();
-    let mut in_fence = false;
+    let mut fence = Fence::default();
     let mut words = 0usize;
 
     for (idx, raw) in body.lines().enumerate() {
@@ -344,11 +371,7 @@ pub fn build_doc(path: PathBuf, rel: String, body: String, mtime: f64, bytes: u6
             continue;
         }
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
+        if fence.holds(trimmed) {
             continue;
         }
         if let Some((lvl, text)) = parse_heading_slice(trimmed) {
