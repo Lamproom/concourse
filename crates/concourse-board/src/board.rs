@@ -710,7 +710,7 @@ impl Board {
         bar_anchor::look::install(
             drawer.window(),
             "concourse",
-            &format!("{APP_CSS}\n{}", scaled_css(APP_CSS)),
+            APP_CSS,
             Some(paths::config_dir().join("style.css")),
         );
 
@@ -5443,33 +5443,6 @@ struct FileJobSpec {
 
 /// The sheet's font sizes again for the suite's larger scales, which put a
 /// class on the window.
-fn scaled_css(css: &str) -> String {
-    let mut out = String::new();
-    for rule in css.split('}') {
-        let Some((head, body)) = rule.rsplit_once('{') else {
-            continue;
-        };
-        let selector = head.rsplit("*/").next().unwrap_or(head).trim();
-        let Some(px) = body
-            .split(';')
-            .find_map(|d| {
-                d.trim()
-                    .strip_prefix("font-size:")?
-                    .trim()
-                    .strip_suffix("px")
-            })
-            .and_then(|n| n.parse::<f64>().ok())
-        else {
-            continue;
-        };
-        for (class, by) in [("scale-comfort", 1.15), ("scale-large", 1.25)] {
-            let sel = selector.replace(".concourse ", &format!(".concourse.{class} "));
-            out.push_str(&format!("{sel} {{ font-size: {:.1}px; }}\n", px * by));
-        }
-    }
-    out
-}
-
 fn scrim(cfg: &Config) -> Scrim {
     match cfg.board.scrim {
         None => Scrim::Auto,
