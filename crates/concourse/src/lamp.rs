@@ -83,25 +83,5 @@ pub fn run() -> i32 {
 /// The keys the compositor opens the launcher with, or none when unsupported
 /// or when no such plain bind exists.
 fn launcher_keys() -> Option<String> {
-    let list = bar_anchor::binds().ok()?;
-    let mut lua = std::collections::BTreeMap::new();
-    let raw: Vec<hypr::RawBind> = list
-        .into_iter()
-        .map(|b| {
-            if let Some(expr) = b.lua_dispatch {
-                lua.insert(b.description.clone(), expr);
-            }
-            hypr::RawBind {
-                modmask: b.modmask,
-                key: b.key,
-                keycode: b.keycode,
-                description: b.description,
-                has_description: b.has_description,
-                mouse: b.mouse,
-                release: b.release,
-                submap: b.submap,
-            }
-        })
-        .collect();
-    hypr::launcher_keys(&hypr::binds(&raw, &lua))
+    hypr::launcher_keys(&hypr::read_binds().ok()?)
 }

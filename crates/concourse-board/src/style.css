@@ -2,7 +2,6 @@
    Strictly GTK4 CSS: no color-mix(), gap, grid-template-columns, or aspect-ratio. */
 
 .concourse .panel {
-  background: @ba_menu;
   border: 1px solid @ba_border;
   border-radius: 18px;
   padding: 18px 18px 0 18px;

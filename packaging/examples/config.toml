@@ -4,10 +4,13 @@
 [board]
 width = 1120.0
 # Dim the screen behind the box while it is open.
-scrim = true
+# Left out, it follows the suite's setting, as every Lamproom drawer does.
+# scrim = true
 # Seconds the box stays in memory after it closes, so the next open is
-# instant. 0 exits at once.
+# instant. 0 keeps it for good.
 linger = 90
+# The workspace your agents put their windows on: they are marked there.
+# agent_workspace = 10
 max_rows = 40
 
 [launch]
@@ -20,6 +23,8 @@ terminal_classes = ["kitty", "float-term", "foot", "Alacritty", "org.wezfurlong.
 # How paste chords are sent: "auto" (native virtual keyboard, falling back to
 # wtype, ydotool, or dotool), "builtin", "wtype", "ydotool", or "dotool".
 paste_backend = "auto"
+# Open notes and transcripts on this workspace. Left out, where you are.
+# editor_workspace = 5
 
 [files]
 # Folders to index, and glob patterns to leave out below them (matching
@@ -30,7 +35,8 @@ exclude = ["go/pkg", "Android/Sdk", "Rime/backups", "node_modules", "target", ".
 fresh = 60
 # And in the background this often (minutes, 0 for never).
 every = 60
-# Stay on each root's filesystem (skips mounted network shares).
+# Skip network shares and removable drives mounted under a root. Local disks
+# mounted there are read.
 one_file_system = true
 
 [notes]
@@ -51,6 +57,8 @@ editor = "nvim"
 [clip]
 record = true
 max_items = 200
+# Unpinned entries also go, oldest first, over this many MB. 0 for no limit.
+max_mb = 512
 # Minutes an entry that looks like a token or a key is kept.
 secret_minutes = 10
 # Enter pastes into the window you came from; Ctrl+Enter only copies.

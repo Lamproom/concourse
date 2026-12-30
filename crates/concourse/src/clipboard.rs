@@ -7,6 +7,7 @@
 //! threads so a hung client never stalls the event loop.
 
 use crate::daemon::Shared;
+use concourse_core::clip::holds_secret;
 use concourse_core::config::Clip;
 
 #[cfg(target_os = "linux")]
@@ -46,24 +47,6 @@ pub(crate) fn select_text_mime(mimes: &[String]) -> Option<String> {
                 && !m.starts_with("text/x-moz-")
         })
         .cloned()
-}
-
-pub(crate) fn is_sensitive_clip(data: &[u8]) -> bool {
-    let start = data
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(data.len());
-    let end = data
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .map(|i| i + 1)
-        .unwrap_or(start);
-    let trimmed = &data[start..end];
-    trimmed
-        .windows(b"PRIVATE KEY-----".len())
-        .any(|w| w == b"PRIVATE KEY-----")
-        || (trimmed.len() <= 1024
-            && concourse_core::clip::looks_secret(&String::from_utf8_lossy(trimmed)))
 }
 
 pub(crate) fn select_image_mime(mimes: &[String]) -> Option<String> {
@@ -592,7 +575,7 @@ mod linux {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
-        if is_sensitive_clip(data) {
+        if holds_secret(data) {
             clear_owned_clip();
             return;
         }
@@ -673,7 +656,7 @@ mod linux {
             return;
         }
         let from = store::active_class();
-        let s = Store::new(paths::clip_dir());
+        let s = Store::with(paths::clip_dir(), clip_cfg);
         match s.add(
             Copied {
                 data,
@@ -683,9 +666,15 @@ mod linux {
             clip_cfg.max_items,
             clip_cfg.secret_minutes,
         ) {
-            Ok(Some(_)) => daemon::refresh_clips(d, &s),
+            Ok(Some(_)) => {
+                daemon::set_store_problem(d, None);
+                daemon::refresh_clips(d, &s);
+            }
             Ok(None) => {}
-            Err(e) => eprintln!("concourse: clipboard history: {e}"),
+            Err(e) => {
+                eprintln!("concourse: clipboard history: {e}");
+                daemon::set_store_problem(d, Some(format!("the last copy was not stored: {e}")));
+            }
         }
     }
 
@@ -743,7 +732,9 @@ mod linux {
     struct OfferData(Mutex<Vec<String>>);
 
     struct SourceData {
-        payload: Arc<Vec<u8>>,
+        /// Taken out once another app owns the clipboard: the object itself
+        /// can outlive its use.
+        payload: Mutex<Option<Arc<Vec<u8>>>>,
         active_writers: Arc<AtomicUsize>,
     }
 
@@ -1091,7 +1082,9 @@ mod linux {
         let Some(guard) = try_acquire_slot(&data.active_writers, MAX_WRITERS) else {
             return;
         };
-        let payload = data.payload.clone();
+        let Some(payload) = data.payload.lock().unwrap().clone() else {
+            return;
+        };
         std::thread::spawn(move || {
             let _guard = guard;
             write_fd_timeout(fd, &payload, SEND_TIMEOUT);
@@ -1112,6 +1105,7 @@ mod linux {
                     spawn_source_sender(&mime_type, fd, data);
                 }
                 ext_data_control_source_v1::Event::Cancelled => {
+                    data.payload.lock().unwrap().take();
                     if state
                         .owned_source
                         .as_ref()
@@ -1140,6 +1134,7 @@ mod linux {
                     spawn_source_sender(&mime_type, fd, data);
                 }
                 zwlr_data_control_source_v1::Event::Cancelled => {
+                    data.payload.lock().unwrap().take();
                     if state
                         .owned_source
                         .as_ref()
@@ -1160,11 +1155,11 @@ mod linux {
         state: &mut ClipState,
         qh: &QueueHandle<ClipState>,
         conn: &Connection,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         mime: Option<String>,
     ) -> Result<(), String> {
         let sdata = SourceData {
-            payload: Arc::new(data),
+            payload: Mutex::new(Some(data)),
             active_writers: state.active_writers.clone(),
         };
         let offered = copy_mimes(mime.as_deref());
@@ -1302,7 +1297,7 @@ mod linux {
         if state.current_offer.is_none()
             && let Some((data, mime)) = load_owned_clip()
         {
-            let _ = set_selection_cmd(&mgr, &dev, &mut state, &qh, &conn, data, mime);
+            let _ = set_selection_cmd(&mgr, &dev, &mut state, &qh, &conn, Arc::new(data), mime);
         }
         *last_problem = None;
         if clip_cfg.record {
@@ -1326,6 +1321,7 @@ mod linux {
             loop {
                 match rx.try_recv() {
                     Ok(ClipCmd::Copy { data, mime, reply }) => {
+                        let data = Arc::new(data);
                         let persisted = data.clone();
                         let persisted_mime = mime.clone();
                         let res = set_selection_cmd(&mgr, &dev, &mut state, &qh, &conn, data, mime);
@@ -1599,13 +1595,11 @@ mod tests {
 
     #[test]
     fn sensitive_clip_is_not_persisted() {
-        assert!(is_sensitive_clip(
-            b"ghp_abcdefghijklmnopqrstuvwxyz0123456789"
-        ));
-        assert!(is_sensitive_clip(
+        assert!(holds_secret(b"ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(holds_secret(
             b"  -----BEGIN OPENSSH PRIVATE KEY-----\nabc\n  "
         ));
-        assert!(!is_sensitive_clip(b"echo hello world"));
-        assert!(!is_sensitive_clip(b"/home/nate/Sites/concourse/crates"));
+        assert!(!holds_secret(b"echo hello world"));
+        assert!(!holds_secret(b"/home/nate/Sites/concourse/crates"));
     }
 }

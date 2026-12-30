@@ -94,6 +94,7 @@ fn make_apps(n: usize) -> Vec<desktop::Entry> {
 fn make_binds(n: usize) -> Vec<Bind> {
     (0..n)
         .map(|i| Bind {
+            argv: None,
             title: format!("Window action {i} toggle focus"),
             tags: "hyprland window workspace move".into(),
             description: format!("Window action {i} toggle focus · hyprland window"),
@@ -117,6 +118,9 @@ fn make_yard(n: usize, now: f64) -> (Vec<YardTask>, YardSummary) {
         };
         let tag = tags[i % tags.len()];
         tasks.push(YardTask {
+            stop_confirm: String::new(),
+            approval: None,
+            unreachable: None,
             id: id.clone(),
             label: format!("Task {i} build & check"),
             description: format!("Runs checks for service {i}"),
@@ -500,7 +504,8 @@ fn main() {
             &Verbs {
                 next_event: None,
                 player: None,
-                vpn: Some(("wg0", true)),
+                next_join: None,
+                vpn: Some(("wg0", concourse_core::lamps::Vpn::Up)),
                 timetable: true,
                 telegraph: true,
                 switchyard: true,
@@ -516,7 +521,7 @@ fn main() {
             running: &running_names,
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         }));
         pool.extend(rows::windows(&clients, &ctx));
         let order = matcher::rank(&pool, "dep", |it| {
@@ -712,7 +717,8 @@ fn main() {
             &Verbs {
                 next_event: None,
                 player: None,
-                vpn: Some(("wg0", true)),
+                next_join: None,
+                vpn: Some(("wg0", concourse_core::lamps::Vpn::Up)),
                 timetable: true,
                 telegraph: true,
                 switchyard: true,
@@ -728,7 +734,7 @@ fn main() {
             running: &running_names,
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         }));
         pool.extend(rows::windows_flat(&clients, &ctx));
         let order = matcher::rank_top(&pool, "dep", 40, |it| {

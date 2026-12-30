@@ -47,7 +47,7 @@ pub fn run() -> i32 {
     }
     let (max_items, secret_minutes) = (cfg.clip.max_items, cfg.clip.secret_minutes);
     let from = active_class();
-    let store = Store::new(paths::clip_dir());
+    let store = Store::with(paths::clip_dir(), &cfg.clip);
     match store.add(
         Copied {
             data: &data,

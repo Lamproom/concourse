@@ -21,6 +21,40 @@ pub struct RawBind {
     pub mouse: bool,
     pub release: bool,
     pub submap: String,
+    /// The command that does what the bind does, where the compositor's
+    /// config says it (niri).
+    pub argv: Option<Vec<String>>,
+}
+
+impl From<bar_anchor::Bind> for RawBind {
+    fn from(b: bar_anchor::Bind) -> RawBind {
+        RawBind {
+            modmask: b.modmask,
+            key: b.key,
+            keycode: b.keycode,
+            description: b.description,
+            has_description: b.has_description,
+            mouse: b.mouse,
+            release: b.release,
+            submap: b.submap,
+            argv: b.argv,
+        }
+    }
+}
+
+/// The compositor's binds worth a row, or why there are none.
+pub fn read_binds() -> Result<Vec<Bind>, bar_anchor::wm::Error> {
+    let mut lua = BTreeMap::new();
+    let raw: Vec<RawBind> = bar_anchor::binds()?
+        .into_iter()
+        .map(|mut b| {
+            if let Some(expr) = b.lua_dispatch.take() {
+                lua.insert(b.description.clone(), expr);
+            }
+            b.into()
+        })
+        .collect();
+    Ok(binds(&raw, &lua))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +68,8 @@ pub struct Bind {
     pub keys: Vec<String>,
     /// The Lua dispatcher to run it, when the config says it plainly.
     pub dispatch: Option<String>,
+    /// The command to run it, on a compositor that says one.
+    pub argv: Option<Vec<String>>,
 }
 
 /// The binds worth a row: described, not mouse drags, not a key's release
@@ -62,6 +98,7 @@ pub fn binds(raw: &[RawBind], lua: &BTreeMap<String, String>) -> Vec<Bind> {
             tags,
             keys: keycaps(b.modmask, &b.key, b.keycode),
             dispatch: lua.get(&b.description).cloned(),
+            argv: b.argv.clone(),
             description: b.description.clone(),
         });
     }
@@ -163,6 +200,9 @@ pub fn launcher_keys(binds: &[Bind]) -> Option<String> {
     binds
         .iter()
         .find(|b| {
+            if let Some(argv) = &b.argv {
+                return opens_box(argv.iter().map(String::as_str));
+            }
             let Some(line) = b
                 .dispatch
                 .as_deref()
@@ -172,12 +212,16 @@ pub fn launcher_keys(binds: &[Bind]) -> Option<String> {
             else {
                 return false;
             };
-            let mut words = line.split_whitespace();
-            let prog = words.next().unwrap_or_default();
-            prog.rsplit('/').next() == Some("concourse")
-                && words.all(|w| matches!(w, "toggle" | "open" | "all"))
+            opens_box(line.split_whitespace())
         })
         .map(|b| b.keys.join("+"))
+}
+
+/// Whether a command line opens the mixed box and nothing more.
+fn opens_box<'a>(mut words: impl Iterator<Item = &'a str>) -> bool {
+    let prog = words.next().unwrap_or_default();
+    prog.rsplit('/').next() == Some("concourse")
+        && words.all(|w| matches!(w, "toggle" | "open" | "all"))
 }
 
 /// The top-level arguments of a call, from just after its `(`; and how
@@ -433,6 +477,7 @@ hl.bind(mod .. " + X", hl.dsp.exec_cmd("a" .. b), { description = "Joined" })
             description: String::new(),
             keys: keys.iter().map(|k| k.to_string()).collect(),
             dispatch: Some(format!("hl.dsp.exec_cmd(\"{cmd}\")")),
+            argv: None,
         };
         let clip = bind(&["Super", "Alt", "V"], "~/.local/bin/concourse clip");
         let all = bind(&["Super", "D"], "~/.local/bin/concourse");
@@ -440,6 +485,14 @@ hl.bind(mod .. " + X", hl.dsp.exec_cmd("a" .. b), { description = "Joined" })
         assert_eq!(launcher_keys(&[clip, all]).as_deref(), Some("Super+D"));
         let other = bind(&["Super", "D"], "walker");
         assert_eq!(launcher_keys(&[other]), None);
+        let niri = |keys: &[&str], argv: &[&str]| Bind {
+            dispatch: None,
+            argv: Some(argv.iter().map(|a| a.to_string()).collect()),
+            ..bind(keys, "")
+        };
+        let files = niri(&["Super", "V"], &["concourse", "files"]);
+        let all = niri(&["Super", "D"], &["concourse"]);
+        assert_eq!(launcher_keys(&[files, all]).as_deref(), Some("Super+D"));
     }
 
     #[test]

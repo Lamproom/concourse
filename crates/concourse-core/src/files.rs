@@ -9,33 +9,67 @@ use std::collections::BinaryHeap;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// fd's arguments for the configured roots. Hidden files and what
-/// .gitignore lists stay out (fd's defaults), and so does each exclude.
-pub fn fd_args(cfg: &Files) -> Vec<String> {
-    let mut a: Vec<String> = [
-        "--type",
-        "f",
-        "--type",
-        "d",
-        "--absolute-path",
-        "--color",
-        "never",
-        "--no-require-git",
-    ]
-    .map(String::from)
-    .to_vec();
-    if cfg.one_file_system {
-        a.push("--one-file-system".into());
+/// Filesystems on a disk of this machine.
+const LOCAL: &[&str] = &[
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "bcachefs",
+];
+
+/// What is mounted strictly under `root`: the local disks the index reads
+/// too, and the mounts it leaves out (network shares, removable drives).
+/// Hidden and excluded ones are in neither.
+pub fn mounts_under(root: &Path, cfg: &Files) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    split_mounts(&info, root, &cfg.exclude)
+}
+
+fn split_mounts(info: &str, root: &Path, exclude: &[String]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut local, mut left): (Vec<PathBuf>, Vec<PathBuf>) = (vec![], vec![]);
+    for line in info.lines() {
+        // "36 35 98:0 /mnt1 /mnt/parent rw shared:1 - ext4 /dev/sda1 rw"
+        let Some((head, tail)) = line.split_once(" - ") else {
+            continue;
+        };
+        let (Some(at), Some(kind)) = (
+            head.split_whitespace().nth(4),
+            tail.split_whitespace().next(),
+        ) else {
+            continue;
+        };
+        // autofs is the mount point before anything is mounted.
+        if kind == "autofs" {
+            continue;
+        }
+        let at = PathBuf::from(unescape(at));
+        let Some(rel) = at.strip_prefix(root).ok().filter(|r| *r != Path::new("")) else {
+            continue;
+        };
+        let words = rel.to_string_lossy();
+        let slashed = format!("/{words}/");
+        if words.split('/').any(|p| p.starts_with('.'))
+            || exclude
+                .iter()
+                .any(|x| slashed.contains(&format!("/{}/", x.trim_matches('/'))))
+        {
+            continue;
+        }
+        let list = if LOCAL.contains(&kind) {
+            &mut local
+        } else {
+            &mut left
+        };
+        if !list.contains(&at) {
+            list.push(at);
+        }
     }
-    for x in &cfg.exclude {
-        a.push("--exclude".into());
-        a.push(x.clone());
-    }
-    a.push(".".into());
-    for r in &cfg.roots {
-        a.push(crate::paths::expand(r).display().to_string());
-    }
-    a
+    (local, left)
+}
+
+/// mountinfo writes a space as `\040`.
+fn unescape(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 /// One indexed path stored as offsets into [`FileIndex`]'s backing buffer.
@@ -729,25 +763,21 @@ pub fn search_with(
 mod tests {
     use super::*;
 
+    /// A second disk under home is searched; a network share is not walked.
     #[test]
-    fn args_name_roots_and_excludes() {
-        let cfg = Files {
-            roots: vec!["/r".into()],
-            exclude: vec!["go/pkg".into()],
-            fresh: 60,
-            every: 60,
-            one_file_system: true,
-        };
-        let a = fd_args(&cfg);
-        assert!(a.windows(2).any(|w| w == ["--exclude", "go/pkg"]));
-        assert!(a.iter().any(|x| x == "--one-file-system"));
-        assert_eq!(a.last().unwrap(), "/r");
-
-        let cross = Files {
-            one_file_system: false,
-            ..cfg
-        };
-        assert!(!fd_args(&cross).iter().any(|x| x == "--one-file-system"));
+    fn only_local_mounts_are_read() {
+        let info = "\
+22 1 0:20 / / rw shared:1 - btrfs /dev/nvme0n1p2 rw
+40 22 0:21 /@home /home/me rw shared:2 - btrfs /dev/nvme0n1p2 rw
+41 40 0:22 /@sites /home/me/My\\040Sites rw shared:3 - btrfs /dev/nvme1n1 rw
+42 40 0:23 / /home/me/Nas rw shared:4 - autofs systemd-1 rw
+43 42 0:24 / /home/me/Nas rw shared:5 - cifs //nas/x rw
+44 40 0:25 / /home/me/.cache/doc rw - fuse.portal portal rw
+45 40 0:26 / /home/me/work/target rw - ext4 /dev/sdb1 rw
+";
+        let (local, left) = split_mounts(info, Path::new("/home/me"), &["target".into()]);
+        assert_eq!(local, [PathBuf::from("/home/me/My Sites")]);
+        assert_eq!(left, [PathBuf::from("/home/me/Nas")]);
     }
 
     #[test]

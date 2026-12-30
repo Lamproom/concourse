@@ -107,7 +107,14 @@ pub fn clip(args: &[String]) -> i32 {
         Some("pause") => {
             let secs = match args.get(1) {
                 Some(s) => match time::span(s) {
-                    Some(v) => v as u64,
+                    Some(v) if v >= 1.0 => v as u64,
+                    // 0 seconds would pause until resumed.
+                    Some(_) => {
+                        eprintln!(
+                            "concourse: a pause needs at least a second; leave the span out to pause until you resume"
+                        );
+                        return 2;
+                    }
                     None => {
                         eprintln!("concourse: {s:?} is not a span such as 30m or 2h");
                         return 2;
@@ -120,7 +127,10 @@ pub fn clip(args: &[String]) -> i32 {
         Some("resume") => report(daemon::request(&Request::Resume, true)),
         Some("ls" | "list") => {
             let store = Store::new(paths::clip_dir());
-            let entries = store.list(time::now());
+            let mut entries = store.list(time::now());
+            for e in &mut entries {
+                e.preview = e.shown();
+            }
             if args.iter().any(|a| a == "--json") {
                 println!("{}", serde_json::to_string_pretty(&entries).unwrap());
                 return 0;
@@ -133,9 +143,11 @@ pub fn clip(args: &[String]) -> i32 {
                         "[image {}]",
                         e.dims.map(|(w, h)| format!("{w}x{h}")).unwrap_or_default()
                     ),
-                    Kind::Text if e.expires.is_some() => {
-                        "[looks like a secret; forgotten soon]".into()
-                    }
+                    Kind::Text if e.is_secret() => format!(
+                        "[looks like a secret{}] {}",
+                        if e.pinned { "" } else { "; forgotten soon" },
+                        e.preview
+                    ),
                     Kind::Text => concourse_core::text::one_line(&e.preview, 80),
                 };
                 let pin = if e.pinned { " (pinned)" } else { "" };
@@ -229,7 +241,12 @@ pub fn status(json: bool) -> i32 {
                     s.files,
                     if s.indexing { " (rebuilding now)" } else { "" }
                 );
-                for p in s.problem.iter().chain(&s.screen.problem()) {
+                for p in s
+                    .problem
+                    .iter()
+                    .chain(&s.index_problem)
+                    .chain(&s.screen.problem())
+                {
                     println!("problem: {p}");
                 }
             }
@@ -265,7 +282,7 @@ pub fn doctor() -> i32 {
         if ok {
             println!("ok    {what}");
         } else {
-            println!("FAIL  {what}: {fix}");
+            println!("fail  {what}: {fix}");
             bad += 1;
         }
     };
@@ -275,7 +292,6 @@ pub fn doctor() -> i32 {
         "config",
         cfg_err.as_deref().unwrap_or(""),
     );
-    check(true, "file indexer (native ignore)", "");
     let vkbd_ok = crate::paste::has_virtual_keyboard().unwrap_or(false);
     let fallback_paste = ["wtype", "ydotool", "dotool"]
         .into_iter()
@@ -365,6 +381,11 @@ pub fn doctor() -> i32 {
     match daemon::request(&Request::State, false) {
         Ok(s) => {
             check(
+                s.index_problem.is_none(),
+                "file index",
+                s.index_problem.as_deref().unwrap_or_default(),
+            );
+            check(
                 s.recording != Recording::Broken,
                 &clip_label,
                 s.problem.as_deref().unwrap_or("not recording"),
@@ -398,23 +419,31 @@ pub fn doctor() -> i32 {
             ),
         ),
     }
-    let lamps = [
-        "yard",
-        "waybill",
-        "telegraph",
-        "timetable",
-        "tannoy",
-        "logbook",
-        "tablet",
-        "layover",
-    ];
-    let found: Vec<&str> = lamps
+    let left: Vec<String> = cfg
+        .files
+        .roots
         .iter()
-        .copied()
-        .filter(|p| paths::have_program(p))
+        .filter(|_| cfg.files.one_file_system)
+        .flat_map(|r| concourse_core::files::mounts_under(&paths::expand(r), &cfg.files).1)
+        .map(|p| paths::tilde(&p))
+        .collect();
+    if !left.is_empty() {
+        println!(
+            "info  not in the file index (network or removable): {}",
+            left.join(", ")
+        );
+    }
+    match concourse_core::hypr::read_binds() {
+        Ok(b) => println!("info  key binds: {}", plural(b.len(), "bind", "binds")),
+        Err(e) => println!("info  key binds: {e}"),
+    }
+    let found: Vec<&str> = bar_anchor::catalog::APPS
+        .iter()
+        .map(|a| a.binary)
+        .filter(|b| *b != "concourse" && paths::have_program(b))
         .collect();
     println!(
-        "info  lamps found: {}",
+        "info  Lamproom apps found: {}",
         if found.is_empty() {
             "none".into()
         } else {

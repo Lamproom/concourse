@@ -183,6 +183,26 @@ pub struct SaveMeetingNote {
     pub marks: Vec<crate::lamps::MeetingMark>,
 }
 
+/// The ways out of the session, by `lamproom-session`'s names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    Suspend,
+    Logout,
+    Reboot,
+    Poweroff,
+}
+
+impl Leave {
+    pub fn name(self) -> &'static str {
+        match self {
+            Leave::Suspend => "suspend",
+            Leave::Logout => "logout",
+            Leave::Reboot => "reboot",
+            Leave::Poweroff => "poweroff",
+        }
+    }
+}
+
 /// What a row does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -216,8 +236,9 @@ pub enum Action {
     Terminal { line: String, dir: Option<PathBuf> },
     /// A Hyprland dispatch: a Lua expression for 0.55's Lua config.
     Dispatch(String),
-    /// End the compositor's session, whichever compositor it is.
-    ExitSession { force: bool },
+    /// Suspend, or end the session: `shown` is what the box said would be
+    /// cut off, so anything newer is said before it happens.
+    Leave { how: Leave, shown: Vec<String> },
     /// Put text on the clipboard, then paste it into the window the box
     /// opened over when `paste` is set.
     Copy { text: String, paste: bool },
@@ -287,6 +308,7 @@ impl Action {
             self,
             Action::Again { .. }
                 | Action::Run { .. }
+                | Action::Leave { .. }
                 | Action::Say(_)
                 | Action::Query(_)
                 | Action::Mode(_)

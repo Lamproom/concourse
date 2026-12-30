@@ -5,6 +5,7 @@
 //! --json`) and Tablet (`tablet status --json`). Every field is optional:
 //! an older or newer app still gives rows.
 
+use crate::item::Tone;
 use serde::Deserialize;
 
 // Switchyard
@@ -54,7 +55,14 @@ pub struct YardTask {
     #[serde(deserialize_with = "error_words")]
     pub error: Option<String>,
     pub last: Option<YardLast>,
+    /// The guard on a run: none, hold or type.
     pub confirm: String,
+    /// The same, on stopping it.
+    pub stop_confirm: String,
+    /// Its schedule waits for `yard approve`.
+    pub approval: Option<serde::de::IgnoredAny>,
+    /// When its machine was last heard from, while it does not answer.
+    pub unreachable: Option<f64>,
     pub dir: Option<String>,
     pub schedule: Option<String>,
     pub next_label: Option<String>,
@@ -82,13 +90,40 @@ pub struct YardTask {
 }
 
 impl YardTask {
+    /// Failed, and nobody has acknowledged it: an acknowledged one is idle
+    /// again, whatever its last run says.
     pub fn failed(&self) -> bool {
-        self.phase == "failed"
-            || (self.idle() && self.last.as_ref().is_some_and(|l| l.outcome == "failed"))
+        matches!(self.phase.as_str(), "failed" | "seen") && self.unreachable.is_none()
     }
 
     pub fn idle(&self) -> bool {
-        matches!(self.phase.as_str(), "" | "idle" | "ok" | "failed")
+        matches!(self.phase.as_str(), "" | "idle" | "ok" | "failed" | "seen")
+    }
+
+    pub fn waiting(&self) -> bool {
+        matches!(self.phase.as_str(), "queued" | "waiting")
+    }
+
+    /// The color Switchyard's own board gives it.
+    pub fn tone(&self) -> Tone {
+        if self.unreachable.is_some() {
+            Tone::Dim
+        } else if self.failed() {
+            Tone::Stop
+        } else if self.idle() && self.overdue.is_some() {
+            Tone::Violet
+        } else if (self.idle() && self.approval.is_some())
+            || self.waiting()
+            || self.phase == "building"
+        {
+            Tone::Caution
+        } else if self.busy() {
+            Tone::Frost
+        } else if self.phase == "ok" {
+            Tone::Go
+        } else {
+            Tone::Dim
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -596,6 +631,7 @@ impl NotifQuery {
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Event {
+    pub uid: String,
     pub title: String,
     pub start: f64,
     pub end: f64,
@@ -613,13 +649,30 @@ pub struct Day {
     pub events: Vec<Event>,
 }
 
+impl Event {
+    /// What `timetable join --key` calls it, when it has a link to join.
+    pub fn join_key(&self) -> Option<String> {
+        (self.link.is_some() && !self.uid.is_empty())
+            .then(|| format!("{}@{}", self.uid, self.start as i64))
+    }
+}
+
 /// The event that matters now: one running with a link, else the next one
 /// today (not your own time, not all day).
 pub fn next_event(days: &[Day], now: f64) -> Option<&Event> {
+    next_of(days, now, |_| true)
+}
+
+/// The meeting `timetable join` would open: running or next, with a link.
+pub fn next_join(days: &[Day], now: f64) -> Option<&Event> {
+    next_of(days, now, |e| e.link.is_some())
+}
+
+fn next_of(days: &[Day], now: f64, want: impl Fn(&Event) -> bool) -> Option<&Event> {
     let events = days
         .iter()
         .flat_map(|d| d.events.iter())
-        .filter(|e| !e.all_day && !e.own);
+        .filter(|e| !e.all_day && !e.own && want(e));
     let mut running = None;
     let mut next: Option<&Event> = None;
     for e in events {
@@ -647,6 +700,8 @@ pub struct Track {
 #[serde(default)]
 pub struct Player {
     pub key: String,
+    /// Its MPRIS name, which `active` names.
+    pub bus: String,
     pub name: String,
     pub status: String,
     pub track: Track,
@@ -656,16 +711,23 @@ pub struct Player {
 #[serde(default)]
 pub struct Tannoy {
     pub players: Vec<Player>,
+    /// The bus of the player its keys go to.
+    pub active: Option<String>,
     pub picked: Option<String>,
     pub hidden: bool,
 }
 
 impl Tannoy {
-    /// The picked player, else the first playing, else the first.
+    /// The player `tannoy play-pause` acts on. Older Tannoys do not say
+    /// which: the picked one, else the first playing, else the first.
     pub fn player(&self) -> Option<&Player> {
-        self.picked
+        self.active
             .as_ref()
-            .and_then(|k| self.players.iter().find(|p| &p.key == k))
+            .and_then(|b| self.players.iter().find(|p| &p.bus == b))
+            .or_else(|| {
+                let k = self.picked.as_ref()?;
+                self.players.iter().find(|p| &p.key == k)
+            })
             .or_else(|| self.players.iter().find(|p| p.status == "playing"))
             .or(self.players.first())
             .filter(|p| !p.track.title.is_empty())
@@ -1102,6 +1164,25 @@ pub struct VpnProfile {
     pub phase: String,
 }
 
+/// Where a VPN profile stands, as the row needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vpn {
+    Off,
+    /// On its way up, or trying to get back.
+    Connecting,
+    Up,
+}
+
+impl VpnProfile {
+    pub fn vpn(&self) -> Vpn {
+        match self.phase.as_str() {
+            "held" | "stale" | "up" | "connected" => Vpn::Up,
+            "starting" | "signin" | "reconnecting" => Vpn::Connecting,
+            _ => Vpn::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct Tablet {
@@ -1116,10 +1197,21 @@ mod tests {
     #[test]
     fn yard_lines() {
         let t: YardTask = serde_json::from_str(
-            r#"{"id":"kepler-deploy","label":"kepler452b deploy","phase":"idle","last":{"outcome":"failed","at":0},"error":"wrangler exited 1"}"#,
+            r#"{"id":"kepler-deploy","label":"kepler452b deploy","phase":"failed","last":{"outcome":"failed","at":0},"error":"wrangler exited 1"}"#,
         )
         .unwrap();
         assert!(t.failed());
+        // Acknowledged on Switchyard, it is no longer red here.
+        let acked = YardTask {
+            phase: "idle".into(),
+            ..t.clone()
+        };
+        assert!(!acked.failed());
+        let gone = YardTask {
+            unreachable: Some(1.0),
+            ..t.clone()
+        };
+        assert_eq!((gone.failed(), gone.tone()), (false, Tone::Dim));
         assert_eq!(t.line(14.0 * 60.0), "Failed 14 min ago: wrangler exited 1");
         let b: YardTask =
             serde_json::from_str(r#"{"id":"x","phase":"building","step":"3 of 7"}"#).unwrap();
@@ -1174,6 +1266,31 @@ mod tests {
                 "Trim elephant providers"
             ]
         );
+    }
+
+    #[test]
+    fn only_a_meeting_with_a_link_is_joined() {
+        let days: Vec<Day> = serde_json::from_str(
+            r#"[{"events":[
+            {"uid":"lunch","title":"Lunch","start":1100,"end":1200},
+            {"uid":"sync","title":"Sync","start":1300,"end":1400,"link":"https://meet"}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(next_event(&days, 1000.0).unwrap().title, "Lunch");
+        assert_eq!(next_event(&days, 1000.0).unwrap().join_key(), None);
+        let j = next_join(&days, 1000.0).unwrap();
+        assert_eq!(j.join_key().as_deref(), Some("sync@1300"));
+    }
+
+    #[test]
+    fn the_active_player_is_the_one_the_key_pauses() {
+        let t: Tannoy = serde_json::from_str(
+            r#"{"active":"mpris.b","players":[
+            {"key":"a","bus":"mpris.a","status":"playing","track":{"title":"A"}},
+            {"key":"b","bus":"mpris.b","status":"paused","track":{"title":"B"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(t.player().unwrap().key, "b");
     }
 
     #[test]

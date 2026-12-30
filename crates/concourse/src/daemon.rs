@@ -166,6 +166,10 @@ struct Inner {
     screen: ScreenWatch,
     /// Why the clipboard watcher is down, while it is.
     watcher: Option<String>,
+    /// Why the last copy could not be stored (a full disk).
+    store_problem: Option<String>,
+    /// Why the file index could not be built.
+    index_problem: Option<String>,
     config_problem: Option<String>,
     record: bool,
     indexing: bool,
@@ -191,6 +195,8 @@ impl Default for Inner {
             shares: Shares::default(),
             screen: ScreenWatch::default(),
             watcher: None,
+            store_problem: None,
+            index_problem: None,
             config_problem: None,
             record: false,
             indexing: false,
@@ -243,14 +249,21 @@ pub(crate) fn is_paused(d: &Shared) -> bool {
 }
 
 pub(crate) fn set_watcher(d: &Shared, problem: Option<String>) {
+    set_problem(d, problem, |i| &mut i.watcher);
+}
+
+/// Whether copies reach the disk: `None` once one did.
+pub(crate) fn set_store_problem(d: &Shared, problem: Option<String>) {
+    set_problem(d, problem, |i| &mut i.store_problem);
+}
+
+fn set_problem(d: &Shared, problem: Option<String>, slot: fn(&mut Inner) -> &mut Option<String>) {
     let changed = {
         let mut i = d.inner.lock().unwrap();
-        if i.watcher == problem {
-            false
-        } else {
-            i.watcher = problem;
-            true
-        }
+        let slot = slot(&mut i);
+        let changed = *slot != problem;
+        *slot = problem;
+        changed
     };
     if changed {
         publish(d);
@@ -262,7 +275,7 @@ fn state(i: &Inner, now: f64) -> State {
         Recording::Off
     } else if i.paused_until.is_some_and(|t| t == 0.0 || t > now) {
         Recording::Paused
-    } else if i.watcher.is_some() {
+    } else if i.watcher.is_some() || i.store_problem.is_some() {
         Recording::Broken
     } else {
         Recording::On
@@ -277,7 +290,10 @@ fn state(i: &Inner, now: f64) -> State {
         files: i.files,
         indexed_at: i.indexed_at,
         indexing: i.indexing,
-        problem: i.watcher.clone().or_else(|| i.config_problem.clone()),
+        problem: [&i.watcher, &i.store_problem, &i.config_problem]
+            .into_iter()
+            .find_map(Clone::clone),
+        index_problem: i.index_problem.clone(),
     }
 }
 
@@ -372,6 +388,13 @@ fn cached_state_line(d: &Shared, now: f64) -> (Arc<str>, u64) {
 }
 
 pub fn run() -> i32 {
+    // The index run and large copies allocate megabytes for a moment. Blocks
+    // from this size up are mapped, so freeing one gives it back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: called before any other thread starts.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
     let dir = paths::runtime_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         eprintln!("concourse: {}: {e}", dir.display());
@@ -408,7 +431,8 @@ pub fn run() -> i32 {
     ensure_wayland_display();
     let now = time::now();
     let indexed_at = index_time();
-    let clip_store = Store::new(paths::clip_dir());
+    let clip_store = Store::with(paths::clip_dir(), &cfg.clip);
+    clip_store.secure();
     let (clips, next_expiry) = clip_store
         .expire_and_sweep(now)
         .unwrap_or_else(|_| clip_store.summary(now));
@@ -1295,9 +1319,18 @@ fn indexer(d: Shared, cfg: Config, rx: mpsc::Receiver<u64>) {
                         if changed { "" } else { " (unchanged)" },
                         started.elapsed().as_secs_f64()
                     );
+                    i.index_problem = None;
                 }
-                Err(e) => eprintln!("concourse: file index: {e}"),
+                Err(e) => {
+                    eprintln!("concourse: file index: {e}");
+                    i.index_problem = Some(e);
+                }
             }
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        // SAFETY: returns freed heap pages to the system; no pointers move.
+        unsafe {
+            libc::malloc_trim(0);
         }
         publish(&d);
         // A burst of asks (several opens) needs one run.
@@ -1339,7 +1372,20 @@ fn build_index_to(
     // on another device under `same_file_system(true)`, which drops the rest
     // of the parent directory.
     let entries: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-    for root in roots {
+    // Local disks mounted under a root are walked too, each from its own
+    // mount. The overrides stay the outer root's, so its excludes still hold.
+    let mut walks: Vec<(std::path::PathBuf, std::path::PathBuf)> = vec![];
+    for root in &roots {
+        walks.push((root.clone(), root.clone()));
+        if cfg.one_file_system {
+            for m in files::mounts_under(root, cfg).0 {
+                if !roots.contains(&m) && !walks.iter().any(|(_, w)| *w == m) {
+                    walks.push((root.clone(), m));
+                }
+            }
+        }
+    }
+    for (root, from) in walks {
         let mut ob = OverrideBuilder::new(&root);
         for pat in &cfg.exclude {
             if !pat.is_empty() {
@@ -1347,7 +1393,7 @@ fn build_index_to(
             }
         }
         let overrides = ob.build().map_err(|e| e.to_string())?;
-        let mut wb = WalkBuilder::new(&root);
+        let mut wb = WalkBuilder::new(&from);
         wb.hidden(true)
             .ignore(true)
             .git_ignore(true)
@@ -1365,6 +1411,7 @@ fn build_index_to(
                 let Ok(entry) = result else {
                     return ignore::WalkState::Continue;
                 };
+                // The outer walk lists a mount's own folder.
                 if entry.depth() == 0 {
                     return ignore::WalkState::Continue;
                 }

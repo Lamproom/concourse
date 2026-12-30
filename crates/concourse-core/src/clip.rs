@@ -5,7 +5,8 @@
 //!
 //! What a password manager marks secret (`x-kde-passwordManagerHint`, which
 //! wl-paste reports as `CLIPBOARD_STATE=sensitive`) is never stored. Text
-//! that looks like a token or a private key is stored with an expiry.
+//! that looks like a token or a private key is stored with an expiry, which
+//! pinning it lifts. The folder is the owner's alone.
 
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -76,7 +77,7 @@ pub fn classify(e: &Entry, full_text: Option<&str>) -> ClipKind {
     if e.kind == Kind::Image {
         return ClipKind::Image;
     }
-    if e.expires.is_some() {
+    if e.is_secret() {
         return ClipKind::Secret;
     }
     let body = full_text.unwrap_or(&e.preview);
@@ -148,14 +149,74 @@ pub struct Entry {
     /// Forgotten after this time (a token).
     #[serde(default)]
     pub expires: Option<f64>,
+    /// Looks like a token or key. Stays set on a pinned one, which has no
+    /// expiry.
+    #[serde(default)]
+    pub secret: bool,
     /// An image's size in pixels.
     #[serde(default)]
     pub dims: Option<(u32, u32)>,
 }
 
+impl Entry {
+    pub fn is_secret(&self) -> bool {
+        self.secret || self.expires.is_some()
+    }
+
+    /// Not yet expired. A pinned entry never is.
+    pub fn alive(&self, now: f64) -> bool {
+        self.pinned || self.expires.is_none_or(|t| t > now)
+    }
+
+    /// The preview, with a secret's letters hidden.
+    pub fn shown(&self) -> String {
+        if self.is_secret() {
+            mask(&self.preview)
+        } else {
+            self.preview.clone()
+        }
+    }
+}
+
+/// The first few letters of a secret, enough to tell two apart.
+pub fn mask(text: &str) -> String {
+    if text.contains("PRIVATE KEY-----") {
+        return "Private key".into();
+    }
+    let n = (text.chars().count() / 5).min(6);
+    let mut s: String = text.chars().take(n).collect();
+    s.push_str("••••••••");
+    s
+}
+
 pub struct Store {
     dir: PathBuf,
+    secret_minutes: u64,
+    max_bytes: u64,
 }
+
+/// `path`, made or emptied, readable by its owner only.
+fn private_file(path: &Path) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 != mode) {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: u32) {}
 
 /// What the watcher hands over.
 pub struct Copied<'a> {
@@ -166,7 +227,34 @@ pub struct Copied<'a> {
 
 impl Store {
     pub fn new(dir: impl Into<PathBuf>) -> Store {
-        Store { dir: dir.into() }
+        let clip = crate::config::Clip::default();
+        Store {
+            dir: dir.into(),
+            secret_minutes: clip.secret_minutes,
+            max_bytes: clip.max_mb * 1024 * 1024,
+        }
+    }
+
+    /// Keeps what `cfg` allows.
+    pub fn with(dir: impl Into<PathBuf>, cfg: &crate::config::Clip) -> Store {
+        Store {
+            dir: dir.into(),
+            secret_minutes: cfg.secret_minutes,
+            max_bytes: cfg.max_mb.saturating_mul(1024 * 1024),
+        }
+    }
+
+    fn make_dirs(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.dir.join("blobs"))?;
+        self.secure();
+        Ok(())
+    }
+
+    /// Closes the folders to everyone else: older versions left them open.
+    pub fn secure(&self) {
+        for d in [self.dir.clone(), self.dir.join("blobs")] {
+            set_mode(&d, 0o700);
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -195,7 +283,7 @@ impl Store {
         {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(self.dir.join("blobs"))?;
+                self.make_dirs()?;
                 OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -208,18 +296,60 @@ impl Store {
         Ok(f)
     }
 
-    fn try_read_raw(&self) -> Result<Vec<Entry>, ()> {
+    fn try_read_raw(&self) -> std::io::Result<Vec<Entry>> {
         match std::fs::read(self.index()) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| ()),
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(_) => Err(()),
+            Err(e) => Err(e),
         }
     }
 
+    /// The entries, for a caller that holds the lock. An index that does not
+    /// parse is made again from the blobs: refusing would stop recording for
+    /// good.
     fn read_for_write(&self) -> std::io::Result<Vec<Entry>> {
-        self.try_read_raw().map_err(|()| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt clipboard index")
-        })
+        match self.try_read_raw() {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                let entries = self.rebuild();
+                eprintln!(
+                    "concourse: clipboard index: {e}; made it again from {} entries, pins are lost",
+                    entries.len()
+                );
+                Ok(entries)
+            }
+            r => r,
+        }
+    }
+
+    /// What the blobs alone say: everything but pins and where each came from.
+    fn rebuild(&self) -> Vec<Entry> {
+        let mut out = vec![];
+        for f in std::fs::read_dir(self.dir.join("blobs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = f.path();
+            let (Some(stem), Some("txt" | "png")) = (
+                path.file_stem().and_then(|s| s.to_str()),
+                path.extension().and_then(|s| s.to_str()),
+            ) else {
+                continue;
+            };
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            let at = f
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0.0, |d| d.as_secs_f64());
+            out.push(describe(stem.into(), &data, "", at, self.secret_minutes));
+        }
+        out.sort_by(|a, b| b.at.total_cmp(&a.at));
+        out
     }
 
     fn read_raw(&self) -> Vec<Entry> {
@@ -232,42 +362,20 @@ impl Store {
 
     /// Returns `(active_count, earliest_expiry)` without rewriting disk.
     pub fn summary(&self, now: f64) -> (usize, Option<f64>) {
-        #[derive(Deserialize)]
-        struct ExpiryOnly {
-            #[serde(default)]
-            expires: Option<f64>,
-        }
-        let entries: Vec<ExpiryOnly> = std::fs::read(self.index())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let mut active = 0usize;
-        let mut next_expiry: Option<f64> = None;
-        for e in entries {
-            if e.expires.is_none_or(|t| t > now) {
-                active += 1;
-            }
-            if let Some(t) = e.expires {
-                next_expiry = Some(match next_expiry {
-                    Some(b) => b.min(t),
-                    None => t,
-                });
-            }
-        }
-        (active, next_expiry)
+        Self::summarize(&self.read_raw(), now)
     }
 
     /// The entries, newest first, without the expired ones.
     pub fn list(&self, now: f64) -> Vec<Entry> {
         let mut v = self.read_raw();
-        v.retain(|e| e.expires.is_none_or(|t| t > now));
+        v.retain(|e| e.alive(now));
         v
     }
 
     fn write(&self, entries: &[Entry]) -> std::io::Result<()> {
         use std::io::{BufWriter, Write};
         let tmp = self.dir.join("index.json.tmp");
-        let f = File::create(&tmp)?;
+        let f = private_file(&tmp)?;
         let mut w = BufWriter::with_capacity(16 * 1024, f);
         serde_json::to_writer(&mut w, entries)?;
         w.flush()?;
@@ -293,48 +401,29 @@ impl Store {
     }
 
     /// Stores what was copied. Returns the entry, or `None` when it was
-    /// empty. Copying something already there moves it to the top.
+    /// empty or neither text nor a picture. Copying something already there
+    /// moves it to the top.
     pub fn add(
         &self,
         c: Copied,
         max_items: usize,
         secret_minutes: u64,
     ) -> std::io::Result<Option<Entry>> {
+        use std::io::Write;
         let data = c.data;
         if data.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(None);
         }
-        let image = image_kind(data);
-        let (kind, preview, dims, expires) = match image {
-            Some(dims) => (Kind::Image, String::new(), dims, None),
-            None => {
-                let trimmed = trim_utf8_ws(data);
-                let secret = contains_bytes(trimmed, b"PRIVATE KEY-----")
-                    || (trimmed.len() <= 1024 && looks_secret(&String::from_utf8_lossy(trimmed)));
-                let expires = secret.then_some(c.at + secret_minutes as f64 * 60.0);
-                let mut prev_end = trimmed.len().min(8192);
-                if prev_end < trimmed.len() {
-                    let min_end = prev_end.saturating_sub(3);
-                    while prev_end > min_end && (trimmed[prev_end] & 0xC0) == 0x80 {
-                        prev_end -= 1;
-                    }
-                }
-                let prev_text = String::from_utf8_lossy(&trimmed[..prev_end]);
-                (
-                    Kind::Text,
-                    crate::text::one_line(&prev_text, 300),
-                    None,
-                    expires,
-                )
-            }
-        };
+        if data.contains(&0) && image_kind(data).is_none() {
+            return Ok(None);
+        }
         let hash = hash(data);
         let _lock = self.lock()?;
         let raw = self.read_for_write()?;
         let mut entries = Vec::with_capacity(raw.len() + 1);
         let mut pinned = false;
         for e in raw {
-            if e.expires.is_some_and(|t| t <= c.at) {
+            if !e.alive(c.at) {
                 continue;
             } else if e.hash == hash {
                 pinned |= e.pinned;
@@ -342,24 +431,19 @@ impl Store {
                 entries.push(e);
             }
         }
-        let e = Entry {
-            hash,
-            kind,
-            preview,
-            bytes: data.len() as u64,
-            at: c.at,
-            from: c.from.to_string(),
-            pinned,
-            expires,
-            dims,
-        };
+        let mut e = describe(hash, data, c.from, c.at, secret_minutes);
+        if pinned {
+            e.pinned = true;
+            e.expires = None;
+        }
         let blob = self.blob(&e);
         if !blob.exists() {
             let tmp = blob.with_extension("tmp");
-            if let Err(err) = std::fs::write(&tmp, data) {
+            let write = || private_file(&tmp).and_then(|mut f| f.write_all(data));
+            if let Err(err) = write() {
                 if err.kind() == std::io::ErrorKind::NotFound {
-                    std::fs::create_dir_all(self.dir.join("blobs"))?;
-                    if let Err(e2) = std::fs::write(&tmp, data) {
+                    self.make_dirs()?;
+                    if let Err(e2) = write() {
                         let _ = std::fs::remove_file(&tmp);
                         return Err(e2);
                     }
@@ -380,15 +464,18 @@ impl Store {
         Ok(Some(e))
     }
 
+    /// Drops the oldest unpinned entries over either limit. The newest stays
+    /// however large it is.
     fn prune(&self, entries: &mut Vec<Entry>, max_items: usize) {
-        let mut unpinned = 0;
+        let (mut unpinned, mut bytes) = (0, 0u64);
         entries.retain(|e| {
             if e.pinned {
-                true
-            } else {
-                unpinned += 1;
-                unpinned <= max_items
+                return true;
             }
+            unpinned += 1;
+            bytes = bytes.saturating_add(e.bytes);
+            unpinned <= max_items
+                && (unpinned == 1 || self.max_bytes == 0 || bytes <= self.max_bytes)
         });
     }
 
@@ -421,13 +508,17 @@ impl Store {
         }
     }
 
+    /// Pinning a secret keeps it until it is unpinned, and then its time
+    /// starts again.
     pub fn set_pinned(&self, hash: &str, pinned: Option<bool>, now: f64) -> std::io::Result<bool> {
         let _lock = self.lock()?;
         let mut entries = self.read_for_write()?;
-        entries.retain(|e| e.expires.is_none_or(|t| t > now));
+        entries.retain(|e| e.alive(now));
         let mut to = false;
         for e in entries.iter_mut().filter(|e| e.hash == hash) {
+            e.secret = e.is_secret();
             e.pinned = pinned.unwrap_or(!e.pinned);
+            e.expires = (e.secret && !e.pinned).then_some(now + self.secret_minutes as f64 * 60.0);
             to = e.pinned;
         }
         self.write(&entries)?;
@@ -438,7 +529,7 @@ impl Store {
     pub fn forget(&self, hash: &str, now: f64) -> std::io::Result<()> {
         let _lock = self.lock()?;
         let mut entries = self.read_for_write()?;
-        entries.retain(|e| e.expires.is_none_or(|t| t > now) && e.hash != hash);
+        entries.retain(|e| e.alive(now) && e.hash != hash);
         self.write(&entries)?;
         self.sweep(&entries);
         Ok(())
@@ -448,7 +539,7 @@ impl Store {
     pub fn clear(&self, now: f64) -> std::io::Result<usize> {
         let _lock = self.lock()?;
         let mut entries = self.read_for_write()?;
-        entries.retain(|e| e.expires.is_none_or(|t| t > now));
+        entries.retain(|e| e.alive(now));
         let before = entries.len();
         entries.retain(|e| e.pinned);
         self.write(&entries)?;
@@ -460,10 +551,10 @@ impl Store {
         let mut active = 0usize;
         let mut next_expiry: Option<f64> = None;
         for e in entries {
-            if e.expires.is_none_or(|t| t > now) {
+            if e.alive(now) {
                 active += 1;
             }
-            if let Some(t) = e.expires {
+            if let Some(t) = e.expires.filter(|_| !e.pinned) {
                 next_expiry = Some(match next_expiry {
                     Some(b) => b.min(t),
                     None => t,
@@ -478,13 +569,13 @@ impl Store {
             return Ok((0, None));
         }
         let _lock = self.lock()?;
-        let Ok(raw) = self.try_read_raw() else {
-            return Ok((0, None));
-        };
-        let before = raw.len();
-        let mut entries = raw;
-        entries.retain(|e| e.expires.is_none_or(|t| t > now));
-        let changed = entries.len() != before;
+        let broken = self
+            .try_read_raw()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData);
+        let mut entries = self.read_for_write()?;
+        let before = entries.len();
+        entries.retain(|e| e.alive(now));
+        let changed = broken || entries.len() != before;
         if changed {
             self.write(&entries)?;
         }
@@ -511,6 +602,49 @@ impl Store {
     pub fn expire(&self, now: f64) -> std::io::Result<()> {
         self.expire_summary(now).map(|_| ())
     }
+}
+
+/// The entry for `data`: what it is, its preview, and its expiry when it
+/// looks like a secret.
+fn describe(hash: String, data: &[u8], from: &str, at: f64, secret_minutes: u64) -> Entry {
+    let mut e = Entry {
+        hash,
+        kind: Kind::Image,
+        preview: String::new(),
+        bytes: data.len() as u64,
+        at,
+        from: from.to_string(),
+        pinned: false,
+        expires: None,
+        secret: false,
+        dims: None,
+    };
+    if let Some(dims) = image_kind(data) {
+        e.dims = dims;
+        return e;
+    }
+    let trimmed = trim_utf8_ws(data);
+    e.kind = Kind::Text;
+    e.secret = holds_secret(trimmed);
+    e.expires = e.secret.then_some(at + secret_minutes as f64 * 60.0);
+    let mut end = trimmed.len().min(8192);
+    if end < trimmed.len() {
+        let min_end = end.saturating_sub(3);
+        while end > min_end && (trimmed[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+    }
+    e.preview = crate::text::one_line(&String::from_utf8_lossy(&trimmed[..end]), 300);
+    e
+}
+
+/// Copied text longer than this is not searched for tokens.
+const SECRET_SCAN: usize = 16 * 1024;
+
+/// Whether copied bytes hold a private key or a token.
+pub fn holds_secret(data: &[u8]) -> bool {
+    contains_bytes(data, b"PRIVATE KEY-----")
+        || (data.len() <= SECRET_SCAN && looks_secret(&String::from_utf8_lossy(data)))
 }
 
 fn trim_utf8_ws(mut s: &[u8]) -> &[u8] {
@@ -595,32 +729,48 @@ pub fn hash(data: &[u8]) -> String {
     format!("{h:016x}{:x}", data.len())
 }
 
-/// A PNG's size, or (0, 0) for a JPEG/GIF/WebP: `None` when it is not an
-/// image at all.
+/// An image's MIME type by its first bytes.
+pub fn mime_of(d: &[u8]) -> Option<&'static str> {
+    if d.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if d.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if d.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if d.starts_with(b"RIFF") && d.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if d.starts_with(b"BM")
+        && d.len() >= 26
+        && matches!(d[14..18], [12 | 40 | 52 | 56 | 64 | 108 | 124, 0, 0, 0])
+    {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+/// `None` when it is not an image at all; the size inside for a PNG or BMP.
 pub fn image_kind(d: &[u8]) -> Option<Option<(u32, u32)>> {
-    if d.starts_with(b"\x89PNG\r\n\x1a\n") && d.len() >= 24 {
+    let mime = mime_of(d)?;
+    if mime == "image/png" && d.len() >= 24 {
         let w = u32::from_be_bytes([d[16], d[17], d[18], d[19]]);
         let h = u32::from_be_bytes([d[20], d[21], d[22], d[23]]);
         return Some(Some((w, h)));
     }
-    if d.starts_with(&[0xff, 0xd8, 0xff])
-        || d.starts_with(b"GIF8")
-        || (d.starts_with(b"RIFF") && d.get(8..12) == Some(b"WEBP"))
-    {
-        return Some(None);
+    if mime == "image/bmp" && d[14] >= 40 {
+        let side = |at: usize| i32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
+        // A negative height is a picture stored top down.
+        return Some(Some((side(18).unsigned_abs(), side(22).unsigned_abs())));
     }
-    None
+    Some(None)
 }
 
-/// Whether copied text looks like a secret: a known token shape, a private
-/// key, or one long unbroken run of mixed letters and digits.
+/// Whether copied text looks like a secret: a known token anywhere in it, a
+/// private key, or one long unbroken run of mixed letters and digits.
 pub fn looks_secret(text: &str) -> bool {
     let t = text.trim();
     if t.contains("PRIVATE KEY-----") {
         return true;
-    }
-    if t.len() < 20 || t.len() > 400 || t.contains(char::is_whitespace) {
-        return false;
     }
     const PREFIXES: &[&str] = &[
         "ghp_",
@@ -647,7 +797,19 @@ pub fn looks_secret(text: &str) -> bool {
         "dop_v1_",
         "SG.",
     ];
-    if PREFIXES.iter().any(|p| t.starts_with(p)) {
+    let known = |w: &str| PREFIXES.iter().any(|p| w.starts_with(p));
+    // `export TOKEN=ghp_...`, `Authorization: Bearer eyJ...`. The digit keeps
+    // out words such as "sk-something-long-enough".
+    let split = |c: char| c.is_whitespace() || "\"'`=:,;()<>".contains(c);
+    if t.split(split)
+        .any(|w| w.len() >= 20 && known(w) && w.bytes().any(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    if t.len() < 20 || t.len() > 400 || t.contains(char::is_whitespace) {
+        return false;
+    }
+    if known(t) {
         return true;
     }
     if t.contains("://") || t.contains('/') && t.matches('/').count() > 1 {
@@ -773,6 +935,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    fn copy(s: &Store, data: &[u8], at: f64) -> Option<Entry> {
+        s.add(Copied { data, from: "", at }, 10, 10).unwrap()
+    }
+
+    const TOKEN: &str = "ghp_a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuV";
+
+    #[test]
+    fn a_pinned_secret_stays_until_unpinned() {
+        let (s, d) = store();
+        let e = copy(&s, TOKEN.as_bytes(), 0.0).unwrap();
+        s.set_pinned(&e.hash, Some(true), 1.0).unwrap();
+        assert_eq!(s.list(9e9).len(), 1);
+        // Copied again, it is still pinned and still a secret.
+        copy(&s, TOKEN.as_bytes(), 5000.0);
+        let l = s.list(9e9);
+        assert!(l[0].pinned && l[0].is_secret());
+        assert_eq!(s.summary(9e9), (1, None));
+        s.set_pinned(&e.hash, Some(false), 6000.0).unwrap();
+        assert_eq!(s.list(6599.0).len(), 1);
+        assert_eq!(s.list(6601.0).len(), 0);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_token_inside_other_text_is_a_secret() {
+        for t in [
+            format!("export GITHUB_TOKEN={TOKEN}"),
+            format!("Authorization: Bearer {TOKEN}"),
+            format!("{{\"token\": \"{TOKEN}\"}}"),
+            format!("{}\n{TOKEN}\n", "a line of notes\n".repeat(100)),
+        ] {
+            assert!(holds_secret(t.as_bytes()), "{t}");
+        }
+        for t in ["ship sk-something-long-enough today", "git commit -m 'eyJ'"] {
+            assert!(!holds_secret(t.as_bytes()), "{t}");
+        }
+        assert!(!mask(TOKEN).contains("a1B2c3"));
+    }
+
+    #[test]
+    fn a_broken_index_is_made_again_from_the_blobs() {
+        let (s, d) = store();
+        copy(&s, b"kept", 0.0);
+        std::fs::write(d.join("index.json"), b"[{\"hash\":").unwrap();
+        let (n, _) = s.expire_and_sweep(1.0).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(s.list(1.0)[0].preview, "kept");
+        // And copying works again.
+        copy(&s, b"next", 2.0);
+        assert_eq!(s.list(3.0).len(), 2);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_byte_limit_drops_the_oldest_but_never_the_newest() {
+        let (mut s, d) = store();
+        s.max_bytes = 10;
+        copy(&s, b"first", 0.0);
+        copy(&s, b"other", 1.0);
+        assert_eq!(s.list(2.0).len(), 2);
+        copy(&s, b"larger than the limit", 2.0);
+        let l = s.list(3.0);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].preview, "larger than the limit");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_read_the_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let (s, d) = store();
+        let e = copy(&s, b"mine", 0.0).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(mode(&d.join("blobs")), 0o700);
+        assert_eq!(mode(&s.blob(&e)), 0o600);
+        assert_eq!(mode(&d.join("index.json")), 0o600);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pictures_are_known_by_their_bytes() {
+        let mut bmp = b"BM\x9a\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0".to_vec();
+        bmp.extend(3i32.to_le_bytes());
+        bmp.extend((-2i32).to_le_bytes());
+        assert_eq!(mime_of(&bmp), Some("image/bmp"));
+        assert_eq!(image_kind(&bmp), Some(Some((3, 2))));
+        assert_eq!(image_kind(b"BMW is a car maker from Munich"), None);
+        let (s, d) = store();
+        assert!(copy(&s, b"PK\x03\x04\0\0\x08", 0.0).is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn expire_skips_rewrite_when_nothing_expired() {
         let (s, d) = store();
@@ -857,6 +1113,7 @@ mod tests {
             from: String::new(),
             pinned,
             expires,
+            secret: false,
             dims: None,
         };
         assert_eq!(parse_hex_color("#88c0d0"), Some((0x88, 0xc0, 0xd0)));
@@ -972,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn sweep_removes_tmp_and_preserves_blobs_on_corrupt_index() {
+    fn sweep_removes_tmp_and_keeps_blobs_when_the_index_is_corrupt() {
         let d = std::env::temp_dir().join(format!(
             "cc-clip-corrupt-{}-{:?}",
             std::process::id(),
@@ -1001,22 +1258,6 @@ mod tests {
 
         std::fs::write(d.join("index.json"), b"{not valid json").unwrap();
         s.expire_and_sweep(13.0).unwrap();
-        assert!(s.blob(&kept).exists());
-        assert!(
-            s.add(
-                Copied {
-                    data: b"new item while corrupt",
-                    from: "",
-                    at: 14.0,
-                },
-                10,
-                10,
-            )
-            .is_err()
-        );
-        assert!(s.set_pinned(&kept.hash, Some(false), 14.0).is_err());
-        assert!(s.forget(&kept.hash, 14.0).is_err());
-        assert!(s.clear(14.0).is_err());
         assert!(s.blob(&kept).exists());
         let _ = std::fs::remove_dir_all(d);
     }

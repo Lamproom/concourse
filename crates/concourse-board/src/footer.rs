@@ -86,6 +86,7 @@ fn fill(into: &gtk::Box, hints: &[(String, String)]) {
         let key = label(k, &["fkey"]);
         key.set_valign(gtk::Align::Center);
         item.append(&key);
+        item.update_property(&[gtk::accessible::Property::Label(&format!("{k} {what}"))]);
         if !what.is_empty() {
             let desc = label(what, &["flabel"]);
             desc.set_valign(gtk::Align::Center);

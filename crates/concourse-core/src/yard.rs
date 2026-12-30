@@ -8,7 +8,8 @@ use crate::text::one_line;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-/// The first section: failed, missed, running and waiting tasks.
+/// The first section: tasks that failed, were missed, wait for a yes, run or
+/// queue.
 pub const NOW: &str = "Now";
 /// Tasks with no tag.
 pub const OTHER: &str = "Other";
@@ -37,21 +38,21 @@ pub struct Screen {
 
 /// How much a task needs you now: lower comes first in [`NOW`].
 fn urgency(t: &YardTask) -> Option<u8> {
-    if t.failed() {
+    if t.unreachable.is_some() {
+        None
+    } else if t.failed() {
         Some(0)
     } else if t.overdue.is_some() && t.idle() {
         Some(1)
-    } else if t.busy() && !waiting(t) {
+    } else if t.approval.is_some() && t.idle() {
         Some(2)
-    } else if t.busy() {
+    } else if t.busy() && !t.waiting() {
         Some(3)
+    } else if t.busy() {
+        Some(4)
     } else {
         None
     }
-}
-
-fn waiting(t: &YardTask) -> bool {
-    matches!(t.phase.as_str(), "queued" | "waiting")
 }
 
 /// The section a task sits in when nothing about it is urgent.
@@ -76,22 +77,6 @@ fn glyph(t: &YardTask) -> &'static str {
         "build" | "builds" => "⚙",
         _ if t.schedule.is_some() => "◷",
         _ => "•",
-    }
-}
-
-fn tone(t: &YardTask) -> Tone {
-    if t.failed() {
-        Tone::Stop
-    } else if t.overdue.is_some() && t.idle() {
-        Tone::Caution
-    } else if waiting(t) {
-        Tone::Frost
-    } else if t.busy() {
-        Tone::Caution
-    } else if t.last.as_ref().is_some_and(|l| l.outcome == "ok") {
-        Tone::Go
-    } else {
-        Tone::Dim
     }
 }
 
@@ -138,13 +123,16 @@ fn ordinal(n: usize) -> String {
 
 /// The line under a tile's name.
 fn hint(t: &YardTask, now: f64) -> (String, Option<Tone>) {
-    if waiting(t) {
+    if let Some(at) = t.unreachable {
+        return (format!("No answer since {}", ago(at, now)), None);
+    }
+    if t.waiting() {
         let at = match (t.phase.as_str(), t.queue_pos) {
             ("queued", Some(p)) => format!("Queued, {} in line", ordinal(p + 1)),
             ("queued", None) => "Queued".into(),
             _ => "Waiting for room".into(),
         };
-        return (at, Some(Tone::Frost));
+        return (at, Some(t.tone()));
     }
     if t.busy() {
         let mut s = rows::capitalize(&t.phase);
@@ -160,7 +148,7 @@ fn hint(t: &YardTask, now: f64) -> (String, Option<Tone>) {
             }
         }
         // Where it runs is in the foot.
-        return (s, Some(Tone::Caution));
+        return (s, Some(t.tone()));
     }
     if t.failed() {
         let at = t.last.as_ref().map_or(t.since, |l| l.at);
@@ -184,7 +172,13 @@ fn hint(t: &YardTask, now: f64) -> (String, Option<Tone>) {
         } else {
             format!(": {}", one_line(&o.why, 60))
         };
-        return (format!("Missed {}{why}", o.label), Some(Tone::Caution));
+        return (format!("Missed {}{why}", o.label), Some(Tone::Violet));
+    }
+    if t.approval.is_some() {
+        return (
+            "Its schedule waits for your yes".into(),
+            Some(Tone::Caution),
+        );
     }
     match &t.last {
         Some(l) if l.outcome == "ok" && l.duration > 0.0 => (
@@ -266,7 +260,7 @@ fn runs_for_job(job: Option<&YardJob>) -> Vec<(f64, bool)> {
 }
 
 fn progress(t: &YardTask, now: f64) -> Option<Progress> {
-    if waiting(t) {
+    if t.waiting() {
         return Some(Progress::Waiting);
     }
     if !t.busy() {
@@ -292,7 +286,7 @@ fn places(summary: Option<&YardSummary>, tasks: &[YardTask]) -> Vec<Place> {
             let running = m.running.len();
             // Only this machine's line is known here.
             let queued = if i == 0 {
-                tasks.iter().filter(|t| waiting(t)).count()
+                tasks.iter().filter(|t| t.waiting()).count()
             } else {
                 0
             };
@@ -374,7 +368,7 @@ pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> S
         let t = &tasks[i];
         let (hint, hint_tone) = hint(t, ctx.now);
         let (foot, foot_tone) = foot(t);
-        let tone = tone(t);
+        let tone = t.tone();
         let mut it = base[i]
             .take()
             .unwrap()
@@ -399,14 +393,14 @@ pub fn screen(tasks: &[YardTask], summary: Option<&YardSummary>, ctx: &Ctx) -> S
         items.push(it.small_tile(&name, &hint, more));
     };
     if !now_.is_empty() {
-        let mut counts = [0usize; 4];
+        let mut counts = [0usize; 5];
         for &(u, i) in &now_ {
             if (u as usize) < counts.len() {
                 counts[u as usize] += 1;
             }
             put(NOW, i);
         }
-        let labels = ["failed", "missed", "running", "waiting"];
+        let labels = ["failed", "missed", "to approve", "running", "waiting"];
         let mut aside = String::new();
         for (n, w) in counts.into_iter().zip(labels) {
             if n > 0 {
@@ -469,7 +463,7 @@ mod tests {
         serde_json::from_str(
             r#"[
             {"id":"vuln","label":"broker govulncheck","tags":["checks"],"phase":"idle","last":{"outcome":"ok","at":9000,"duration":4.3},"schedule":"mon 09:30","next_run":20000,"next_label":"09:30"},
-            {"id":"drift","label":"plos drift","tags":["checks"],"phase":"idle","last":{"outcome":"failed","at":4000},"error":{"text":"2 tables differ"}},
+            {"id":"drift","label":"plos drift","tags":["checks"],"phase":"failed","last":{"outcome":"failed","at":4000},"error":{"text":"2 tables differ"}},
             {"id":"backup","label":"home backup","tags":["scheduled"],"phase":"running","since":9928,"typical":100,"mem":2254857830},
             {"id":"deck","label":"forge deck test","tags":["deploy"],"phase":"queued","queue_pos":1,"heavy":true},
             {"id":"etb","label":"ETB","tags":["games"],"phase":"idle","pin":2,"git":{"branch":"master","dirty":0}},

@@ -104,6 +104,7 @@ mod tests {
             files: 0,
             indexed_at: None,
             indexing: false,
+            index_problem: None,
             problem: None,
         }
     }

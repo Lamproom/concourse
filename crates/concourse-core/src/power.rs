@@ -3,7 +3,8 @@
 //! still running on Switchyard's line first.
 
 use crate::art::Art;
-use crate::item::{Action, Item, Key, Source, Tone};
+use crate::item::{Action, Item, Key, Leave, Source, Tone};
+use serde::Deserialize;
 
 /// The sections of [`screen`]: what keeps the session, and what ends or
 /// suspends it and so asks twice.
@@ -31,102 +32,118 @@ pub struct Power<'a> {
     pub recording: Option<&'a str>,
     /// True when Roundhouse has a live `rh updates run` transaction.
     pub update_running: bool,
-    /// True when running inside a `lamproom-session` managed session.
-    pub lamproom_session: bool,
+    /// What `lamproom-session preflight` said when the screen opened.
+    pub preflight: Option<&'a Preflight>,
 }
 
-/// "det33 export is running", or nothing.
+/// `lamproom-session preflight --json`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Preflight {
+    pub blockers: Vec<Blocker>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Blocker {
+    pub source: String,
+    pub message: String,
+    pub resolvable_with_flush: bool,
+}
+
+impl Blocker {
+    /// The message without the hint for the command line after it, or the way
+    /// out it was asked about.
+    fn text(&self) -> &str {
+        let m = self.message.as_str();
+        let end = m.find(" (pass --").or_else(|| m.find(" (will be killed"));
+        m[..end.unwrap_or(m.len())].trim()
+    }
+}
+
+impl Preflight {
+    /// Whether `lamproom-session stop` needs `--force`: `--flush` alone
+    /// saves a recording.
+    pub fn needs_force(&self) -> bool {
+        self.blockers.iter().any(|b| !b.resolvable_with_flush)
+    }
+
+    /// What to ask when a blocker came up that the box had not shown, and
+    /// what it has shown after that.
+    pub fn unseen(&self, how: Leave, shown: &[String]) -> Option<Action> {
+        let new: Vec<&Blocker> = self
+            .blockers
+            .iter()
+            .filter(|b| !shown.contains(&b.source))
+            .collect();
+        if new.is_empty() {
+            return None;
+        }
+        let says: Vec<String> = new.iter().map(|b| b.text().to_owned()).collect();
+        let mut shown = shown.to_vec();
+        shown.extend(new.iter().map(|b| b.source.clone()));
+        Some(again(how, &says, shown))
+    }
+}
+
+/// "a is running", "a and 2 more are running", or nothing.
 pub fn busy(running: &[String]) -> Option<String> {
-    busy_with_blockers(running, None, false)
-}
-
-/// Combines active Switchyard jobs, an optional active Logbook recording, and
-/// an active Roundhouse package update transaction.
-pub fn busy_with_blockers(
-    running: &[String],
-    recording: Option<&str>,
-    update_running: bool,
-) -> Option<String> {
-    let mut parts = Vec::new();
     match running {
-        [] => {}
-        [one] => parts.push(format!("{one} is running")),
-        [one, rest @ ..] => parts.push(format!("{one} and {} more are running", rest.len())),
-    }
-    if let Some(r) = recording {
-        parts.push(r.to_owned());
-    }
-    if update_running {
-        parts.push("a package update is running".to_owned());
-    }
-    match parts.len() {
-        0 => None,
-        1 => parts.pop(),
-        _ => Some(parts.join(", and ")),
+        [] => None,
+        [one] => Some(format!("{one} is running")),
+        [one, rest @ ..] => Some(format!("{one} and {} more are running", rest.len())),
     }
 }
 
-fn again(what: &str, busy_msg: Option<&str>, then: Action) -> Action {
-    let warn = match busy_msg {
-        None => format!("Enter again to {what}"),
-        Some(b) => format!("{b}. Enter again to {what} anyway"),
+/// What leaving would cut off, each with the source that says so.
+fn blocking(p: &Power) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = vec![];
+    if let Some(b) = busy(p.running) {
+        v.push(("switchyard".into(), b));
+    }
+    if let Some(r) = p.recording {
+        v.push(("logbook".into(), r.to_owned()));
+    }
+    if p.update_running {
+        v.push(("roundhouse".into(), "a package update is running".into()));
+    }
+    for b in p.preflight.iter().flat_map(|f| &f.blockers) {
+        if !v.iter().any(|(s, _)| *s == b.source) {
+            v.push((b.source.clone(), b.text().to_owned()));
+        }
+    }
+    v
+}
+
+/// The same as one line, for the head of the power screen.
+pub fn blocked(p: &Power) -> Option<String> {
+    let says: Vec<String> = blocking(p).into_iter().map(|(_, m)| m).collect();
+    (!says.is_empty()).then(|| says.join(", and "))
+}
+
+fn again(how: Leave, says: &[String], shown: Vec<String>) -> Action {
+    let what = match how {
+        Leave::Suspend => "suspend",
+        Leave::Logout => "log out",
+        Leave::Reboot => "reboot",
+        Leave::Poweroff => "shut down",
+    };
+    let warn = if says.is_empty() {
+        format!("Enter again to {what}")
+    } else {
+        format!("{}. Enter again to {what} anyway", says.join(", and "))
     };
     Action::Again {
         warn,
-        then: Box::new(then),
+        then: Box::new(Action::Leave { how, shown }),
     }
 }
 
 pub fn items(p: &Power) -> Vec<Item> {
     let mut v = Vec::with_capacity(8);
-    let busy_msg = busy_with_blockers(p.running, p.recording, p.update_running);
-    let busy_ref = busy_msg.as_deref();
-    // Pass --force only when the user explicitly confirmed shown blockers.
-    let force_override = busy_ref.is_some();
-    let reboot_action = if p.lamproom_session {
-        if force_override {
-            Action::spawn(&[
-                "/usr/bin/lamproom-session",
-                "stop",
-                "--action",
-                "reboot",
-                "--flush",
-                "--force",
-            ])
-        } else {
-            Action::spawn(&[
-                "/usr/bin/lamproom-session",
-                "stop",
-                "--action",
-                "reboot",
-                "--flush",
-            ])
-        }
-    } else {
-        Action::spawn(&["systemctl", "reboot"])
-    };
-    let shutdown_action = if p.lamproom_session {
-        if force_override {
-            Action::spawn(&[
-                "/usr/bin/lamproom-session",
-                "stop",
-                "--action",
-                "poweroff",
-                "--flush",
-                "--force",
-            ])
-        } else {
-            Action::spawn(&[
-                "/usr/bin/lamproom-session",
-                "stop",
-                "--action",
-                "poweroff",
-                "--flush",
-            ])
-        }
-    } else {
-        Action::spawn(&["systemctl", "poweroff"])
-    };
+    let (shown, says): (Vec<String>, Vec<String>) = blocking(p).into_iter().unzip();
+    let leave = |how| again(how, &says, shown.clone());
+    let locks = p.layover == Layover::Running;
     // Only a running Layover answers logind; without it nothing would lock,
     // so Layover's own command does.
     let lock = if p.layover == Layover::Running {
@@ -189,19 +206,22 @@ pub fn items(p: &Power) -> Vec<Item> {
     }
     v.push(
         Item::new("power:suspend", Source::Power, "Suspend")
-            .sub("Sleep; the session locks first")
+            .sub(if locks {
+                "Sleep; the session locks first"
+            } else {
+                "Sleep; nothing locks the session first"
+            })
             .drawn(Art::Suspend, Tone::Frost)
-            .tile("Suspend", "locks first")
-            .hay("sleep")
-            .act(
+            .tile(
                 "Suspend",
-                Key::Enter,
-                again(
-                    "suspend",
-                    busy_ref,
-                    Action::spawn(&["systemctl", "suspend"]),
-                ),
-            ),
+                if locks {
+                    "locks first"
+                } else {
+                    "does not lock"
+                },
+            )
+            .hay("sleep")
+            .act("Suspend", Key::Enter, leave(Leave::Suspend)),
     );
     v.push(
         Item::new("power:logout", Source::Power, "Log out")
@@ -209,17 +229,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .drawn(Art::LogOut, Tone::Caution)
             .tile("Log out", "ends the session")
             .hay("exit quit session logout")
-            .act(
-                "Log out",
-                Key::Enter,
-                again(
-                    "log out",
-                    busy_ref,
-                    Action::ExitSession {
-                        force: force_override,
-                    },
-                ),
-            ),
+            .act("Log out", Key::Enter, leave(Leave::Logout)),
     );
     v.push(
         Item::new("power:reboot", Source::Power, "Reboot")
@@ -227,11 +237,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .drawn(Art::Reboot, Tone::Burn)
             .tile("Reboot", "restarts")
             .hay("restart")
-            .act(
-                "Reboot",
-                Key::Enter,
-                again("reboot", busy_ref, reboot_action),
-            ),
+            .act("Reboot", Key::Enter, leave(Leave::Reboot)),
     );
     v.push(
         Item::new("power:shutdown", Source::Power, "Shut down")
@@ -239,11 +245,7 @@ pub fn items(p: &Power) -> Vec<Item> {
             .drawn(Art::ShutDown, Tone::Stop)
             .tile("Shut down", "powers off")
             .hay("poweroff halt off")
-            .act(
-                "Shut down",
-                Key::Enter,
-                again("shut down", busy_ref, shutdown_action),
-            ),
+            .act("Shut down", Key::Enter, leave(Leave::Poweroff)),
     );
     v
 }
@@ -275,7 +277,7 @@ mod tests {
             running: &running,
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         });
         let reboot = rows.iter().find(|r| r.id == "power:reboot").unwrap();
         match &reboot.acts[0].action {
@@ -296,7 +298,7 @@ mod tests {
             running: &[],
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         });
         assert!(rows.iter().all(|r| r.id != "power:hold"));
     }
@@ -307,7 +309,7 @@ mod tests {
             running: &[],
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         });
         let row = rows.iter().find(|r| r.id == id).unwrap();
         row.action_for(Key::Enter).unwrap().action.clone()
@@ -333,7 +335,13 @@ mod tests {
             Action::spawn(&["layover", "dark", "--delay", "600ms"])
         );
         match enter_of("power:logout", Layover::Away) {
-            Action::Again { then, .. } => assert_eq!(*then, Action::ExitSession { force: false }),
+            Action::Again { then, .. } => assert_eq!(
+                *then,
+                Action::Leave {
+                    how: Leave::Logout,
+                    shown: vec![]
+                }
+            ),
             a => panic!("log out does not ask twice: {a:?}"),
         }
     }
@@ -346,7 +354,7 @@ mod tests {
                 running: &[],
                 recording: None,
                 update_running: false,
-                lamproom_session: false,
+                preflight: None,
             })
             .into_iter()
             .map(|i| (i.id, i.section.map(std::borrow::Cow::into_owned)))
@@ -376,7 +384,7 @@ mod tests {
             running: &[],
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         });
         let mut seen = vec![];
         for r in &rows {
@@ -396,7 +404,7 @@ mod tests {
             running: &[],
             recording: None,
             update_running: false,
-            lamproom_session: false,
+            preflight: None,
         });
         for (typed, id) in [
             ("l", "power:lock"),
@@ -421,61 +429,62 @@ mod tests {
     }
 
     #[test]
-    fn recording_warning_and_lamproom_session_routing() {
-        let clear = items(&Power {
-            layover: Layover::Running,
-            running: &[],
-            recording: None,
-            update_running: false,
-            lamproom_session: true,
-        });
-        let reboot_clear = clear.iter().find(|r| r.id == "power:reboot").unwrap();
-        match &reboot_clear.acts[0].action {
-            Action::Again { then, .. } => assert_eq!(
-                **then,
-                Action::spawn(&[
-                    "/usr/bin/lamproom-session",
-                    "stop",
-                    "--action",
-                    "reboot",
-                    "--flush",
-                ])
-            ),
-            a => panic!("{a:?}"),
-        }
-
+    fn a_blocker_is_said_once_and_a_new_one_asks_again() {
+        let flight: Preflight = serde_json::from_str(
+            r#"{"ok":false,"blockers":[
+            {"source":"switchyard","message":"det33 export is running (will be killed by reboot)"},
+            {"source":"coupler","message":"1 removable drive(s) still flushing writes"}],"warnings":[]}"#,
+        )
+        .unwrap();
         let running = vec!["det33 export".to_string()];
         let rows = items(&Power {
             layover: Layover::Running,
             running: &running,
             recording: Some("a meeting recording is live"),
-            update_running: true,
-            lamproom_session: true,
+            update_running: false,
+            preflight: Some(&flight),
         });
         let reboot = rows.iter().find(|r| r.id == "power:reboot").unwrap();
-        match &reboot.acts[0].action {
-            Action::Again { warn, then } => {
-                assert!(warn.contains("det33 export is running"));
-                assert!(warn.contains("a meeting recording is live"));
-                assert!(warn.contains("a package update is running"));
-                assert_eq!(
-                    **then,
-                    Action::spawn(&[
-                        "/usr/bin/lamproom-session",
-                        "stop",
-                        "--action",
-                        "reboot",
-                        "--flush",
-                        "--force",
-                    ])
-                );
-            }
-            a => panic!("{a:?}"),
-        }
-        let logout = rows.iter().find(|r| r.id == "power:logout").unwrap();
-        match &logout.acts[0].action {
-            Action::Again { then, .. } => assert_eq!(**then, Action::ExitSession { force: true }),
-            a => panic!("{a:?}"),
-        }
+        let Action::Again { warn, then } = &reboot.acts[0].action else {
+            panic!("reboot does not ask twice")
+        };
+        assert_eq!(
+            warn,
+            "det33 export is running, and a meeting recording is live, and \
+             1 removable drive(s) still flushing writes. Enter again to reboot anyway"
+        );
+        let Action::Leave { how, shown } = &**then else {
+            panic!("{then:?}")
+        };
+        assert!(flight.needs_force());
+        assert_eq!(flight.unseen(*how, shown), None);
+
+        // One that started after the box said its piece.
+        let update = Preflight {
+            blockers: vec![Blocker {
+                source: "roundhouse".into(),
+                message: "a package update is in progress".into(),
+                resolvable_with_flush: false,
+            }],
+        };
+        let Some(Action::Again { warn, then }) = update.unseen(*how, shown) else {
+            panic!("a new blocker went unsaid")
+        };
+        assert!(warn.starts_with("a package update is in progress."));
+        let Action::Leave { how, shown } = *then else {
+            panic!()
+        };
+        assert_eq!(update.unseen(how, &shown), None);
+    }
+
+    /// `--flush` stops and saves a recording; `--force` is for the rest.
+    #[test]
+    fn a_recording_alone_needs_no_force() {
+        let f: Preflight = serde_json::from_str(
+            r#"{"blockers":[{"source":"logbook","message":"meeting is live (pass --flush to stop and save)","resolvable_with_flush":true}]}"#,
+        )
+        .unwrap();
+        assert!(!f.needs_force());
+        assert_eq!(f.blockers[0].text(), "meeting is live");
     }
 }

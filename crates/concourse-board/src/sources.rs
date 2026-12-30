@@ -6,8 +6,8 @@ use concourse_core::clip::{Entry as ClipEntry, Kind as ClipKind, Store as ClipSt
 use concourse_core::config::Config;
 use concourse_core::docs::{self, Doc};
 use concourse_core::files::FileIndex;
-use concourse_core::hypr::{self, Client, RawBind, Workspace};
-use concourse_core::item::Item;
+use concourse_core::hypr::{self, Client, Workspace};
+use concourse_core::item::{Item, Leave};
 use concourse_core::lamps::{
     Card, Day, LogbookStatus, Notif, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
 };
@@ -89,6 +89,7 @@ impl Drop for WorkerPool {
     }
 }
 
+#[derive(Clone)]
 pub struct ClipCache {
     pub mtime: Option<SystemTime>,
     pub entries: Vec<ClipEntry>,
@@ -137,6 +138,7 @@ pub enum Part {
     Tannoy(Option<Tannoy>),
     Tablet(Option<Tablet>),
     Layover(power::Layover),
+    Preflight(Option<power::Preflight>),
     Files(Arc<FileIndex>),
     Clips(u64, ClipCache),
     Docs(Arc<Vec<Doc>>),
@@ -315,42 +317,33 @@ pub fn probe_open_with(path: &Path) -> (String, Option<String>) {
     (mime, current_default)
 }
 
-/// Compositor binds with their descriptions, and the dispatch each runs
-/// where the Lua config says it plainly.
+/// Compositor binds with their descriptions, and what each runs where the
+/// config says it plainly.
 pub fn binds() -> Part {
-    match bar_anchor::binds() {
-        Ok(list) => {
-            let mut lua = std::collections::BTreeMap::new();
-            let raw: Vec<RawBind> = list
-                .into_iter()
-                .map(|b| {
-                    if let Some(expr) = b.lua_dispatch {
-                        lua.insert(b.description.clone(), expr);
-                    }
-                    RawBind {
-                        modmask: b.modmask,
-                        key: b.key,
-                        keycode: b.keycode,
-                        description: b.description,
-                        has_description: b.has_description,
-                        mouse: b.mouse,
-                        release: b.release,
-                        submap: b.submap,
-                    }
-                })
-                .collect();
-            Part::Binds(rows::binds(&hypr::binds(&raw, &lua)))
-        }
+    Part::Binds(match hypr::read_binds() {
+        Ok(list) => rows::binds(&list),
         Err(e) => {
-            if e.is_unsupported() {
-                eprintln!("concourse-board: binds unavailable: {e}");
-            }
-            Part::Binds(vec![])
+            eprintln!("concourse-board: binds unavailable: {e}");
+            vec![]
         }
-    }
+    })
 }
 
-pub fn yard() -> Option<Part> {
+/// What `lamproom-session` says leaving would cut off, or nothing when it is
+/// not installed or does not answer.
+pub fn preflight(how: Leave) -> Option<power::Preflight> {
+    // It exits with a failure when something blocks, and says what on stdout.
+    let prog = paths::program("lamproom-session");
+    let mut c = proc::command(&prog.display().to_string());
+    c.args(["preflight", "--action", how.name(), "--json"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = c.output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Switchyard's tasks and machines; neither when it does not answer.
+pub fn yard() -> Part {
     std::thread::scope(|s| {
         let ls_h = s.spawn(|| {
             // One task in a shape this does not know is skipped, not the list.
@@ -363,7 +356,7 @@ pub fn yard() -> Option<Part> {
         let sum_h = s.spawn(|| json::<YardSummary>("yard", &["summary"]));
         let tasks = ls_h.join().ok().flatten();
         let summary = sum_h.join().ok().flatten();
-        (tasks.is_some() || summary.is_some()).then_some(Part::YardAll { tasks, summary })
+        Part::YardAll { tasks, summary }
     })
 }
 
@@ -415,7 +408,8 @@ pub fn clips_if_changed(
     let entries = store.list(concourse_core::time::now());
     let mut excerpts = HashMap::with_capacity(entries.len());
     for e in &entries {
-        if e.kind == ClipKind::Text {
+        // A secret is found by where it came from, never by its letters.
+        if e.kind == ClipKind::Text && !e.is_secret() {
             if let Some(existing) = prev_excerpts.get(&e.hash) {
                 excerpts.insert(e.hash.clone(), existing.clone());
             } else if let Some(t) = store.excerpt(e, CLIP_SEARCH_BYTES) {

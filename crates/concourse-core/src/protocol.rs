@@ -200,6 +200,9 @@ pub struct State {
     pub indexing: bool,
     /// Why recording is broken, or a config error.
     pub problem: Option<String>,
+    /// Why the last run of the file indexer failed.
+    #[serde(default)]
+    pub index_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

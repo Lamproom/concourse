@@ -3,6 +3,7 @@
 
 use concourse_core::config::{Config, PasteBackend};
 use concourse_core::hypr::Client;
+use concourse_core::item::{Action, Leave};
 use concourse_core::paths;
 use concourse_core::proc;
 use concourse_core::protocol::{self, Request, State};
@@ -332,24 +333,41 @@ pub fn dispatch(expr: &str) -> Result<(), String> {
     bar_anchor::dispatch_bind(expr).map_err(|e| e.to_string())
 }
 
-/// Ends the compositor's session, and everything in it.
-pub fn exit_session(force: bool) -> Result<(), String> {
-    if std::env::var_os("LAMPROOM_SESSION_ID").is_some_and(|v| !v.is_empty())
-        && Path::new("/usr/bin/lamproom-session").is_file()
-    {
-        let mut argv = vec![
-            "/usr/bin/lamproom-session".to_owned(),
-            "stop".to_owned(),
-            "--action".to_owned(),
-            "logout".to_owned(),
-            "--flush".to_owned(),
-        ];
-        if force {
-            argv.push("--force".to_owned());
+/// Suspends, or ends the session. Asks `lamproom-session` first what would be
+/// cut off now: something the box had not `shown` comes back as the action to
+/// ask about, and nothing happens yet.
+pub fn leave(how: Leave, shown: &[String]) -> Result<Option<Action>, String> {
+    let installed = paths::have_program("lamproom-session");
+    let session = paths::program("lamproom-session").display().to_string();
+    let mut force = false;
+    if installed && let Some(now) = crate::sources::preflight(how) {
+        if let Some(ask) = now.unseen(how, shown) {
+            return Ok(Some(ask));
         }
-        return proc::detach(&argv, None).map_err(|e| format!("lamproom-session: {e}"));
+        force = now.needs_force();
     }
-    bar_anchor::wm::exit_session().map_err(|e| e.to_string())
+    let managed = std::env::var_os("LAMPROOM_SESSION_ID").is_some_and(|v| !v.is_empty());
+    let argv: Vec<&str> = if installed && managed {
+        let mut v = vec![session.as_str(), "stop", "--action", how.name(), "--flush"];
+        if force {
+            v.push("--force");
+        }
+        v
+    } else if how == Leave::Logout {
+        return bar_anchor::wm::exit_session()
+            .map(|()| None)
+            .map_err(|e| e.to_string());
+    } else {
+        vec!["systemctl", how.name()]
+    };
+    proc::output(&argv, Duration::from_secs(60)).map(|_| None)
+}
+
+/// Says a failure that came after the box had closed.
+pub fn notify(what: &str) {
+    eprintln!("concourse-board: {what}");
+    let argv = ["notify-send", "-a", "Concourse", "Concourse", what].map(String::from);
+    let _ = proc::detach(&argv, None);
 }
 
 pub fn focus_window(id: &str) -> Result<(), String> {

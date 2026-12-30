@@ -1097,6 +1097,7 @@ impl Preview {
                 &["ptitle"],
             );
             title.set_wrap(true);
+            title.set_max_width_chars(30);
             title.set_valign(gtk::Align::Center);
             well.append(&title);
             let desc = label(
@@ -1104,6 +1105,7 @@ impl Preview {
                 &["pk"],
             );
             desc.set_wrap(true);
+            desc.set_max_width_chars(30);
             well.append(&desc);
             self.root.append(&well);
             if !it.acts.is_empty() {
@@ -1174,7 +1176,7 @@ impl Preview {
     ) {
         let store = Store::new(paths::clip_dir());
         let revealed = self.revealed_hash.borrow().as_deref() == Some(e.hash.as_str());
-        let is_secret = e.kind == clip::Kind::Text && e.expires.is_some();
+        let is_secret = e.kind == clip::Kind::Text && e.is_secret();
         let owned_text = if is_secret && !revealed {
             None
         } else if e.kind == clip::Kind::Text && clip_excerpt.is_none() {
@@ -1203,7 +1205,14 @@ impl Preview {
                 e.pinned.then_some(Tone::Caution),
             ),
             ClipKind::Url => ("URL", Some(Tone::Frost)),
-            ClipKind::Secret => ("SECRET · EXPIRES", Some(Tone::Caution)),
+            ClipKind::Secret => (
+                if e.pinned {
+                    "SECRET · PINNED"
+                } else {
+                    "SECRET · EXPIRES"
+                },
+                Some(Tone::Caution),
+            ),
             ClipKind::Code => ("CODE / MULTILINE", Some(Tone::Go)),
             ClipKind::Text => (if e.pinned { "TEXT · PINNED" } else { "TEXT" }, None),
         };
@@ -1268,11 +1277,14 @@ impl Preview {
                 well.add_css_class("pwell");
                 well.add_css_class("caution-border");
                 well.set_vexpand(true);
-                let mins = e
-                    .expires
-                    .map(|ex| ((ex - now) / 60.0).ceil().max(1.0) as i64)
-                    .unwrap_or(0);
-                let warn = label(&format!("Auto-forgets in {mins} min"), &["pk", "caution"]);
+                let keeps = match e.expires.filter(|_| !e.pinned) {
+                    Some(ex) => format!(
+                        "Auto-forgets in {} min",
+                        ((ex - now) / 60.0).ceil().max(1.0) as i64
+                    ),
+                    None => "Pinned: kept until you unpin it".into(),
+                };
+                let warn = label(&keeps, &["pk", "caution"]);
                 well.append(&warn);
 
                 let body = if revealed {
@@ -1282,6 +1294,7 @@ impl Preview {
                 };
                 let body_lbl = label(&body, &["ptext"]);
                 body_lbl.set_wrap(true);
+                body_lbl.set_max_width_chars(30);
                 body_lbl.set_wrap_mode(pango::WrapMode::Char);
                 body_lbl.set_selectable(revealed);
                 well.append(&body_lbl);
@@ -1441,6 +1454,7 @@ impl Preview {
         self.root.append(&head_row("REPO", Some(Tone::Go), ""));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         self.root.append(&name);
         if let Some(r) = ctx.repo {
             let branch = r.branch.clone().unwrap_or_else(|| "detached".into());
@@ -1470,6 +1484,7 @@ impl Preview {
         self.root.append(&head_row("SWITCHYARD", Some(tone), ""));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         self.root.append(&name);
 
         if let Some(t) = ctx.yard_task {
@@ -1518,6 +1533,7 @@ impl Preview {
         self.root.append(&head_row("BIND", Some(Tone::Frost), ""));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         self.root.append(&name);
 
         let well = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1544,6 +1560,7 @@ impl Preview {
         if !it.sub.is_empty() {
             let sub = label(&it.sub, &["pk"]);
             sub.set_wrap(true);
+            sub.set_max_width_chars(30);
             self.root.append(&sub);
         }
     }
@@ -1553,6 +1570,7 @@ impl Preview {
             .append(&head_row("WAYBILL", Some(Tone::Caution), ""));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         self.root.append(&name);
         if let Some(c) = card {
             let mut m = vec![("Lane", c.lane.clone()), ("ID", c.short().into())];
@@ -1584,6 +1602,7 @@ impl Preview {
         inner.set_vexpand(true);
         let res = label(&it.title, &["pcalc"]);
         res.set_wrap(true);
+        res.set_max_width_chars(30);
         res.set_xalign(0.5);
         inner.append(&res);
         let expr = label(&it.sub, &["pk"]);
@@ -1598,6 +1617,7 @@ impl Preview {
         self.root.append(&head_row("WINDOW", Some(tone), &it.meta));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         name.set_wrap_mode(pango::WrapMode::WordChar);
         self.root.append(&name);
         self.root.append(&meta_grid(&[
@@ -1652,6 +1672,7 @@ impl Preview {
             .append(&head_row("NOTE · MD", Some(Tone::Frost), &rel_shown));
         let title = label(&d.title, &["ptitle"]);
         title.set_wrap(true);
+        title.set_max_width_chars(30);
         title.set_ellipsize(pango::EllipsizeMode::End);
         title.set_lines(2);
         self.root.append(&title);
@@ -1750,6 +1771,7 @@ impl Preview {
                 &["pk"],
             );
             desc.set_wrap(true);
+            desc.set_max_width_chars(30);
             well.append(&desc);
             self.root.append(&well);
             self.root.append(&meta_grid(&[
@@ -1797,6 +1819,7 @@ impl Preview {
         {
             let hl = label(&format!("+    {h}"), &["diff-head"]);
             hl.set_wrap(true);
+            hl.set_max_width_chars(30);
             hl.set_wrap_mode(pango::WrapMode::WordChar);
             hl.set_xalign(0.0);
             diff_box.append(&hl);
@@ -1808,6 +1831,7 @@ impl Preview {
         };
         let add = label(&shown_add, &["diff-add"]);
         add.set_wrap(true);
+        add.set_max_width_chars(30);
         add.set_wrap_mode(pango::WrapMode::WordChar);
         add.set_xalign(0.0);
         diff_box.append(&add);
@@ -1862,6 +1886,7 @@ impl Preview {
                 .unwrap_or("Live meeting");
             let tl = label(title_text, &["ptitle"]);
             tl.set_wrap(true);
+            tl.set_max_width_chars(30);
             self.root.append(&tl);
             if let Some(cal) = live
                 .calendar_summary
@@ -1871,6 +1896,7 @@ impl Preview {
             {
                 let cl = label(cal, &["pk"]);
                 cl.set_wrap(true);
+                cl.set_max_width_chars(30);
                 self.root.append(&cl);
             }
 
@@ -1899,6 +1925,7 @@ impl Preview {
                     }
                     let note = label(m.note.as_deref().unwrap_or("(mark)"), &["pv"]);
                     note.set_wrap(true);
+                    note.set_max_width_chars(30);
                     note.set_hexpand(true);
                     row.append(&note);
                     well.append(&row);
@@ -1909,6 +1936,7 @@ impl Preview {
                 &["pk"],
             );
             hint.set_wrap(true);
+            hint.set_max_width_chars(30);
             well.append(&hint);
             self.root.append(&well);
             return;
@@ -1927,6 +1955,7 @@ impl Preview {
             ));
             let tl = label(title_str, &["ptitle"]);
             tl.set_wrap(true);
+            tl.set_max_width_chars(30);
             self.root.append(&tl);
             let well = gtk::Box::new(gtk::Orientation::Vertical, 6);
             well.add_css_class("pwell");
@@ -1976,6 +2005,7 @@ impl Preview {
         ));
         let tl = label(title_str, &["ptitle"]);
         tl.set_wrap(true);
+        tl.set_max_width_chars(30);
         tl.set_ellipsize(pango::EllipsizeMode::End);
         tl.set_lines(2);
         self.root.append(&tl);
@@ -2004,6 +2034,7 @@ impl Preview {
             };
             let dl = label(&detail, &["pk"]);
             dl.set_wrap(true);
+            dl.set_max_width_chars(30);
             well.append(&dl);
             self.root.append(&well);
         } else {
@@ -2108,6 +2139,7 @@ impl Preview {
                     } else {
                         let empty = label("No brief.md in this meeting folder yet.", &["pk"]);
                         empty.set_wrap(true);
+                        empty.set_max_width_chars(30);
                         content.append(&empty);
                     }
                 }
@@ -2135,6 +2167,7 @@ impl Preview {
                                 .unwrap_or_else(|| format!("Mark {}", i + 1));
                             let nl = label(&txt, &["pv"]);
                             nl.set_wrap(true);
+                            nl.set_max_width_chars(30);
                             nl.set_hexpand(true);
                             row.append(&nl);
                             content.append(&row);
@@ -2155,6 +2188,7 @@ impl Preview {
                             lamps::clean_transcript_excerpt(tx, MAX_TEXT_LINES, MAX_TEXT_CHARS);
                         let l = label(&shown, &["ptext"]);
                         l.set_wrap(true);
+                        l.set_max_width_chars(30);
                         l.set_wrap_mode(pango::WrapMode::WordChar);
                         l.set_selectable(true);
                         l.set_yalign(0.0);
@@ -2193,6 +2227,7 @@ impl Preview {
         if !it.sub.is_empty() {
             let sub = label(&it.sub, &["pk"]);
             sub.set_wrap(true);
+            sub.set_max_width_chars(30);
             sub.set_wrap_mode(pango::WrapMode::WordChar);
             self.root.append(&sub);
         }
@@ -2233,10 +2268,12 @@ impl Preview {
             .append(&head_row(&tag, Some(it.source.pill_tone()), ""));
         let name = label(&it.title, &["ptitle"]);
         name.set_wrap(true);
+        name.set_max_width_chars(30);
         self.root.append(&name);
         if !it.sub.is_empty() {
             let sub = label(&it.sub, &["pk"]);
             sub.set_wrap(true);
+            sub.set_max_width_chars(30);
             sub.set_wrap_mode(pango::WrapMode::WordChar);
             self.root.append(&sub);
         }
@@ -2312,6 +2349,7 @@ fn text_well(content: &str) -> gtk::ScrolledWindow {
     sw.add_css_class("pwell");
     let l = label(content, &["ptext"]);
     l.set_wrap(true);
+    l.set_max_width_chars(30);
     l.set_wrap_mode(pango::WrapMode::WordChar);
     l.set_selectable(true);
     l.set_yalign(0.0);
@@ -2553,6 +2591,7 @@ fn render_md_block(b: &Block, words: &[String], accent_hex: &str, code_hex: &str
         let l = label("", classes);
         l.set_markup(markup);
         l.set_wrap(true);
+        l.set_max_width_chars(30);
         l.set_wrap_mode(pango::WrapMode::WordChar);
         l.set_xalign(0.0);
         l.set_selectable(true);
@@ -2595,6 +2634,7 @@ fn render_md_block(b: &Block, words: &[String], accent_hex: &str, code_hex: &str
         Block::Code { text, hit, .. } => {
             let l = label(&truncate_display(text), &["md-code"]);
             l.set_wrap(true);
+            l.set_max_width_chars(30);
             l.set_xalign(0.0);
             if *hit {
                 l.add_css_class("md-hit");

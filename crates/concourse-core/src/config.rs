@@ -22,13 +22,16 @@ pub struct Config {
 pub struct Board {
     /// The box's width in pixels.
     pub width: f64,
-    /// Dim the screen behind the box while it is open.
-    pub scrim: bool,
+    /// Dim the screen behind the box while it is open. Left out, it follows
+    /// the suite's setting (`lamproom look`).
+    pub scrim: Option<bool>,
     /// Seconds the box stays in memory after it closes, so the next open is
-    /// instant. 0 exits at once.
+    /// instant. 0 keeps it for good.
     pub linger: u64,
     /// Rows shown at most.
     pub max_rows: usize,
+    /// The workspace agents put their windows on, named so in the lists.
+    pub agent_workspace: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -57,6 +60,8 @@ pub struct Launch {
     /// How paste chords are sent into the previously focused window.
     #[serde(default)]
     pub paste_backend: PasteBackend,
+    /// The workspace notes open on. Left out, the one you are on.
+    pub editor_workspace: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -72,7 +77,8 @@ pub struct Files {
     pub fresh: u64,
     /// Rebuild it this often in the background, in minutes (0: never).
     pub every: u64,
-    /// Stay on each root's filesystem (skips mounted network shares).
+    /// Skip network shares and removable drives mounted under a root. Local
+    /// disks mounted there are read.
     #[serde(default = "default_true")]
     pub one_file_system: bool,
 }
@@ -112,6 +118,8 @@ pub struct Clip {
     pub record: bool,
     /// Entries kept, pinned ones not counted.
     pub max_items: usize,
+    /// Megabytes kept, pinned ones not counted. 0: no limit.
+    pub max_mb: u64,
     /// Minutes an entry that looks like a token or key is kept.
     pub secret_minutes: u64,
     /// Enter pastes into the window the box opened over (Ctrl+Enter only
@@ -166,9 +174,10 @@ impl Default for Board {
     fn default() -> Self {
         Board {
             width: 1120.0,
-            scrim: true,
+            scrim: None,
             linger: 90,
             max_rows: 40,
+            agent_workspace: None,
         }
     }
 }
@@ -189,6 +198,7 @@ impl Default for Launch {
             .map(String::from)
             .to_vec(),
             paste_backend: PasteBackend::Auto,
+            editor_workspace: None,
         }
     }
 }
@@ -254,6 +264,7 @@ impl Default for Clip {
         Clip {
             record: true,
             max_items: 200,
+            max_mb: 512,
             secret_minutes: 10,
             paste: true,
         }
@@ -333,11 +344,10 @@ mod tests {
     }
 
     #[test]
-    fn scrim_defaults_on_and_can_be_disabled() {
-        assert!(Config::default().board.scrim);
-        assert_eq!(Config::default().board.width, 1120.0);
+    fn scrim_follows_the_suite_unless_set() {
+        assert_eq!(Config::default().board.scrim, None);
         let c = Config::parse("[board]\nscrim = false\n").unwrap();
-        assert!(!c.board.scrim);
+        assert_eq!(c.board.scrim, Some(false));
     }
 
     #[test]
