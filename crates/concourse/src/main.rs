@@ -14,7 +14,7 @@ const HELP: &str = "concourse: one box for apps, binds, tasks, files, windows an
 Usage:
   concourse [MODE] [--query TEXT]   open the box (closes it when it is open on that mode)
                                     MODE: all, apps, files, clip, notes, capture, windows,
-                                    symbols, power, yard, telegraph, logbook, mark, add, calc, run
+                                    symbols, power, yard, telegraph, logbook, memory, mark, add, calc, run
   concourse toggle [MODE] [--alt-tab]
                                     the same; --alt-tab: releasing Alt picks (windows)
   concourse open [MODE] [--query TEXT]
@@ -29,6 +29,8 @@ Usage:
   concourse clip ls [--json]        what history holds, newest first
   concourse clip clear              forget everything that is not pinned
   concourse reindex                 rebuild the file index now
+  concourse memory [index|search|stats|--window]
+                                    index or search cross-agent transcripts (Claude, AG, T3)
   concourse status [--json]         the daemon's state
   concourse doctor                  check the setup (exits 1 when something is broken)
   concourse restart                 restart the daemon and the box (after an upgrade)
@@ -36,7 +38,7 @@ Usage:
   concourse daemon                  run the daemon in the foreground
   concourse --version
 
-In the box: : clipboard  / files  ; notes  ++ / ;+ capture  ? logbook  ?+ mark note
+In the box: : clipboard  / files  ; notes  ++ / ;+ capture  ? logbook  ?? memory  ?+ mark note
   . symbols  $ windows  ! notifications  + new task  = math  > shell line  @TIME yard schedule";
 
 fn main() {
@@ -61,6 +63,7 @@ fn run(args: &[String]) -> i32 {
         Some("bar") => lamp::run(),
         Some("__store") => store::run(),
         Some("clip") if args.len() > 1 => cli::clip(&args[1..]),
+        Some("memory" | "mem" | "recall") if args.len() > 1 => cli::memory(&args[1..]),
         Some("reindex") => cli::reindex(),
         Some("status") => cli::status(args.iter().any(|a| a == "--json")),
         Some("doctor") => cli::doctor(),

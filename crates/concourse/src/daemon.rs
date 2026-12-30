@@ -32,7 +32,7 @@ use std::time::Duration;
 const TAKEN: i32 = 75;
 
 enum SendOnce {
-    Ok(State),
+    Ok(Box<State>),
     ConnectFailed,
     EmptyReply,
     Unsupported,
@@ -53,7 +53,7 @@ fn send_once(payload: &[u8]) -> SendOnce {
         Ok(_) => {
             let trimmed = line.trim();
             match serde_json::from_str::<State>(trimmed) {
-                Ok(st) => SendOnce::Ok(st),
+                Ok(st) => SendOnce::Ok(Box::new(st)),
                 Err(_) if trimmed.contains("\"error\"") => SendOnce::Unsupported,
                 Err(e) => SendOnce::Failed(format!("invalid daemon reply: {e}")),
             }
@@ -68,7 +68,7 @@ pub fn request(req: &Request, start: bool) -> Result<State, String> {
     let mut payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
     payload.push(b'\n');
     match send_once(&payload) {
-        SendOnce::Ok(s) => return Ok(s),
+        SendOnce::Ok(s) => return Ok(*s),
         SendOnce::EmptyReply => return Err("the daemon closed the connection".into()),
         SendOnce::Unsupported => return Err("the daemon rejected the request".into()),
         SendOnce::Failed(e) => return Err(e),
@@ -87,7 +87,7 @@ pub fn request(req: &Request, start: bool) -> Result<State, String> {
         waited_ms += ms;
         step += 1;
         match send_once(&payload) {
-            SendOnce::Ok(s) => return Ok(s),
+            SendOnce::Ok(s) => return Ok(*s),
             SendOnce::EmptyReply => return Err("the daemon closed the connection".into()),
             SendOnce::Unsupported => return Err("the daemon rejected the request".into()),
             SendOnce::Failed(e) => return Err(e),
@@ -126,7 +126,7 @@ pub fn request_toggle(secs: u64) -> Result<State, String> {
         other => other,
     };
     match res {
-        SendOnce::Ok(s) => Ok(s),
+        SendOnce::Ok(s) => Ok(*s),
         SendOnce::EmptyReply | SendOnce::Unsupported => match request(&Request::State, false)? {
             s if s.recording == Recording::Paused => request(&Request::Resume, false),
             _ => request(&Request::Pause { secs }, false),
@@ -175,6 +175,13 @@ struct Inner {
     store_problem: Option<String>,
     /// Why the file index could not be built.
     index_problem: Option<String>,
+    /// Memory index summary (read from memory.meta.json so daemon never loads SQLite).
+    memory_sessions: usize,
+    memory_indexed_at: Option<f64>,
+    memory_indexing: bool,
+    memory_problem: Option<String>,
+    memory_every: u64,
+    memory_enabled: bool,
     config_problem: Option<String>,
     record: bool,
     /// Seconds between index runs, 0 for none.
@@ -204,6 +211,12 @@ impl Default for Inner {
             watcher: None,
             store_problem: None,
             index_problem: None,
+            memory_sessions: 0,
+            memory_indexed_at: None,
+            memory_indexing: false,
+            memory_problem: None,
+            memory_every: 0,
+            memory_enabled: true,
             config_problem: None,
             record: false,
             reindex_every: 0,
@@ -287,6 +300,8 @@ pub(crate) fn config(d: &Shared) -> Config {
         i.config_problem = problem;
         i.record = cfg.clip.record;
         i.reindex_every = cfg.files.every.saturating_mul(60);
+        i.memory_enabled = cfg.memory.enabled;
+        i.memory_every = cfg.memory.every.saturating_mul(60);
     }
     d.wake.notify_all();
     publish(d);
@@ -350,6 +365,10 @@ fn state(i: &Inner, now: f64) -> State {
             .chain([&i.config_problem])
             .find_map(Clone::clone),
         index_problem: i.index_problem.clone(),
+        memory_sessions: i.memory_sessions,
+        memory_indexed_at: i.memory_indexed_at,
+        memory_indexing: i.memory_indexing,
+        memory_problem: i.memory_problem.clone(),
     }
 }
 
@@ -488,6 +507,7 @@ pub fn run() -> i32 {
     ensure_wayland_display();
     let now = time::now();
     let indexed_at = index_time();
+    let mem_meta = concourse_core::memory::read_meta(&paths::memory_meta());
     let clip_store = Store::with(paths::clip_dir(), &cfg.clip);
     clip_store.secure();
     let (clips, next_expiry) = clip_store
@@ -509,6 +529,11 @@ pub fn run() -> i32 {
             config_problem: problem,
             record: cfg.clip.record,
             reindex_every: cfg.files.every.saturating_mul(60),
+            memory_enabled: cfg.memory.enabled,
+            memory_every: cfg.memory.every.saturating_mul(60),
+            memory_sessions: mem_meta.sessions,
+            memory_indexed_at: mem_meta.indexed_at,
+            memory_problem: mem_meta.problem,
             indexed_at,
             last_scan_at: indexed_at,
             files: count_lines(&paths::files_index()),
@@ -542,10 +567,16 @@ pub fn run() -> i32 {
         let d = d.clone();
         std::thread::spawn(move || indexer(d, index_rx));
     }
+    let (mem_tx, mem_rx) = mpsc::channel::<u64>();
+    {
+        let d = d.clone();
+        std::thread::spawn(move || memory_indexer(d, mem_rx));
+    }
     {
         let d = d.clone();
         let tx = index_tx.clone();
-        std::thread::spawn(move || ticker(d, tx));
+        let mtx = mem_tx.clone();
+        std::thread::spawn(move || ticker(d, tx, mtx));
     }
     {
         let d = d.clone();
@@ -553,14 +584,15 @@ pub fn run() -> i32 {
     }
     eprintln!("concourse {}: daemon up", concourse_core::VERSION);
     #[cfg(target_os = "linux")]
-    serve_loop(&d, listener, &index_tx, &clip);
+    serve_loop(&d, listener, &index_tx, &mem_tx, &clip);
     #[cfg(not(target_os = "linux"))]
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let d = d.clone();
         let tx = index_tx.clone();
+        let mtx = mem_tx.clone();
         let clip = clip.clone();
-        std::thread::spawn(move || serve(d, stream, tx, clip));
+        std::thread::spawn(move || serve(d, stream, tx, mtx, clip));
     }
     0
 }
@@ -667,6 +699,7 @@ fn handle_request_line(
     d: &Shared,
     raw: &str,
     index: &Sender<u64>,
+    mem_index: &Sender<u64>,
     clip: &ClipboardHandle,
 ) -> (Arc<str>, ReqOutcome) {
     let req: Request = match serde_json::from_str(raw.trim()) {
@@ -704,6 +737,10 @@ fn handle_request_line(
         }
         Request::Reindex { fresh } => {
             let _ = index.send(*fresh);
+            None
+        }
+        Request::ReindexMemory { fresh } => {
+            let _ = mem_index.send(*fresh);
             None
         }
         Request::Copy { mime, data_b64 } => {
@@ -813,13 +850,20 @@ fn queue_subscriber_update(c: &mut ClientConn, latest_line: &Arc<str>, latest_ge
 }
 
 #[cfg(target_os = "linux")]
-fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>, clip: &ClipboardHandle) {
+fn serve_loop(
+    d: &Shared,
+    listener: UnixListener,
+    index: &Sender<u64>,
+    mem_index: &Sender<u64>,
+    clip: &ClipboardHandle,
+) {
     use std::os::fd::AsRawFd;
 
     let (work_tx, work_rx) = mpsc::sync_channel::<(UnixStream, String)>(16);
     {
         let d = d.clone();
         let index = index.clone();
+        let mem_index = mem_index.clone();
         let clip = clip.clone();
         let _ = std::thread::Builder::new()
             .name("concourse-clip-ipc".into())
@@ -827,7 +871,7 @@ fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>, clip: &Cl
                 for (mut stream, raw) in work_rx {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
-                    let (reply, _) = handle_request_line(&d, &raw, &index, &clip);
+                    let (reply, _) = handle_request_line(&d, &raw, &index, &mem_index, &clip);
                     let _ = stream.write_all(reply.as_bytes());
                 }
             });
@@ -1022,7 +1066,7 @@ fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>, clip: &Cl
                             }
                             continue;
                         }
-                        let (reply, outcome) = handle_request_line(d, &raw, index, clip);
+                        let (reply, outcome) = handle_request_line(d, &raw, index, mem_index, clip);
                         let c = &mut clients[idx];
                         c.read_buf.clear();
                         match outcome {
@@ -1101,13 +1145,19 @@ fn serve_loop(d: &Shared, listener: UnixListener, index: &Sender<u64>, clip: &Cl
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serve(d: Shared, stream: UnixStream, index: Sender<u64>, clip: ClipboardHandle) {
+fn serve(
+    d: Shared,
+    stream: UnixStream,
+    index: Sender<u64>,
+    mem_index: Sender<u64>,
+    clip: ClipboardHandle,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
         return;
     }
-    let (reply, outcome) = handle_request_line(&d, &line, &index, &clip);
+    let (reply, outcome) = handle_request_line(&d, &line, &index, &mem_index, &clip);
     let mut s = &stream;
     if s.write_all(reply.as_bytes()).is_err() {
         return;
@@ -1695,15 +1745,76 @@ fn next_deadline(i: &Inner, now: f64) -> Option<f64> {
     best
 }
 
+/// Runs `concourse memory index --quiet` in a short-lived child process so the
+/// resident daemon never loads SQLite or zstd into its own address space.
+fn memory_indexer(d: Shared, rx: mpsc::Receiver<u64>) {
+    while let Ok(fresh) = rx.recv() {
+        let cfg = config(&d);
+        if !cfg.memory.enabled {
+            while rx.try_recv().is_ok() {}
+            continue;
+        }
+        let meta_path = paths::memory_meta();
+        let meta = concourse_core::memory::read_meta(&meta_path);
+        let now = time::now();
+        if let Some(at) = meta.indexed_at
+            && (now - at).max(0.0) < fresh as f64
+        {
+            while rx.try_recv().is_ok() {}
+            continue;
+        }
+        d.inner.lock().unwrap().memory_indexing = true;
+        publish(&d);
+        let exe = std::env::current_exe()
+            .map(|p| {
+                let s = p.display().to_string();
+                s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|_| "concourse".into());
+        let mut cmd = proc::command(&exe);
+        cmd.args(["memory", "index", "--quiet"]);
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(|| {
+                libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                Ok(())
+            });
+        }
+        let status = cmd.status();
+        let next_meta = concourse_core::memory::read_meta(&meta_path);
+        {
+            let mut i = d.inner.lock().unwrap();
+            i.memory_indexing = false;
+            i.memory_sessions = next_meta.sessions;
+            i.memory_indexed_at = next_meta.indexed_at;
+            i.memory_problem = match status {
+                Ok(st) if st.success() => next_meta.problem,
+                Ok(st) => next_meta
+                    .problem
+                    .or_else(|| Some(format!("memory indexer exited {st}"))),
+                Err(e) => Some(format!("memory indexer: {e}")),
+            };
+        }
+        publish(&d);
+        while rx.try_recv().is_ok() {}
+    }
+}
+
 /// Sleeps until the next real state, clipboard-expiry, or periodic reindex
 /// deadline instead of polling every second. Sleeps indefinitely when idle.
-fn ticker(d: Shared, index_tx: Sender<u64>) {
+fn ticker(d: Shared, index_tx: Sender<u64>, mem_tx: Sender<u64>) {
     let store = Store::new(paths::clip_dir());
     let mut retry_after: Option<f64> = None;
-    let mut every_secs = d.inner.lock().unwrap().reindex_every;
-    let mut next_reindex: Option<f64> = (every_secs > 0).then(|| time::now() + 60.0);
+    let (mut every_secs, mut mem_every_secs, mut mem_enabled) = {
+        let g = d.inner.lock().unwrap();
+        (g.reindex_every, g.memory_every, g.memory_enabled)
+    };
+    let start_now = time::now();
+    let mut next_reindex: Option<f64> = (every_secs > 0).then_some(start_now + 60.0);
+    let mut next_mem: Option<f64> = (mem_enabled && mem_every_secs > 0).then_some(start_now + 90.0);
     loop {
-        let (do_expire, do_reindex) = {
+        let (do_expire, do_reindex, do_mem) = {
             let mut guard = d.inner.lock().unwrap();
             loop {
                 let now = time::now();
@@ -1711,20 +1822,36 @@ fn ticker(d: Shared, index_tx: Sender<u64>) {
                     every_secs = guard.reindex_every;
                     next_reindex = (every_secs > 0).then_some(now + every_secs as f64);
                 }
+                if guard.memory_every != mem_every_secs || guard.memory_enabled != mem_enabled {
+                    mem_every_secs = guard.memory_every;
+                    mem_enabled = guard.memory_enabled;
+                    next_mem =
+                        (mem_enabled && mem_every_secs > 0).then_some(now + mem_every_secs as f64);
+                }
                 let expired = guard.next_expiry.is_some_and(|t| t <= now);
                 let reindex_due = next_reindex.is_some_and(|t| now >= t);
-                if reindex_due {
-                    next_reindex = Some(now + every_secs as f64);
-                    break (expired && retry_after.is_none_or(|r| now >= r), true);
+                let mem_due = next_mem.is_some_and(|t| now >= t);
+                if reindex_due || mem_due {
+                    if reindex_due {
+                        next_reindex = Some(now + every_secs as f64);
+                    }
+                    if mem_due {
+                        next_mem = Some(now + mem_every_secs as f64);
+                    }
+                    break (
+                        expired && retry_after.is_none_or(|r| now >= r),
+                        reindex_due,
+                        mem_due,
+                    );
                 }
                 if expired && retry_after.is_none_or(|r| now >= r) {
-                    break (true, false);
+                    break (true, false, false);
                 }
                 let mut next = next_deadline(&guard, now);
-                if let Some(t) = next_reindex {
+                for cand in [next_reindex, next_mem].into_iter().flatten() {
                     next = Some(match next {
-                        Some(b) => b.min(t),
-                        None => t,
+                        Some(b) => b.min(cand),
+                        None => cand,
                     });
                 }
                 let wait_until = match (next, retry_after) {
@@ -1741,7 +1868,7 @@ fn ticker(d: Shared, index_tx: Sender<u64>) {
                                 .unwrap()
                                 .0;
                         } else {
-                            break (false, false);
+                            break (false, false, false);
                         }
                     }
                     Some(t) => {
@@ -1754,9 +1881,13 @@ fn ticker(d: Shared, index_tx: Sender<u64>) {
                             if re_due {
                                 next_reindex = Some(after + every_secs as f64);
                             }
+                            let m_due = next_mem.is_some_and(|rt| after >= rt);
+                            if m_due {
+                                next_mem = Some(after + mem_every_secs as f64);
+                            }
                             let exp_due = guard.next_expiry.is_some_and(|e| e <= after)
                                 && retry_after.is_none_or(|r| after >= r);
-                            break (exp_due, re_due);
+                            break (exp_due, re_due, m_due);
                         }
                     }
                     None => {
@@ -1767,6 +1898,9 @@ fn ticker(d: Shared, index_tx: Sender<u64>) {
         };
         if do_reindex {
             let _ = index_tx.send(every_secs / 2);
+        }
+        if do_mem {
+            let _ = mem_tx.send(mem_every_secs / 2);
         }
         if do_expire {
             let now = time::now();
@@ -1784,7 +1918,7 @@ fn ticker(d: Shared, index_tx: Sender<u64>) {
                     retry_after = Some(now + 5.0);
                 }
             }
-        } else if !do_reindex {
+        } else if !do_reindex && !do_mem {
             publish(&d);
         }
     }

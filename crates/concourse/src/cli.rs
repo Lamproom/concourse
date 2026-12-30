@@ -211,6 +211,208 @@ pub fn reindex() -> i32 {
     }
 }
 
+/// `concourse memory [index|search|stats|--window] ...`.
+pub fn memory(args: &[String]) -> i32 {
+    use concourse_core::memory::{self, MemoryQuery, MemorySource};
+    match args.first().map(String::as_str) {
+        Some("index") => {
+            let full = args.iter().any(|a| a == "--full");
+            let quiet = args.iter().any(|a| a == "--quiet");
+            let (cfg, _) = concourse_core::config::Config::load();
+            if !cfg.memory.enabled {
+                if !quiet {
+                    println!("memory index is disabled in config");
+                }
+                return 0;
+            }
+            let rt = paths::runtime_dir();
+            let _ = std::fs::create_dir_all(&rt);
+            let Ok(lock) = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(paths::memory_lock())
+            else {
+                eprintln!("concourse: cannot open memory lock");
+                return 1;
+            };
+            if lock.try_lock().is_err() {
+                if !quiet {
+                    println!("memory index is already running");
+                }
+                return 0;
+            }
+            match memory::index(&cfg.memory, full) {
+                Ok(s) => {
+                    if !quiet {
+                        println!(
+                            "indexed {} sessions ({} messages): {} files updated, {} skipped, {} pruned, {} T3 rows in {} ms",
+                            s.sessions,
+                            s.messages,
+                            s.files_indexed,
+                            s.files_skipped,
+                            s.files_pruned,
+                            s.t3_rows_indexed,
+                            s.elapsed_ms
+                        );
+                    }
+                    0
+                }
+                Err(e) => {
+                    let prev = memory::read_meta(&paths::memory_meta());
+                    let _ = memory::write_meta(
+                        &paths::memory_meta(),
+                        &memory::MemoryMeta {
+                            problem: Some(e.clone()),
+                            ..prev
+                        },
+                    );
+                    eprintln!("concourse memory: {e}");
+                    1
+                }
+            }
+        }
+        Some("search") => {
+            let mut terms = Vec::new();
+            let mut source = MemorySource::All;
+            let mut project: Option<String> = None;
+            let mut limit = 20usize;
+            let mut json_out = false;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--source" | "-s" => {
+                        i += 1;
+                        if let Some(w) = args.get(i) {
+                            match MemorySource::from_word(w) {
+                                Some(s) => source = s,
+                                None => {
+                                    eprintln!("concourse: unknown memory source {w:?}");
+                                    return 2;
+                                }
+                            }
+                        }
+                    }
+                    "--project" | "-p" => {
+                        i += 1;
+                        project = args.get(i).cloned();
+                    }
+                    "--limit" | "-n" => {
+                        i += 1;
+                        if let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) {
+                            limit = v.clamp(1, 200);
+                        }
+                    }
+                    "--json" => json_out = true,
+                    other => terms.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let now = time::now();
+            let mq = MemoryQuery::parse(&terms.join(" "), now);
+            let started = std::time::Instant::now();
+            let hits = memory::search(
+                &paths::memory_db(),
+                &mq,
+                source,
+                project.as_deref(),
+                now,
+                limit,
+            );
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "elapsed_ms": elapsed_ms,
+                        "hits": hits,
+                    }))
+                    .unwrap()
+                );
+                return 0;
+            }
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            let _ = writeln!(out, "{} hit(s) in {:.1} ms", hits.len(), elapsed_ms);
+            for h in hits {
+                let snip = concourse_core::text::one_line(&memory::strip_markers(&h.snippet), 96);
+                let _ = writeln!(
+                    out,
+                    "[{:<11}] {:<18} {:>6}  {}  --  {}",
+                    memory::source_badge(&h.kind),
+                    concourse_core::text::one_line(&h.project, 18),
+                    time::short_ago(h.ts, now),
+                    concourse_core::text::one_line(&h.title, 48),
+                    snip
+                );
+            }
+            let _ = out.flush();
+            0
+        }
+        Some("stats") => {
+            let st = memory::stats(&paths::memory_db());
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", serde_json::to_string_pretty(&st).unwrap());
+                return 0;
+            }
+            let now = time::now();
+            let when = st
+                .indexed_at
+                .map(|t| time::ago(t, now))
+                .unwrap_or_else(|| "never".into());
+            println!(
+                "memory index: {} sessions, {} messages, updated {when}",
+                st.sessions, st.messages
+            );
+            for (k, c) in &st.by_kind {
+                println!("  {:<12} {c}", k);
+            }
+            if !st.projects.is_empty() {
+                println!("top projects:");
+                for (p, c) in st.projects.iter().take(10) {
+                    println!("  {:<24} {c}", p);
+                }
+            }
+            0
+        }
+        Some("--window" | "window") => {
+            let mut query = String::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--query" | "-q" => {
+                        i += 1;
+                        query = args.get(i).cloned().unwrap_or_default();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let board_bin = paths::sibling("concourse-board").display().to_string();
+            let mut argv = vec![
+                board_bin,
+                "--window".into(),
+                "--mode".into(),
+                "memory".into(),
+            ];
+            if !query.is_empty() {
+                argv.extend(["--query".into(), query]);
+            }
+            match concourse_core::proc::detach(&argv, None) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("concourse: {e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            let mut fwd = vec!["memory".to_string()];
+            fwd.extend_from_slice(args);
+            open(&fwd, true)
+        }
+    }
+}
+
 pub fn status(json: bool) -> i32 {
     match daemon::request(&Request::State, false) {
         Ok(s) => {
@@ -241,10 +443,24 @@ pub fn status(json: bool) -> i32 {
                     s.files,
                     if s.indexing { " (rebuilding now)" } else { "" }
                 );
+                let mem_when = s
+                    .memory_indexed_at
+                    .map(|t| time::ago(t, now))
+                    .unwrap_or_else(|| "never".into());
+                println!(
+                    "memory index: {} sessions, built {mem_when}{}",
+                    s.memory_sessions,
+                    if s.memory_indexing {
+                        " (indexing now)"
+                    } else {
+                        ""
+                    }
+                );
                 for p in s
                     .problem
                     .iter()
                     .chain(&s.index_problem)
+                    .chain(&s.memory_problem)
                     .chain(&s.screen.problem())
                 {
                     println!("problem: {p}");
@@ -384,6 +600,11 @@ pub fn doctor() -> i32 {
                 s.index_problem.is_none(),
                 "file index",
                 s.index_problem.as_deref().unwrap_or_default(),
+            );
+            check(
+                s.memory_problem.is_none(),
+                &format!("memory index ({} sessions)", s.memory_sessions),
+                s.memory_problem.as_deref().unwrap_or_default(),
             );
             check(
                 s.recording != Recording::Broken,
