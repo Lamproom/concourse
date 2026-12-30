@@ -1781,7 +1781,7 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
             );
             out.push(
                 Item::new("verb:lb-dictate", Source::Verb, "Dictate")
-                    .sub("Logbook · toggle voxtype dictation")
+                    .sub("Logbook · start or stop dictation")
                     .text_icon("Mic", Tone::Frost)
                     .hay("logbook dictate voice speech voxtype")
                     .act(
