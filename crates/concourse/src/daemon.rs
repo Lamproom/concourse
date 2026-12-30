@@ -146,7 +146,11 @@ pub fn spawn() -> Result<(), String> {
         return Ok(());
     }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    proc::detach(&[me.display().to_string(), "daemon".into()], None).map_err(|e| e.to_string())
+    // A bar that outlives an upgrade runs a file that is gone; the new one is
+    // at the same path.
+    let me = me.display().to_string();
+    let me = me.strip_suffix(" (deleted)").unwrap_or(&me).to_string();
+    proc::detach(&[me, "daemon".into()], None).map_err(|e| e.to_string())
 }
 
 const UNIT: &str = "concourse.service";

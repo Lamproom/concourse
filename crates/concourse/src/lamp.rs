@@ -66,9 +66,9 @@ pub fn run() -> i32 {
             }
             Err(_) => {
                 failures = failures.saturating_add(1);
+                // Mid-upgrade there may be nothing to start yet.
                 if !started {
-                    let _ = crate::daemon::spawn();
-                    started = true;
+                    started = crate::daemon::spawn().is_ok();
                 }
             }
         }
