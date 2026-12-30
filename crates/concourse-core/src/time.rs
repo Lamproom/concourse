@@ -42,6 +42,34 @@ pub fn hour(t: f64) -> u32 {
     local_tm(t).tm_hour as u32
 }
 
+/// Minutes the local zone is ahead of UTC at `t`.
+pub fn utc_offset(t: f64) -> i32 {
+    (local_tm(t).tm_gmtoff / 60) as i32
+}
+
+/// Whether US daylight time runs at `t` in the zone `standard` minutes ahead
+/// of UTC: from 2:00 on March's second Sunday to 2:00 on November's first.
+pub fn us_daylight(t: f64, standard: i32) -> bool {
+    let secs = (t + f64::from(standard) * 60.0) as libc::time_t;
+    // SAFETY: gmtime_r writes into the zeroed struct we own.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::gmtime_r(&secs, &mut tm);
+    }
+    // The Sunday this week began on, once its clocks have changed. In
+    // November that is 1:00 here, since `tm` has no daylight hour in it.
+    let begun = |change: i32| {
+        let early = tm.tm_wday == 0 && tm.tm_hour < change;
+        tm.tm_mday - tm.tm_wday - if early { 7 } else { 0 }
+    };
+    match tm.tm_mon {
+        2 => begun(2) >= 8,
+        3..=9 => true,
+        10 => begun(1) < 1,
+        _ => false,
+    }
+}
+
 /// "9:30", "14:05".
 pub fn clock(t: f64) -> String {
     let tm = local_tm(t);
@@ -245,6 +273,17 @@ mod tests {
         let now = midnight + 9.0 * 3600.0;
         assert_eq!(when(midnight - 2.0 * 3600.0, now), "yesterday at 22:00");
         assert_eq!(when(midnight - 26.0 * 3600.0, now), "Tue 22:00");
+    }
+
+    #[test]
+    fn us_clocks_change_on_their_sundays() {
+        let central = -360;
+        // 2026: March 8, 8:00 UTC, to November 1, 7:00 UTC.
+        assert!(!us_daylight(1_772_956_799.0, central));
+        assert!(us_daylight(1_772_956_800.0, central));
+        assert!(us_daylight(1_793_516_399.0, central));
+        assert!(!us_daylight(1_793_516_400.0, central));
+        assert!(!us_daylight(1_767_268_800.0, central));
     }
 
     #[test]
