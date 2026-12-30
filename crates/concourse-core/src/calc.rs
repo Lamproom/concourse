@@ -152,6 +152,10 @@ impl<'a> P<'a> {
             match self.peek() {
                 Some(Tok::Op(c @ ('*' | '/' | '%'))) => {
                     self.i += 1;
+                    // `50% - 20` means the percent sign, not a remainder.
+                    if c == '%' && matches!(self.peek(), Some(Tok::Op(_))) {
+                        return None;
+                    }
                     let r = self.unary()?;
                     v = match c {
                         '*' => v * r,
@@ -274,11 +278,24 @@ pub fn eval_if_math(s: &str) -> Option<f64> {
     if s.bytes().any(|b| b.is_ascii_digit())
         && s.chars().any(|c| "+-*/%^×÷(".contains(c))
         && !s.starts_with('-')
+        && !date_or_phone(s)
     {
         eval(s)
     } else {
         None
     }
+}
+
+/// `2026-12-30`, `30/12/2026`, `555-1234`: digits people look up, not sums.
+fn date_or_phone(s: &str) -> bool {
+    let groups = |sep: char| -> Option<Vec<usize>> {
+        s.split(sep)
+            .map(|g| (!g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())).then_some(g.len()))
+            .collect()
+    };
+    let date = |g: &[usize]| matches!(g, [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4]);
+    groups('-').is_some_and(|g| date(&g) || g.ends_with(&[3, 4]))
+        || groups('/').is_some_and(|g| date(&g))
 }
 
 /// Whether text typed into the mixed box is math rather than a name: it
@@ -289,17 +306,22 @@ pub fn looks_like_math(s: &str) -> bool {
 
 /// A result for people: no float noise, thousands kept plain so it pastes.
 pub fn format(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        return format!("{}", v as i64);
+    let size = v.abs();
+    if v.fract() == 0.0 && size < 1e21 {
+        return format!("{}", v as i128);
     }
-    let mut s = format!("{:.10}", v);
-    let len = s.trim_end_matches('0').trim_end_matches('.').len();
-    s.truncate(len);
-    if s == "-0" {
-        s.clear();
-        s.push('0');
+    // An `f64` holds 15 digits for certain. A result past the point needs no
+    // more than ten of them there.
+    let whole = size.log10().floor().max(-1.0) as i32 + 1;
+    let digits = (whole + 10).clamp(10, 15) as usize;
+    let Ok(short) = format!("{v:.*e}", digits - 1).parse::<f64>() else {
+        return v.to_string();
+    };
+    if (1e-6..1e21).contains(&size) {
+        short.to_string()
+    } else {
+        format!("{short:e}")
     }
-    s
 }
 
 #[cfg(test)]
@@ -332,6 +354,11 @@ mod tests {
         assert_eq!(e("3x4"), "12");
         assert_eq!(e("1920 x 1080"), "2073600");
         assert_eq!(e("0x10 x 2"), "32");
+        assert_eq!(e("2^64"), "18446744073709551616");
+        assert_eq!(e("1234567.89*1"), "1234567.89");
+        assert_eq!(e("1/3"), "0.3333333333");
+        assert_eq!(e("1/2^40"), "9.094947018e-13");
+        assert_eq!(e("sin(pi)-sin(pi)"), "0");
     }
 
     #[test]
@@ -343,5 +370,10 @@ mod tests {
         assert!(!looks_like_math("2024"));
         assert!(looks_like_math("385*2"));
         assert!(!looks_like_math("plos-origins"));
+        assert!(!looks_like_math("2026-12-30"));
+        assert!(!looks_like_math("555-1234"));
+        assert!(!looks_like_math("50%-20"));
+        assert!(looks_like_math("100-37"));
+        assert!(looks_like_math("10/4/2"));
     }
 }
