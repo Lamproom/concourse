@@ -714,14 +714,20 @@ mod linux {
     }
 
     fn record_clip_bytes(d: &Shared, data: &[u8], from: &str, at: f64) {
-        let clip_cfg = &daemon::config(d).clip;
-        if !clip_cfg.record
-            || data.is_empty()
-            || data.iter().all(u8::is_ascii_whitespace)
-            || daemon::is_paused(d)
-        {
+        if recording(d) {
+            store_clip_bytes(d, data, from, at);
+        }
+    }
+
+    fn recording(d: &Shared) -> bool {
+        daemon::config(d).clip.record && !daemon::is_paused(d)
+    }
+
+    fn store_clip_bytes(d: &Shared, data: &[u8], from: &str, at: f64) {
+        if data.iter().all(u8::is_ascii_whitespace) {
             return;
         }
+        let clip_cfg = &daemon::config(d).clip;
         let s = Store::with(paths::clip_dir(), clip_cfg);
         match s.add(
             Copied { data, from, at },
@@ -1391,12 +1397,21 @@ mod linux {
                             let _ = reply.send(res);
                             return Err("clipboard selection update failed".into());
                         }
+                        // Decided before the answer: a pause that follows it
+                        // is about the next copy.
+                        let storing = recording(d).then(daemon::Storing::start);
+                        let at = time::now();
                         let _ = reply.send(Ok(()));
                         save_owned_clip(persisted_mime.as_deref(), &persisted);
                         // Stored on a thread of its own: this one hands the
                         // copy to the window it is pasted in.
-                        let (d, at) = (d.clone(), time::now());
-                        std::thread::spawn(move || record_clip_bytes(&d, &persisted, "", at));
+                        if let Some(storing) = storing {
+                            let d = d.clone();
+                            std::thread::spawn(move || {
+                                let _storing = storing;
+                                store_clip_bytes(&d, &persisted, "", at);
+                            });
+                        }
                     }
                     Ok(ClipCmd::ReceiveAfterHint {
                         offer_gen,

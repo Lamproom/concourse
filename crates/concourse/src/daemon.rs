@@ -23,6 +23,7 @@ use concourse_core::{files, paths, time};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -575,6 +576,24 @@ fn error_line(msg: &str) -> Arc<str> {
     Arc::from(s)
 }
 
+static STORING: AtomicUsize = AtomicUsize::new(0);
+
+/// Held for a copy that was answered and is still being stored.
+pub(crate) struct Storing(());
+
+impl Storing {
+    pub(crate) fn start() -> Self {
+        STORING.fetch_add(1, Ordering::AcqRel);
+        Storing(())
+    }
+}
+
+impl Drop for Storing {
+    fn drop(&mut self) {
+        STORING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn is_safe_copy_tmp(path: &std::path::Path) -> bool {
     if path.parent() != Some(paths::runtime_dir().as_path()) {
         return false;
@@ -1112,7 +1131,13 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>, clip: ClipboardHandl
 /// properly, and exits. The lock is held to the end, so a second caller
 /// waits here instead of exiting before the watch has stopped. The watch's
 /// callback never takes it, so the join cannot deadlock.
+///
+/// A copy already answered for is stored first.
 fn leave(d: &Shared) -> ! {
+    let until = std::time::Instant::now() + Duration::from_secs(1);
+    while STORING.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let mut guard = d.screen.lock().unwrap();
     drop(guard.take());
     std::process::exit(0)
