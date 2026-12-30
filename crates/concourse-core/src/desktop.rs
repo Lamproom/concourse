@@ -290,7 +290,7 @@ fn unescape(v: &str) -> String {
 /// The Exec line as argv, with the field codes (`%U`, `%f`, ...) dropped:
 /// the box opens apps with nothing to open.
 pub fn exec_argv(exec: &str) -> Option<Vec<String>> {
-    if !exec.contains(['"', '\\']) {
+    if !exec.contains(['"', '\'', '\\']) {
         let mut out = Vec::with_capacity(4);
         for tok in exec.split([' ', '\t']) {
             if tok.is_empty() {
@@ -322,21 +322,25 @@ pub fn exec_argv(exec: &str) -> Option<Vec<String>> {
     let exec = unescape_exec_string(exec);
     let mut out = Vec::with_capacity(4);
     let mut cur = String::new();
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut any = false;
     let mut cs = exec.chars().peekable();
     while let Some(c) = cs.next() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
                 any = true;
             }
-            '\\' if quoted => {
+            c if quote == Some(c) => quote = None,
+            '\\' if quote != Some('\'') => {
                 if let Some(n) = cs.next() {
+                    if quote.is_some() && !matches!(n, '"' | '\\' | '`' | '$') {
+                        cur.push('\\');
+                    }
                     cur.push(n);
                 }
             }
-            ' ' | '\t' if !quoted => {
+            ' ' | '\t' if quote.is_none() => {
                 if any || !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                     any = false;
@@ -350,7 +354,7 @@ pub fn exec_argv(exec: &str) -> Option<Vec<String>> {
             c => cur.push(c),
         }
     }
-    if quoted {
+    if quote.is_some() {
         return None;
     }
     if any || !cur.is_empty() {
@@ -395,22 +399,26 @@ pub fn exec_argv_for_file(entry: &Entry, path: &Path) -> Option<Vec<String>> {
     let exec = unescape_exec_string(&entry.raw_exec);
     let mut out = Vec::with_capacity(6);
     let mut cur = String::new();
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut any = false;
     let mut used_file = false;
     let mut cs = exec.chars().peekable();
     while let Some(c) = cs.next() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
                 any = true;
             }
-            '\\' if quoted => {
+            c if quote == Some(c) => quote = None,
+            '\\' if quote != Some('\'') => {
                 if let Some(n) = cs.next() {
+                    if quote.is_some() && !matches!(n, '"' | '\\' | '`' | '$') {
+                        cur.push('\\');
+                    }
                     cur.push(n);
                 }
             }
-            ' ' | '\t' if !quoted => {
+            ' ' | '\t' if quote.is_none() => {
                 if any || !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                     any = false;
@@ -422,7 +430,7 @@ pub fn exec_argv_for_file(entry: &Entry, path: &Path) -> Option<Vec<String>> {
                     any = true;
                 }
                 Some('f' | 'F') => {
-                    if quoted && !(cur.is_empty() && cs.peek() == Some(&'"')) {
+                    if quote.is_some() && !(cur.is_empty() && cs.peek() == quote.as_ref()) {
                         return None;
                     }
                     cur.push_str(&path_str);
@@ -430,7 +438,7 @@ pub fn exec_argv_for_file(entry: &Entry, path: &Path) -> Option<Vec<String>> {
                     any = true;
                 }
                 Some('u' | 'U') => {
-                    if quoted && !(cur.is_empty() && cs.peek() == Some(&'"')) {
+                    if quote.is_some() && !(cur.is_empty() && cs.peek() == quote.as_ref()) {
                         return None;
                     }
                     cur.push_str(&file_uri(path));
@@ -448,7 +456,7 @@ pub fn exec_argv_for_file(entry: &Entry, path: &Path) -> Option<Vec<String>> {
                 Some('i') => {
                     let standalone = cur.is_empty()
                         && !any
-                        && !quoted
+                        && quote.is_none()
                         && cs.peek().is_none_or(|n| matches!(n, ' ' | '\t'));
                     if standalone && !entry.icon.is_empty() {
                         out.push("--icon".to_owned());
@@ -460,7 +468,7 @@ pub fn exec_argv_for_file(entry: &Entry, path: &Path) -> Option<Vec<String>> {
             c => cur.push(c),
         }
     }
-    if quoted {
+    if quote.is_some() {
         return None;
     }
     if any || !cur.is_empty() {
@@ -759,6 +767,10 @@ Exec=/usr/bin/google-chrome-stable --new-window
         assert_eq!(exec_argv("app --x=%u").unwrap(), vec!["app", "--x="]);
         assert_eq!(exec_argv("app %U %%foo %").unwrap(), vec!["app", "%foo"]);
         assert!(exec_argv("bad \"quote").is_none());
+        assert_eq!(
+            exec_argv(r#"sh -c 'cd /srv && ./run "x"' my\ app"#).unwrap(),
+            vec!["sh", "-c", r#"cd /srv && ./run "x""#, "my app"]
+        );
     }
 
     #[test]
