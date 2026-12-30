@@ -1502,6 +1502,8 @@ fn build_index_to(
     }
     let mut entries = entries.into_inner().unwrap();
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // A root inside another, or a folder mounted twice, is walked twice.
+    entries.dedup_by(|a, b| a.0 == b.0);
     let mut iter = entries.into_iter();
     files::write_index_entries_if_changed(out, |buf| match iter.next() {
         Some((path, mtime)) => {
