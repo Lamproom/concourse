@@ -86,7 +86,7 @@ A prefix narrows it to one source:
 | `$` | windows | grouped by workspace; `board.agent_workspace` names your agents' |
 | `!` | notifications | Telegraph's, `!2d deploy` for two days |
 | `;` | notes | titles, headings, tags and text in `~/Sites/notes` with live Markdown preview |
-| `++` / `;+` | capture | append to `@note#heading`, create `/folder/slug`, or add to `inbox.md` |
+| `++` / `;+` | capture | append to `@note#heading` (`@"two words"#heading` when the name has spaces), create `/folder/slug`, or add to `inbox.md` |
 | `?` | logbook | browse meetings, Timetable titles, marks, briefs and transcript hits |
 | `?+` | mark note | drop a timestamped mark with a short aside into a live Logbook meeting |
 | `+` | new task | `+fix the lamp project:tannoy +bug`; the project comes from the focused terminal's repo |
