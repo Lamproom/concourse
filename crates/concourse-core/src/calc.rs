@@ -16,8 +16,13 @@ enum Tok<'a> {
 fn lex<'a>(s: &'a str) -> Option<Vec<Tok<'a>>> {
     let mut out = Vec::with_capacity(s.len().min(32));
     let bytes = s.as_bytes();
+    // `max(3, 5)`: a comma there parts the arguments. With a `;` about, or
+    // anywhere else, it groups digits.
+    let grouping = s.contains(';');
+    let mut calls: Vec<bool> = vec![];
     let mut i = 0;
     while i < bytes.len() {
+        let parts = !grouping && calls.last() == Some(&true);
         let rest = &s[i..];
         let c = rest.chars().next()?;
         let clen = c.len_utf8();
@@ -42,7 +47,7 @@ fn lex<'a>(s: &'a str) -> Option<Vec<Tok<'a>>> {
                 let b = bytes[i];
                 if b.is_ascii_digit() || b == b'.' {
                     i += 1;
-                } else if b == b',' {
+                } else if b == b',' && !parts {
                     has_comma = true;
                     i += 1;
                 } else {
@@ -73,6 +78,15 @@ fn lex<'a>(s: &'a str) -> Option<Vec<Tok<'a>>> {
                 s[start..i].parse().ok()?
             };
             out.push(Tok::Num(num));
+        } else if matches!(c, 'x' | 'X')
+            && matches!(out.last(), Some(Tok::Num(_) | Tok::Close))
+            && s[i + 1..]
+                .trim_start()
+                .starts_with(|n: char| n.is_ascii_digit() || matches!(n, '.' | '('))
+        {
+            // 3x4, 1920 x 1080
+            out.push(Tok::Op('*'));
+            i += 1;
         } else if c.is_alphabetic() {
             let start = i;
             i += clen;
@@ -88,11 +102,19 @@ fn lex<'a>(s: &'a str) -> Option<Vec<Tok<'a>>> {
         } else {
             out.push(match c {
                 '+' | '-' | '*' | '/' | '%' | '^' => Tok::Op(c),
-                'x' | '×' => Tok::Op('*'),
+                '×' => Tok::Op('*'),
                 '÷' => Tok::Op('/'),
-                '(' => Tok::Open,
-                ')' => Tok::Close,
+                '(' => {
+                    calls.push(matches!(out.last(), Some(Tok::Name(n))
+                        if ["min", "max", "pow"].iter().any(|f| f.eq_ignore_ascii_case(n))));
+                    Tok::Open
+                }
+                ')' => {
+                    calls.pop();
+                    Tok::Close
+                }
                 ';' => Tok::Comma,
+                ',' if parts => Tok::Comma,
                 _ => return None,
             });
             i += clen;
@@ -304,6 +326,12 @@ mod tests {
         assert_eq!(e("2(3+4)"), "14");
         assert_eq!(e("sqrt(16) + max(2;5)"), "9");
         assert_eq!(e("1e3/8"), "125");
+        assert_eq!(e("max(3,5)"), "5");
+        assert_eq!(e("pow(2, 3) + sqrt(1,600)"), "48");
+        assert_eq!(e("max(1,000; 2)"), "1000");
+        assert_eq!(e("3x4"), "12");
+        assert_eq!(e("1920 x 1080"), "2073600");
+        assert_eq!(e("0x10 x 2"), "32");
     }
 
     #[test]
