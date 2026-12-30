@@ -255,15 +255,21 @@ fn placement(lines: &[&str], heading: Option<&str>) -> (usize, Option<String>) {
         return (lines.len(), None);
     };
     let hl = h.to_lowercase();
-    for (idx, line) in lines.iter().enumerate() {
-        let Some((lvl, text)) = docs::parse_heading_slice(line.trim()) else {
+    let code = fenced(lines);
+    let heading_at = |i: usize| {
+        (!code[i])
+            .then(|| docs::parse_heading_slice(lines[i].trim()))
+            .flatten()
+    };
+    for idx in 0..lines.len() {
+        let Some((lvl, text)) = heading_at(idx) else {
             continue;
         };
         if docs::contains_lower(text, &hl) {
             // Insert right before the next heading of equal or higher level.
             let mut end = lines.len();
-            for (j, next) in lines.iter().enumerate().skip(idx + 1) {
-                if let Some((nlvl, _)) = docs::parse_heading_slice(next.trim())
+            for j in idx + 1..lines.len() {
+                if let Some((nlvl, _)) = heading_at(j)
                     && nlvl <= lvl
                 {
                     end = j;
@@ -277,6 +283,33 @@ fn placement(lines: &[&str], heading: Option<&str>) -> (usize, Option<String>) {
         }
     }
     (lines.len(), Some(format!("## {h}")))
+}
+
+/// Which lines are in a fenced code block, where `# comment` is no heading.
+fn fenced(lines: &[&str]) -> Vec<bool> {
+    let mut open: Option<(char, usize)> = None;
+    lines
+        .iter()
+        .map(|l| {
+            let t = l.trim();
+            let mark = t.chars().next().filter(|c| matches!(c, '`' | '~'));
+            let run = mark.map_or(0, |m| t.chars().take_while(|c| *c == m).count());
+            match open {
+                Some((m, n)) => {
+                    // Only a bare fence at least as long closes it.
+                    if mark == Some(m) && run >= n && t.len() == run {
+                        open = None;
+                    }
+                    true
+                }
+                None if run >= 3 => {
+                    open = mark.map(|m| (m, run));
+                    true
+                }
+                None => false,
+            }
+        })
+        .collect()
 }
 
 /// Finds up to `limit` existing notes related to `body` (excluding `exclude`).
@@ -339,7 +372,12 @@ pub fn apply(
         write_atomic(target, formatted_line.as_bytes())?;
         return Ok(1);
     }
-    let existing = std::fs::read_to_string(target).unwrap_or_default();
+    // A note that is there but unreadable must not be written over.
+    let existing = match std::fs::read_to_string(target) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let mut lines: Vec<&str> = existing.lines().collect();
     let (at, new_head) = placement(&lines, heading);
     let mut line_no = at + 1;
@@ -440,14 +478,27 @@ fn slugify(s: &str) -> String {
     }
 }
 
+/// Writes beside `target` and renames over it. A symlink stays one (what it
+/// points at is written), and an existing file keeps its permissions.
 fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let real = if target.is_symlink() {
+        Some(std::fs::canonicalize(target)?)
+    } else {
+        None
+    };
+    let target = real.as_deref().unwrap_or(target);
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("note.md");
     let tmp = target.with_file_name(format!(".{name}.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, target) {
+    let written = std::fs::write(&tmp, bytes).and_then(|()| {
+        if let Ok(m) = std::fs::metadata(target) {
+            std::fs::set_permissions(&tmp, m.permissions())?;
+        }
+        std::fs::rename(&tmp, target)
+    });
+    if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
@@ -457,6 +508,52 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cc-cap-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn an_unreadable_note_is_left_alone() {
+        let d = scratch("latin1");
+        let note = d.join("old.md");
+        let bytes = b"# Caf\xe9\n\n- one\n";
+        std::fs::write(&note, bytes).unwrap();
+        assert!(apply(&note, None, "- two", false).is_err());
+        assert_eq!(std::fs::read(&note).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_comment_in_a_code_block_is_no_heading() {
+        let text = "## Setup\n\n```sh\n# install\nmake\n```\n\n- done\n\n## Next\n";
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(placement(&lines, Some("Setup")), (8, None));
+        assert_eq!(
+            placement(&lines, Some("install")),
+            (lines.len(), Some("## install".into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_stays_a_link_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("link");
+        let (real, link) = (d.join("real.md"), d.join("link.md"));
+        std::fs::write(&real, "- one\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        apply(&link, None, "- two", false).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "- one\n- two\n");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn parses_inbox_append_and_create() {
