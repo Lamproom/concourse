@@ -1448,10 +1448,12 @@ fn index_t3_db(conn: &mut Connection, t3_path: &Path) -> Result<usize, String> {
             if batch.is_empty() {
                 break;
             }
+            let mut stopped_at_streaming = false;
             let mut max_rowid = cursor;
             let mut prepared: Vec<(String, String, f64, String)> = Vec::new();
             for (rowid, tid, role, created_at, raw_text, streaming) in &batch {
                 if *streaming != 0 {
+                    stopped_at_streaming = true;
                     break;
                 }
                 max_rowid = *rowid;
@@ -1540,7 +1542,7 @@ fn index_t3_db(conn: &mut Connection, t3_path: &Path) -> Result<usize, String> {
                 set_meta(conn, "last_t3_v1_rowid", &max_rowid.to_string())?;
             }
             cursor = max_rowid;
-            if (batch.len() as i64) < T3_BATCH_SIZE {
+            if stopped_at_streaming || (batch.len() as i64) < T3_BATCH_SIZE {
                 break;
             }
         }
@@ -2281,5 +2283,42 @@ mod tests {
             "\"foo\"* AND \"bar\"* AND \"baz\"* AND \"qux\"* AND \"a\""
         );
         assert_eq!(fts_query("   !!!  "), "");
+    }
+
+    #[test]
+    fn v1_streaming_row_stops_cleanly_without_spinning() {
+        let root = std::env::temp_dir().join(format!("cc-mem-v1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let t3_db = root.join("statev2.sqlite");
+        let db = root.join("memory.sqlite");
+        {
+            let c = Connection::open(&t3_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT, branch TEXT);
+                 CREATE TABLE projection_thread_messages (thread_id TEXT, role TEXT, created_at TEXT, text TEXT, is_streaming INTEGER);
+                 INSERT INTO projection_threads VALUES ('t1', '', 'Legacy', 'main');",
+            )
+            .unwrap();
+            let mut stmt = c
+                .prepare("INSERT INTO projection_thread_messages VALUES ('t1', 'assistant', '2026-10-01T00:00:00Z', 'msg', ?1)")
+                .unwrap();
+            for i in 0..(T3_BATCH_SIZE + 5) {
+                let streaming = i64::from(i == 0);
+                stmt.execute([streaming]).unwrap();
+            }
+        }
+        let cfg = MemoryConfig {
+            enabled: true,
+            claude_roots: vec![],
+            antigravity_root: String::new(),
+            t3_db: t3_db.display().to_string(),
+            fresh: 0,
+            every: 0,
+            private: true,
+        };
+        let summary = index_to(&cfg, &db, false).unwrap();
+        assert_eq!(summary.t3_rows_indexed, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 }
