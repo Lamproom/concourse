@@ -19,11 +19,11 @@ retired = [
 ]
 # Where it builds and is checked today: the pre-push hook and CI hold it to
 # this list. It needs Wayland, layer-shell and (for most of what it does)
-# Hyprland, so Linux is all there is.
+# niri or Hyprland, so Linux is all there is.
 platforms = ["linux"]
 planned = []
 # Its stow package in dot-files, or "" when it needs none.
-stow = ""
+stow = "concourse"
 # Its package in Lamproom/pkgbuilds.
 package = "lamproom-concourse-bin"
 # Run once after the package is installed and its stow package is linked.
