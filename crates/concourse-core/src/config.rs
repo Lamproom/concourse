@@ -299,12 +299,14 @@ impl Config {
         toml::from_str(text).map_err(|e| e.to_string())
     }
 
-    /// The defaults, for a file that does not parse. Recording stays off when
-    /// the file says so: a typo elsewhere in it is no consent.
+    /// The defaults, for a file that does not parse. Recording stays off
+    /// unless the file leaves it alone or says true: a typo is no consent.
     fn fallback(text: &str) -> Config {
         let off = |line: &str| {
             let set = line.split('#').next().unwrap_or("");
-            set.replace([' ', '\t'], "").contains("record=false")
+            let set = set.replace([' ', '\t'], "");
+            set.split_once("record=")
+                .is_some_and(|(_, v)| !v.starts_with("true"))
         };
         let mut c = Config::default();
         c.clip.record = !text.lines().any(off);
@@ -342,6 +344,7 @@ mod tests {
         let text = "[clip]\nrecord = false # not here\nmax_itms = 5\n";
         assert!(Config::parse(text).is_err());
         assert!(!Config::fallback(text).clip.record);
+        assert!(!Config::fallback("[clip]\nrecord = off").clip.record);
         assert!(Config::fallback("# record = false\noops").clip.record);
     }
 

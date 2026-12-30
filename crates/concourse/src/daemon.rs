@@ -262,8 +262,7 @@ fn config_changed() -> Option<std::time::SystemTime> {
 }
 
 /// The config, read again when its file changed. One that does not parse is
-/// reported, and what ran before stays: `record = false` must not turn back
-/// on over a typo.
+/// reported, and what ran before stays, but a `record = false` in it counts.
 pub(crate) fn config(d: &Shared) -> Config {
     let changed = config_changed();
     let (cfg, problem) = {
@@ -275,6 +274,8 @@ pub(crate) fn config(d: &Shared) -> Config {
         let (cfg, problem) = Config::load();
         if problem.is_none() {
             l.cfg = cfg;
+        } else {
+            l.cfg.clip.record &= cfg.clip.record;
         }
         (l.cfg.clone(), problem)
     };
@@ -578,7 +579,7 @@ fn error_line(msg: &str) -> Arc<str> {
 
 static STORING: AtomicUsize = AtomicUsize::new(0);
 
-/// Held for a copy that was answered and is still being stored.
+/// Held for a copy that was answered and is still being saved.
 pub(crate) struct Storing(());
 
 impl Storing {
@@ -1132,7 +1133,7 @@ fn serve(d: Shared, stream: UnixStream, index: Sender<u64>, clip: ClipboardHandl
 /// waits here instead of exiting before the watch has stopped. The watch's
 /// callback never takes it, so the join cannot deadlock.
 ///
-/// A copy already answered for is stored first.
+/// A copy already answered for is saved first.
 fn leave(d: &Shared) -> ! {
     let until = std::time::Instant::now() + Duration::from_secs(1);
     while STORING.load(Ordering::Acquire) > 0 && std::time::Instant::now() < until {
