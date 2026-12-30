@@ -5094,6 +5094,9 @@ impl Board {
                 if confirmed {
                     self.run(&it, *then);
                 } else {
+                    // A first press starts over: what the last pair was told
+                    // is not on show now.
+                    self.open.borrow_mut().leave_asks = None;
                     self.ask_again(&warn);
                 }
             }
