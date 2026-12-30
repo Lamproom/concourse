@@ -202,20 +202,47 @@ pub fn parse(input: &str, base: Mode) -> Query {
     let mut at = None;
     if mode == Mode::All
         && let Some(i) = text
-            .find(" @")
+            .rfind(" @")
             .or_else(|| text.starts_with('@').then_some(0))
     {
         let when = text[i..].trim_start().trim_start_matches('@').trim();
-        if !when.is_empty() {
+        if when.is_empty() {
+            text = &text[..i];
+        } else if like_a_time(when) {
             at = Some(when.to_string());
+            text = &text[..i];
         }
-        text = &text[..i];
     }
     Query {
         mode,
         text: text.trim().to_string(),
         at,
     }
+}
+
+/// Whether the words after an `@` are a time Switchyard could read, or the
+/// start of one: `18:00`, `fri 17:30`, `tom`, `in 30m`. Anything else, such
+/// as `@home`, is part of the search.
+fn like_a_time(when: &str) -> bool {
+    const WORDS: [&str; 10] = [
+        "in",
+        "today",
+        "tomorrow",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    if digit(when.strip_prefix('+').unwrap_or(when)) {
+        return true;
+    }
+    let mut words = when.split_whitespace();
+    let first = words.next().unwrap_or_default().to_lowercase();
+    WORDS.iter().any(|w| w.starts_with(&first)) && words.next().is_none_or(digit)
 }
 
 #[cfg(test)]
@@ -275,8 +302,12 @@ mod tests {
         assert_eq!(q.at.as_deref(), Some("fri 17:30"));
         let q = parse("deploy @", Mode::All);
         assert_eq!((q.text.as_str(), q.at), ("deploy", None));
-        let q = parse("me@home", Mode::All);
-        assert_eq!(q.text, "me@home");
+        let q = parse("deploy @tom", Mode::All);
+        assert_eq!((q.text.as_str(), q.at.as_deref()), ("deploy", Some("tom")));
+        for plain in ["me@home", "me @home", "@samira", "notes @in the box"] {
+            let q = parse(plain, Mode::All);
+            assert_eq!((q.text.as_str(), q.at), (plain, None));
+        }
     }
 
     #[test]

@@ -206,8 +206,8 @@ fn guarded(yard_bin: &str, t: &YardTask, title: &str, what: &str, at: Option<&st
         argv.extend(["--confirm".into(), t.id.clone()]);
     }
     if let Some(when) = at {
-        argv.push("--at".into());
-        argv.extend(when.split_whitespace().map(String::from));
+        // One argument: Switchyard reads `fri 17:30` as a single time.
+        argv.extend(["--at".into(), when.to_owned()]);
     }
     let run = Action::Run { argv, dir: None };
     let what = if at.is_some() { "schedule" } else { what };
@@ -2070,7 +2070,7 @@ mod tests {
         let at = yard_tasks(&t, Some("fri 17:30"), &ctx(&cfg));
         match &at[0].acts[0].action {
             Action::Run { argv, .. } => {
-                assert_eq!(&argv[1..], ["run", "kd", "--at", "fri", "17:30"])
+                assert_eq!(&argv[1..], ["run", "kd", "--at", "fri 17:30"])
             }
             a => panic!("{a:?}"),
         }
