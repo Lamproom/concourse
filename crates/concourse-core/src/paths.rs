@@ -148,6 +148,18 @@ pub fn files_index() -> PathBuf {
     cache_dir().join("files.idx")
 }
 
+pub fn memory_db() -> PathBuf {
+    cache_dir().join("memory.sqlite")
+}
+
+pub fn memory_meta() -> PathBuf {
+    cache_dir().join("memory.meta.json")
+}
+
+pub fn memory_lock() -> PathBuf {
+    runtime_dir().join("memory.lock")
+}
+
 /// A sibling binary: next to this one when it is there (a ~/.local/bin or
 /// target/ install), else by name on PATH.
 pub fn sibling(name: &str) -> PathBuf {

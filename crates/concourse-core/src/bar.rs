@@ -105,6 +105,10 @@ mod tests {
             indexed_at: None,
             indexing: false,
             index_problem: None,
+            memory_sessions: 0,
+            memory_indexed_at: None,
+            memory_indexing: false,
+            memory_problem: None,
             problem: None,
         }
     }

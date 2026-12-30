@@ -18,6 +18,7 @@ pub mod item;
 pub mod lamps;
 pub mod markdown;
 pub mod matcher;
+pub mod memory;
 pub mod paths;
 pub(crate) mod pool;
 pub mod power;

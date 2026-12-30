@@ -26,6 +26,7 @@ pub enum Source {
     Doc,
     Capture,
     Transcript,
+    Memory,
     Event,
     Verb,
     Line,
@@ -52,6 +53,7 @@ impl Source {
             Source::Doc => "note",
             Source::Capture => "capture",
             Source::Transcript => "logbook",
+            Source::Memory => "memory",
             Source::Event => "timetable",
             Source::Verb => "lamp",
             Source::Line => "",
@@ -67,7 +69,7 @@ impl Source {
             Source::Repo => 0.9,
             Source::Task | Source::Doc => 0.85,
             Source::Capture => 0.9,
-            Source::Power | Source::Verb | Source::Event => 0.85,
+            Source::Power | Source::Verb | Source::Event | Source::Memory => 0.85,
             Source::Card => 0.7,
             Source::Window => 0.8,
             Source::Calc => 1.2,
@@ -82,7 +84,7 @@ impl Source {
             Source::Repo | Source::Calc | Source::Capture => Tone::Go,
             Source::Task | Source::Card => Tone::Caution,
             Source::Bind | Source::Verb | Source::Web | Source::Notif | Source::Doc => Tone::Frost,
-            Source::App | Source::Event => Tone::Violet,
+            Source::App | Source::Event | Source::Memory => Tone::Violet,
             Source::Power => Tone::Burn,
             Source::Transcript => Tone::Stop,
             _ => Tone::Dim,
@@ -284,6 +286,19 @@ pub enum Action {
     CaptureNote(Box<CaptureNote>),
     /// Save a Logbook meeting brief/marks summary into `~/Sites/notes/meetings/`.
     SaveMeetingNote(Box<SaveMeetingNote>),
+    /// Open the spacious Tier 5 Memory window on `query`.
+    OpenMemoryWindow { query: String },
+    /// Load turns around `focus_seq` from `memory.sqlite` and copy (or send to agent).
+    CopyMemoryContext {
+        session_id: String,
+        focus_seq: i64,
+        send: bool,
+    },
+    /// Focus T3 Code (or open `cwd` / copy thread deep link).
+    OpenT3Thread {
+        thread_id: String,
+        cwd: Option<PathBuf>,
+    },
 }
 
 impl Action {

@@ -27,6 +27,10 @@ pub enum Request {
     Reindex {
         fresh: u64,
     },
+    /// Rebuild the memory FTS5 index now (if it is older than `fresh` seconds).
+    ReindexMemory {
+        fresh: u64,
+    },
     /// Put inline bytes (base64-encoded) on the Wayland clipboard.
     Copy {
         #[serde(default)]
@@ -203,6 +207,15 @@ pub struct State {
     /// Why the last run of the file indexer failed.
     #[serde(default)]
     pub index_problem: Option<String>,
+    /// Sessions in the memory index, when it was written, and its state.
+    #[serde(default)]
+    pub memory_sessions: usize,
+    #[serde(default)]
+    pub memory_indexed_at: Option<f64>,
+    #[serde(default)]
+    pub memory_indexing: bool,
+    #[serde(default)]
+    pub memory_problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

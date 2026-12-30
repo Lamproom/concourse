@@ -16,6 +16,8 @@ serde_json.workspace = true
 toml.workspace = true
 libc.workspace = true
 nucleo-matcher = "0.3"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ruzstd = "0.8"
 
 [[bench]]
 name = "perf"

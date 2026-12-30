@@ -10,6 +10,7 @@ pub struct Config {
     pub launch: Launch,
     pub files: Files,
     pub notes: Notes,
+    pub memory: Memory,
     pub repos: Repos,
     pub clip: Clip,
     pub web: Web,
@@ -99,6 +100,25 @@ pub struct Notes {
     /// Relative path inside `root` for default quick-capture.
     pub inbox: String,
     /// Hide note titles, excerpts and previews while the screen is shared.
+    pub private: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Memory {
+    /// Index Claude Code, Antigravity, and T3 transcripts into local FTS5 SQLite.
+    pub enabled: bool,
+    /// Claude Code project roots (`~` works).
+    pub claude_roots: Vec<String>,
+    /// Antigravity provider data root (`~` works).
+    pub antigravity_root: String,
+    /// T3 Code statev2 SQLite database path (`~` works).
+    pub t3_db: String,
+    /// Rebuild the index when Memory opens and it is older than this many seconds.
+    pub fresh: u64,
+    /// Rebuild it this often in the background, in minutes (0: never).
+    pub every: u64,
+    /// Hide memory rows and previews while the screen is shared.
     pub private: bool,
 }
 
@@ -245,6 +265,23 @@ impl Default for Notes {
             .to_vec(),
             extensions: vec!["md".into()],
             inbox: "inbox.md".into(),
+            private: true,
+        }
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory {
+            enabled: true,
+            claude_roots: vec![
+                "~/.claude/projects".into(),
+                "~/.claude-work/projects".into(),
+            ],
+            antigravity_root: "~/.t3/userdata/providers/antigravity".into(),
+            t3_db: "~/.t3/userdata/statev2.sqlite".into(),
+            fresh: 120,
+            every: 15,
             private: true,
         }
     }

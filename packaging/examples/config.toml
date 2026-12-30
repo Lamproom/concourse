@@ -48,6 +48,19 @@ inbox = "inbox.md"
 # Blur note rows and lock previews while the screen is shared.
 private = true
 
+[memory]
+# Index Claude Code, Antigravity, and T3 transcripts into local FTS5 SQLite (`??`).
+enabled = true
+claude_roots = ["~/.claude/projects", "~/.claude-work/projects"]
+antigravity_root = "~/.t3/userdata/providers/antigravity"
+t3_db = "~/.t3/userdata/statev2.sqlite"
+# Rebuild when Memory opens and the index is older than this (seconds).
+fresh = 120
+# And in the background this often (minutes, 0 for never).
+every = 15
+# Blur memory rows and lock previews while the screen is shared.
+private = true
+
 [repos]
 # Git repos up to two levels below these folders are rows of their own.
 roots = ["~/Sites"]

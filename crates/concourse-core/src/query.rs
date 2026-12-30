@@ -28,6 +28,8 @@ pub enum Mode {
     Notifs,
     /// Logbook's meetings, captures, marks, briefs and transcripts.
     Transcripts,
+    /// Cross-agent transcript search (Claude, Antigravity, T3, notes, Logbook).
+    Memory,
     /// Drop a mark with a short aside into the live Logbook meeting.
     MarkNote,
     /// A new Waybill task.
@@ -54,6 +56,7 @@ impl Mode {
             Mode::Capture => "capture",
             Mode::Notifs => "telegraph",
             Mode::Transcripts => "logbook",
+            Mode::Memory => "memory",
             Mode::MarkNote => "mark",
             Mode::Add => "waybill",
             Mode::Calc => "calc",
@@ -77,6 +80,7 @@ impl Mode {
             "capture" | "quick-note" => Mode::Capture,
             "telegraph" | "notifications" | "notifs" => Mode::Notifs,
             "transcripts" | "logbook" | "meetings" => Mode::Transcripts,
+            "memory" | "mem" | "recall" | "sessions" | "waypost" => Mode::Memory,
             "mark" => Mode::MarkNote,
             "add" | "task" => Mode::Add,
             "calc" => Mode::Calc,
@@ -99,6 +103,9 @@ impl Mode {
             Mode::Capture => "Note text, @note#heading text, or /folder/slug text",
             Mode::Notifs => "Notifications: an app, a span such as 2h, words",
             Mode::Transcripts => "Browse meetings, titles, marks, or words · ?+ adds a mark note",
+            Mode::Memory => {
+                "Search Claude, Antigravity, T3, notes & Logbook · project:name from:claude"
+            }
             Mode::MarkNote => "Short aside to attach to a live Logbook mark",
             Mode::Add => "A new Waybill task: title, project:name, +tag",
             Mode::Calc => "A sum, or a conversion: 5 mi to km",
@@ -118,6 +125,7 @@ pub const SCREENS: &[Mode] = &[
     Mode::Files,
     Mode::Notes,
     Mode::Transcripts,
+    Mode::Memory,
     Mode::Windows,
     Mode::Symbols,
     Mode::Yard,
@@ -140,6 +148,7 @@ pub const PREFIXES: &[(&str, Mode)] = &[
     ("++", Mode::Capture),
     (";+", Mode::Capture),
     ("?+", Mode::MarkNote),
+    ("??", Mode::Memory),
     (":", Mode::Clip),
     ("/", Mode::Files),
     (";", Mode::Notes),
@@ -173,6 +182,7 @@ pub fn parse(input: &str, base: Mode) -> Query {
             Some(b';') if text.starts_with(";+") => Some((2, Mode::Capture)),
             Some(b';') => Some((1, Mode::Notes)),
             Some(b'?') if text.starts_with("?+") => Some((2, Mode::MarkNote)),
+            Some(b'?') if text.starts_with("??") => Some((2, Mode::Memory)),
             Some(b'?') => Some((1, Mode::Transcripts)),
             Some(b':') => Some((1, Mode::Clip)),
             Some(b'/') => Some((1, Mode::Files)),

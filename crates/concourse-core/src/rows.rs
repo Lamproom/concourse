@@ -16,6 +16,7 @@ use crate::lamps::{
     self, Card, Day, Event, LiveMeeting, LogbookFilter, LogbookStatus, Notif, Player, Recording,
     Vpn, YardTask,
 };
+use crate::memory::{self, MemoryHit};
 use crate::paths;
 use crate::query::Mode;
 use crate::repos::Repo;
@@ -1586,6 +1587,140 @@ pub fn transcripts(hits: &[(Recording, usize, String)], days: &[Day], cfg: &Conf
                 )
                 .private(),
             )
+        })
+        .collect()
+}
+
+/// Cross-agent memory rows (Claude Code, Antigravity, T3 threads) for `??` / `Memory`.
+pub fn memory(hits: &[MemoryHit], cfg: &Config, now: f64) -> Vec<Item> {
+    hits.iter()
+        .map(|h| {
+            let (glyph, tone) = match h.kind.as_str() {
+                "claude" => ("CC", Tone::Frost),
+                "claude-work" => ("CW", Tone::Caution),
+                "antigravity" => ("AG", Tone::Violet),
+                "t3" => ("T3", Tone::Go),
+                _ => ("MM", Tone::Dim),
+            };
+            let title = if h.title.trim().is_empty() {
+                "Untitled session".to_string()
+            } else {
+                one_line(&h.title, 100)
+            };
+            let badge = memory::source_badge(&h.kind);
+            let mut sub_parts = vec![badge.to_string()];
+            if !h.project.is_empty() {
+                sub_parts.push(h.project.clone());
+            }
+            if !h.snippet.trim().is_empty() {
+                sub_parts.push(h.snippet.trim().to_string());
+            }
+            let meta = if h.ts > 0.0 {
+                time::short_ago(h.ts, now)
+            } else {
+                String::new()
+            };
+            let mut it = Item::new(
+                format!("mem:{}:{}", h.session_id, h.seq),
+                Source::Memory,
+                title.clone(),
+            )
+            .sub(sub_parts.join(" · "))
+            .meta(meta, None)
+            .text_icon(glyph, tone)
+            .hay(format!("{} {} {} {}", badge, h.project, h.branch, h.role));
+
+            let cwd_opt = (!h.cwd.is_empty())
+                .then(|| PathBuf::from(&h.cwd))
+                .filter(|p| p.is_dir());
+            let is_zst = h.path.ends_with(".zst");
+            let file_path = PathBuf::from(&h.path);
+            let is_file = h.kind != "t3" && file_path.is_file();
+
+            if h.kind == "t3" {
+                it = it.act(
+                    "open T3",
+                    Key::Enter,
+                    Action::OpenT3Thread {
+                        thread_id: h.path.clone(),
+                        cwd: cwd_opt.clone(),
+                    },
+                );
+            } else if is_file && !is_zst {
+                it = it.act(
+                    "open",
+                    Key::Enter,
+                    Action::OpenEditor {
+                        path: file_path.clone(),
+                        line: (h.line_no > 0).then_some(h.line_no),
+                        workspace: cfg.launch.editor_workspace,
+                    },
+                );
+            } else {
+                it = it.act(
+                    "open window",
+                    Key::Enter,
+                    Action::OpenMemoryWindow { query: title },
+                );
+            }
+
+            if matches!(h.kind.as_str(), "claude" | "claude-work")
+                && let Some(raw_sid) = h
+                    .session_id
+                    .strip_prefix("claude:")
+                    .or_else(|| h.session_id.strip_prefix("claude-work:"))
+                && !raw_sid.starts_with("sub:")
+            {
+                let resume_cmd = format!("claude --resume {}", shell_quote(raw_sid));
+                it = it.act(
+                    "resume",
+                    Key::CtrlEnter,
+                    Action::Terminal {
+                        line: resume_cmd,
+                        dir: cwd_opt.clone(),
+                    },
+                );
+            } else if let Some(dir) = cwd_opt {
+                it = it.act(
+                    "terminal",
+                    Key::CtrlEnter,
+                    Action::Terminal {
+                        line: String::new(),
+                        dir: Some(dir),
+                    },
+                );
+            }
+
+            it = it
+                .act(
+                    "copy context",
+                    Key::ShiftEnter,
+                    Action::CopyMemoryContext {
+                        session_id: h.session_id.clone(),
+                        focus_seq: h.seq,
+                        send: false,
+                    },
+                )
+                .act(
+                    "open window",
+                    Key::Ctrl('o'),
+                    Action::OpenMemoryWindow {
+                        query: h.title.clone(),
+                    },
+                )
+                .act(
+                    "copy path",
+                    Key::Ctrl('y'),
+                    Action::Copy {
+                        text: h.path.clone(),
+                        paste: false,
+                    },
+                );
+
+            if cfg.memory.private {
+                it = it.private();
+            }
+            it
         })
         .collect()
 }
