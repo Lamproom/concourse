@@ -299,13 +299,28 @@ impl Config {
         toml::from_str(text).map_err(|e| e.to_string())
     }
 
+    /// The defaults, for a file that does not parse. Recording stays off when
+    /// the file says so: a typo elsewhere in it is no consent.
+    fn fallback(text: &str) -> Config {
+        let off = |line: &str| {
+            let set = line.split('#').next().unwrap_or("");
+            set.replace([' ', '\t'], "").contains("record=false")
+        };
+        let mut c = Config::default();
+        c.clip.record = !text.lines().any(off);
+        c
+    }
+
     /// The config file, or the defaults and why they run.
     pub fn load() -> (Config, Option<String>) {
         let path = crate::paths::config_file();
         match std::fs::read_to_string(&path) {
             Ok(text) => match Config::parse(&text) {
                 Ok(c) => (c, None),
-                Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+                Err(e) => (
+                    Config::fallback(&text),
+                    Some(format!("{}: {e}", path.display())),
+                ),
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
             Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
@@ -320,6 +335,14 @@ mod tests {
     #[test]
     fn empty_is_default() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_typo_does_not_turn_recording_on() {
+        let text = "[clip]\nrecord = false # not here\nmax_itms = 5\n";
+        assert!(Config::parse(text).is_err());
+        assert!(!Config::fallback(text).clip.record);
+        assert!(Config::fallback("# record = false\noops").clip.record);
     }
 
     #[test]
