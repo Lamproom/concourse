@@ -63,6 +63,12 @@ pub fn clock_and_iso_date(t: f64) -> (String, String) {
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
+/// Days on the calendar, counted from a fixed one.
+fn day_number(tm: &libc::tm) -> i64 {
+    let y = i64::from(tm.tm_year) + 1899;
+    y * 365 + y / 4 - y / 100 + y / 400 + i64::from(tm.tm_yday)
+}
+
 /// "9:30" today, "yesterday 22:40", "Mon 9:30" within a week, else
 /// "Dec 4".
 pub fn when(t: f64, now: f64) -> String {
@@ -71,12 +77,7 @@ pub fn when(t: f64, now: f64) -> String {
     let h = tm.tm_hour as u32;
     let m = tm.tm_min as u32;
     let wd = tm.tm_wday as u32;
-    let days = if tm.tm_year == ntm.tm_year {
-        ntm.tm_yday as i64 - tm.tm_yday as i64
-    } else {
-        ((now - t) / 86400.0).round() as i64
-    };
-    match days {
+    match day_number(&ntm) - day_number(&tm) {
         0 => format!("{h}:{m:02}"),
         1 => format!("yesterday at {h}:{m:02}"),
         -1 => format!("tomorrow at {h}:{m:02}"),
@@ -130,16 +131,26 @@ pub fn duration_short(secs: f64) -> String {
     }
 }
 
+/// The first spans that round to an hour and to a day, so no line says
+/// "60 min" or "24 h".
+const HOUR: f64 = 3570.0;
+const DAY: f64 = 86370.0;
+
+/// Hours and minutes, rounded to the minute before they are split.
+fn hours(secs: f64) -> (u64, u64) {
+    let m = (secs / 60.0).round() as u64;
+    (m / 60, m % 60)
+}
+
 /// "just now", "4 min ago", "2 h ago", "3 days ago".
 pub fn ago(t: f64, now: f64) -> String {
     let s = (now - t).max(0.0);
     if s < 45.0 {
         "just now".into()
-    } else if s < 3600.0 {
+    } else if s < HOUR {
         format!("{} min ago", (s / 60.0).round().max(1.0) as u64)
-    } else if s < 86400.0 {
-        let h = (s / 3600.0).floor() as u64;
-        let m = ((s - (h as f64) * 3600.0) / 60.0).round() as u64;
+    } else if s < DAY {
+        let (h, m) = hours(s);
         if h < 3 && m >= 5 {
             format!("{h} h {m} min ago")
         } else {
@@ -160,10 +171,10 @@ pub fn short_ago(t: f64, now: f64) -> String {
     let s = (now - t).max(0.0);
     if s < 45.0 {
         "now".into()
-    } else if s < 3600.0 {
+    } else if s < HOUR {
         format!("{}m", (s / 60.0).round().max(1.0) as u64)
-    } else if s < 86400.0 {
-        format!("{}h", (s / 3600.0).floor() as u64)
+    } else if s < DAY {
+        format!("{}h", hours(s).0)
     } else {
         format!("{}d", (s / 86400.0).round() as u64)
     }
@@ -174,11 +185,10 @@ pub fn until(t: f64, now: f64) -> String {
     let s = (t - now).max(0.0);
     if s <= 30.0 {
         "now".into()
-    } else if s < 3600.0 {
+    } else if s < HOUR {
         format!("in {} min", (s / 60.0).round().max(1.0) as u64)
     } else {
-        let h = (s / 3600.0).floor() as u64;
-        let m = ((s - (h as f64) * 3600.0) / 60.0).round() as u64;
+        let (h, m) = hours(s);
         if m >= 1 && h < 3 {
             format!("in {h} h {m} min")
         } else {
@@ -218,6 +228,23 @@ mod tests {
         assert_eq!(short_ago(0.0, 5.0 * 3600.0), "5h");
         assert_eq!(short_ago(0.0, 3.0 * 86400.0), "3d");
         assert_eq!(until(720.0, 0.0), "in 12 min");
+        // 1:59:40 rounds to two hours, never to "1 h 60 min".
+        assert_eq!(ago(0.0, 7180.0), "2 h ago");
+        assert_eq!(until(7180.0, 0.0), "in 2 h");
+        assert_eq!(ago(0.0, 3595.0), "1 h ago");
+        assert_eq!(short_ago(0.0, 86395.0), "1d");
+    }
+
+    /// 22:00 on Dec 30 was two days before 9:00 on Jan 1, not one.
+    #[test]
+    fn days_are_counted_across_a_new_year() {
+        // Noon on Jan 1 2026 UTC, then the start of that day here.
+        let noon = 1_767_268_800.0;
+        let (h, m, ..) = local(noon);
+        let midnight = noon - f64::from(h * 3600 + m * 60);
+        let now = midnight + 9.0 * 3600.0;
+        assert_eq!(when(midnight - 2.0 * 3600.0, now), "yesterday at 22:00");
+        assert_eq!(when(midnight - 26.0 * 3600.0, now), "Tue 22:00");
     }
 
     #[test]
