@@ -142,10 +142,11 @@ impl<'a> P<'a> {
     }
     fn expr(&mut self) -> Option<f64> {
         let mut v = self.term()?;
+        let mut size = v.abs();
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek() {
             self.i += 1;
             let r = self.term()?;
-            let size = v.abs().max(r.abs());
+            size = size.max(r.abs());
             v = if c == '+' { v + r } else { v - r };
             self.lost |= v.abs() < 1e-3 * size;
         }
@@ -161,12 +162,13 @@ impl<'a> P<'a> {
                     if c == '%' && matches!(self.peek(), Some(Tok::Op(_))) {
                         return None;
                     }
-                    let r = self.unary()?;
+                    let (r, whole) = (self.unary()?, v.abs());
                     v = match c {
                         '*' => v * r,
                         '/' => v / r,
                         _ => v % r,
                     };
+                    self.lost |= c == '%' && v.abs() < 1e-3 * whole;
                 }
                 // 2(3+4), 2pi
                 Some(Tok::Open | Tok::Name(_)) => {
@@ -396,6 +398,8 @@ mod tests {
         assert_eq!(e("19.99-20+0.01"), "0");
         assert_eq!(e("(10.1-10)*10-1"), "0");
         assert_eq!(e("1000000.1-1000000"), "0.1");
+        assert_eq!(e("1000000.1 % 1"), "0.1");
+        assert_eq!(e("5212.70-4608.27-542.13-49.94-8.89-3.46"), "0.01");
         assert_eq!(e("(1.6e-19+3.2e-19)*1e19"), "4.8");
         assert_eq!(e("sin(pi) + cos(pi/2)"), "0");
         assert_eq!(e("1e15+1-1e15"), "1");
