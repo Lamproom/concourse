@@ -625,8 +625,11 @@ fn search_chunk(
         }
         let at_work = if has_work
             && (work_prefix.is_empty() || path.starts_with(work_prefix))
-            && work_refs.iter().any(|w| path.starts_with(w))
-        {
+            && work_refs.iter().any(|w| {
+                // `LaunchPad` is not where `LaunchPad-old` is.
+                path.strip_prefix(w)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('/') || w.ends_with('/'))
+            }) {
             15.0
         } else {
             0.0

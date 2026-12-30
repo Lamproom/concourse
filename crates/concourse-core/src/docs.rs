@@ -711,10 +711,12 @@ pub fn search(
             } else {
                 0
             };
+            // Capped, so a long log does not outrank the note named for the word.
+            let body_bonus = (body_hits as f64 * 1.5).min(10.0);
             let score = match (meta_score, full_hay_hit) {
-                (Some(ms), true) => ms * 10.0 + body_hits as f64 * 1.5 + fresh + 2.0,
+                (Some(ms), true) => ms * 10.0 + body_bonus + fresh + 2.0,
                 (Some(ms), false) => ms * 10.0 + fresh,
-                (None, true) => 4.0 + body_hits as f64 * 1.5 + fresh,
+                (None, true) => 4.0 + body_bonus + fresh,
                 (None, false) => unreachable!(),
             };
             out.push((i, score, any_in_body));
