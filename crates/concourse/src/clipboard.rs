@@ -1399,13 +1399,13 @@ mod linux {
                         }
                         // Decided before the answer: a pause that follows it
                         // is about the next copy.
-                        let storing = recording(d).then(daemon::Storing::start);
-                        let at = time::now();
+                        let (keep, at) = (recording(d), time::now());
+                        let storing = daemon::Storing::start();
                         let _ = reply.send(Ok(()));
                         save_owned_clip(persisted_mime.as_deref(), &persisted);
                         // Stored on a thread of its own: this one hands the
                         // copy to the window it is pasted in.
-                        if let Some(storing) = storing {
+                        if keep {
                             let d = d.clone();
                             std::thread::spawn(move || {
                                 let _storing = storing;
