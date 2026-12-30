@@ -222,7 +222,8 @@ pub fn parse(input: &str, base: Mode) -> Query {
 
 /// Whether the words after an `@` are a time Switchyard could read, or the
 /// start of one: `18:00`, `fri 17:30`, `tom`, `in 30m`. Anything else, such
-/// as `@home`, is part of the search.
+/// as `@home`, is part of the search. Switchyard knows a day by its first
+/// three letters.
 fn like_a_time(when: &str) -> bool {
     const WORDS: [&str; 10] = [
         "in",
@@ -237,12 +238,18 @@ fn like_a_time(when: &str) -> bool {
         "sunday",
     ];
     let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
-    if digit(when.strip_prefix('+').unwrap_or(when)) {
+    if digit(when.strip_prefix('+').unwrap_or(when).trim_start()) {
         return true;
     }
     let mut words = when.split_whitespace();
     let first = words.next().unwrap_or_default().to_lowercase();
-    WORDS.iter().any(|w| w.starts_with(&first)) && words.next().is_none_or(digit)
+    let starts = WORDS.iter().any(|w| w.starts_with(&first));
+    match words.next() {
+        None => starts,
+        Some(time) => {
+            digit(time) && (starts || WORDS[3..].iter().any(|d| first.starts_with(&d[..3])))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +309,8 @@ mod tests {
         assert_eq!(q.at.as_deref(), Some("fri 17:30"));
         let q = parse("deploy @", Mode::All);
         assert_eq!((q.text.as_str(), q.at), ("deploy", None));
+        let q = parse("deploy @weds 10:00", Mode::All);
+        assert_eq!(q.at.as_deref(), Some("weds 10:00"));
         let q = parse("deploy @tom", Mode::All);
         assert_eq!((q.text.as_str(), q.at.as_deref()), ("deploy", Some("tom")));
         for plain in ["me@home", "me @home", "@samira", "notes @in the box"] {
