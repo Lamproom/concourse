@@ -69,11 +69,11 @@
   padding: 6px 11px;
   min-height: 0;
   color: @ba_dim;
-  font-size: 1.08em;
   font-weight: bold;
   box-shadow: none;
   transition: background-color 120ms, color 120ms;
 }
+.concourse .rail button.rtab label:not(.rpfx):not(.ralert) { font-size: 1.08em; }
 .concourse .rail button.rtab:hover {
   color: @ba_fg;
   background: alpha(@ba_fg, 0.05);
@@ -704,6 +704,7 @@
   border-radius: 0 0 12px 12px;
   border-top: 1px solid @ba_border;
   padding: 10px 12px 12px 12px;
+  font-size: 1.00em;
   color: @ba_dim;
 }
 .concourse .footer .fkey {
