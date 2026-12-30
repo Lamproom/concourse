@@ -589,9 +589,7 @@ fn search_chunk(
     work_refs: &[&str],
     limit: usize,
     cancel: &(impl Fn() -> bool + Sync),
-    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<Vec<TopHit>> {
-    use std::sync::atomic::Ordering;
     let has_work = !work_refs.is_empty();
     let mut heap: BinaryHeap<TopHit> = BinaryHeap::with_capacity(limit.min(entries.len()));
     let mut worst_score = f64::NEG_INFINITY;
@@ -599,16 +597,8 @@ fn search_chunk(
     let mut scratch = Vec::new();
     for (local_i, e) in entries.iter().enumerate() {
         let i = base_idx + local_i;
-        if (local_i & 0xfff) == 0 && local_i > 0 {
-            if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return None;
-            }
-            if cancel() {
-                if let Some(c) = cancelled {
-                    c.store(true, Ordering::Relaxed);
-                }
-                return None;
-            }
+        if (local_i & 0xfff) == 0 && cancel() {
+            return None;
         }
         let path = index.path_of(e);
         let m = match ranker.as_mut() {
@@ -697,9 +687,6 @@ pub fn search_with(
         let chunk_size = (index.entries.len() / 24).clamp(256, 2048);
         let num_chunks = index.entries.len().div_ceil(chunk_size);
         let partials: Vec<Option<Vec<TopHit>>> = crate::pool::map_chunks(num_chunks, 5, |ci| {
-            if cancelled.load(Ordering::Relaxed) {
-                return None;
-            }
             let base = ci * chunk_size;
             let end = (base + chunk_size).min(index.entries.len());
             crate::matcher::with_path_ranker(query, |r| {
@@ -712,8 +699,13 @@ pub fn search_with(
                     work_prefix,
                     &work_refs,
                     limit,
-                    &cancel,
-                    Some(&cancelled),
+                    &|| {
+                        cancelled.load(Ordering::Relaxed)
+                            || (cancel() && {
+                                cancelled.store(true, Ordering::Relaxed);
+                                true
+                            })
+                    },
                 )
             })
         });
@@ -734,7 +726,6 @@ pub fn search_with(
                 &work_refs,
                 limit,
                 &cancel,
-                None,
             )
         })?
     } else {
@@ -748,7 +739,6 @@ pub fn search_with(
             &work_refs,
             limit,
             &cancel,
-            None,
         )?
     };
     if top.len() > limit {
@@ -1019,7 +1009,6 @@ mod tests {
                 &work_refs,
                 25,
                 &|| false,
-                None,
             )
             .unwrap();
             serial.sort_unstable();
@@ -1085,5 +1074,17 @@ mod tests {
         assert!(read_index(&bad_path).is_empty());
 
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A big index is searched in chunks, and each must still notice that
+    /// the query it is for has been replaced.
+    #[test]
+    fn a_big_search_can_be_cancelled() {
+        let mut index = FileIndex::default();
+        for i in 0..PAR_FILES_MIN * 4 {
+            index.push(&format!("/home/me/notes/{i}.md"), 0.0, false);
+        }
+        assert!(search_with(&index, None, "notes", 0.0, &[], 10, || true).is_none());
+        assert!(search_with(&index, None, "notes", 0.0, &[], 10, || false).is_some());
     }
 }
