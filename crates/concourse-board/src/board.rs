@@ -5046,7 +5046,8 @@ impl Board {
         self.selected.set(i);
         self.mark_selected();
         // It is about the row under the pointer, even if a search is on its
-        // way.
+        // way, and an Enter still waiting for that search is dropped.
+        self.waiting_key.set(None);
         self.act_on_selected(key, presses > 1);
     }
 
