@@ -48,32 +48,33 @@
 .concourse .query .chip.go { background: @ba_go; }
 .concourse .query .chip.stop { background: @ba_stop; }
 .concourse .query .chip.caution { background: @ba_caution; }
+.concourse .query .chip.violet { background: @ba_violet; }
 .concourse .query .qcount {
   color: @ba_dim;
   font-size: 1.00em;
   padding: 0 4px;
 }
 
-/* ---- visible 7-screen mode rail ---- */
+/* ---- visible mode rail ---- */
 .concourse .rail {
   background: @ba_rail;
   border-radius: 10px 10px 0 0;
   border-bottom: 1px solid @ba_border;
-  padding: 4px 6px;
+  padding: 4px 5px;
 }
 .concourse .rail button.rtab {
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
   border-radius: 8px 8px 0 0;
-  padding: 6px 11px;
+  padding: 6px 8px;
   min-height: 0;
   color: @ba_dim;
   font-weight: bold;
   box-shadow: none;
   transition: background-color 120ms, color 120ms;
 }
-.concourse .rail button.rtab label:not(.rpfx):not(.ralert) { font-size: 1.08em; }
+.concourse .rail button.rtab label:not(.rpfx):not(.ralert) { font-size: 1.02em; }
 .concourse .rail button.rtab:hover {
   color: @ba_fg;
   background: alpha(@ba_fg, 0.05);
@@ -121,6 +122,63 @@
   background: @ba_tile_hover;
   color: @ba_bright;
   border-color: @ba_accent;
+}
+.concourse .subbar button.pill.pbtn-window {
+  border-color: alpha(@ba_accent, 0.55);
+  color: @ba_accent;
+}
+.concourse .subbar button.pill.pbtn-window:hover {
+  background: alpha(@ba_accent, 0.14);
+  color: @ba_bright;
+  border-color: @ba_accent;
+}
+.concourse .projectbar {
+  padding-top: 2px;
+}
+
+/* ---- Tier 5 standalone window mode ---- */
+.concourse.window-mode .panel,
+.concourse .panel.window-mode {
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
+  padding: 16px 18px 0 18px;
+}
+.concourse .preview.window-preview {
+  padding: 16px;
+}
+.concourse .preview .mem-turn {
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.concourse .preview .mem-turn.md-hit {
+  background: alpha(@ba_accent, 0.11);
+  border-color: alpha(@ba_accent, 0.45);
+  border-left: 3px solid @ba_accent;
+}
+.concourse .preview .mem-role {
+  font-size: 0.82em;
+  font-weight: bold;
+  letter-spacing: 0.8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  color: @ba_dim;
+}
+.concourse .preview .mem-role.user {
+  color: @ba_frost;
+  border-color: alpha(@ba_frost, 0.45);
+}
+.concourse .preview .mem-role.assistant {
+  color: @ba_violet;
+  border-color: alpha(@ba_violet, 0.45);
+}
+.concourse .preview .mem-ts {
+  font-size: 0.82em;
+  color: @ba_dim;
 }
 
 .concourse .banner {

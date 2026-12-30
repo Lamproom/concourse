@@ -25,6 +25,7 @@ use concourse_core::lamps::{
     self, Card, Day, LogbookFilter, LogbookStatus, Notif, NotifQuery, Tablet, Tannoy, YardSummary,
     YardTask,
 };
+use concourse_core::memory::{self, MemoryHit, MemoryQuery, MemorySource, MemoryStats};
 use concourse_core::protocol::{BoardCmd, Dmenu, Picked, Request, State};
 use concourse_core::query::{self, Mode};
 use concourse_core::repos::Repo;
@@ -114,6 +115,7 @@ pub enum Msg {
 pub struct Found {
     key: String,
     rows: Vec<Item>,
+    memory_hits: Vec<MemoryHit>,
 }
 
 /// Transcripts read lately, up to [`TRANSCRIPT_CACHE_BYTES`].
@@ -196,13 +198,14 @@ const DMENU_ROWS: usize = 200;
 /// A list left alone this long holds on to its selected row.
 const SETTLED: Duration = Duration::from_millis(600);
 
-const RAIL_TABS: [(Mode, &str, &str); 9] = [
+const RAIL_TABS: [(Mode, &str, &str); 10] = [
     (Mode::All, "All", ""),
     (Mode::Power, "Power", ""),
     (Mode::Clip, "Clip", ":"),
     (Mode::Files, "Files", "/"),
     (Mode::Notes, "Notes", ";"),
     (Mode::Transcripts, "Logbook", "?"),
+    (Mode::Memory, "Memory", "??"),
     (Mode::Windows, "Win", "$"),
     (Mode::Symbols, "Sym", "."),
     (Mode::Yard, "Yard", "#"),
@@ -223,6 +226,7 @@ enum SubbarKey {
     Symbols,
     Notes(usize, Vec<(String, usize)>),
     Logbook(Vec<usize>),
+    Memory(usize, Vec<(String, usize)>),
     Apps(Vec<String>),
 }
 
@@ -251,7 +255,7 @@ struct RowSlot {
 }
 
 struct RailState {
-    buttons: [gtk::Button; 9],
+    buttons: [gtk::Button; 10],
     yard_dot: gtk::Label,
     lb_dot: gtk::Label,
     last_active: Cell<Option<Mode>>,
@@ -312,6 +316,7 @@ struct Data {
     doc_mixed_rows: Vec<Item>,
     doc_mixed_at: f64,
     doc_folders: Vec<(String, usize)>,
+    memory_stats: Option<MemoryStats>,
     symbols: Option<SymbolBundle>,
     notifs: Option<Result<Vec<Notif>, String>>,
     notifs_since: String,
@@ -469,8 +474,15 @@ pub struct Board {
     app_letter: RefCell<Option<String>>,
     note_folder: RefCell<Option<String>>,
     logbook_filter: Cell<LogbookFilter>,
+    memory_source: Cell<MemorySource>,
+    memory_project: RefCell<Option<String>>,
+    window_mode: bool,
+    project_bar: gtk::Box,
+    project_bar_key: RefCell<Vec<(String, usize, Option<String>)>>,
     /// Latest note hits parallel to `shown` in Notes mode.
     shown_doc_hits: RefCell<Vec<DocHit>>,
+    /// Latest memory hits indexed by item id for preview lookup.
+    shown_memory_hits: RefCell<HashMap<String, MemoryHit>>,
     /// Latest capture plan for preview.
     cur_capture: RefCell<Option<CapturePlan>>,
     /// Symbols parallel to `shown` when on the Symbols screen.
@@ -573,9 +585,18 @@ fn start_history_saver() -> HistorySaver {
 }
 
 impl Board {
-    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>, plain: bool) -> Rc<Board> {
+    pub fn new(
+        app: &gtk::Application,
+        tx: async_channel::Sender<Msg>,
+        plain: bool,
+        window_mode: bool,
+    ) -> Rc<Board> {
         let (cfg, problem) = Config::load();
-        let width = cfg.board.width;
+        let width = if window_mode {
+            cfg.board.width.max(1380.0)
+        } else {
+            cfg.board.width
+        };
 
         let entry = gtk::Entry::new();
         entry.add_css_class("search");
@@ -597,6 +618,11 @@ impl Board {
         let subbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         subbar.add_css_class("subbar");
         subbar.set_visible(false);
+
+        let project_bar = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        project_bar.add_css_class("subbar");
+        project_bar.add_css_class("projectbar");
+        project_bar.set_visible(false);
 
         let notice = Notice::new();
         if let Some(p) = &problem {
@@ -648,8 +674,13 @@ impl Board {
 
         let scroller = gtk::ScrolledWindow::new();
         scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
-        scroller.set_propagate_natural_height(true);
-        scroller.set_max_content_height(LIST_HEIGHT);
+        scroller.set_propagate_natural_height(!window_mode);
+        if window_mode {
+            scroller.set_min_content_height(320);
+        } else {
+            scroller.set_max_content_height(LIST_HEIGHT);
+        }
+        scroller.set_min_content_width(420);
         scroller.set_child(Some(&list));
         scroller.set_hexpand(true);
         scroller.set_vexpand(true);
@@ -665,6 +696,7 @@ impl Board {
                 }
             },
         ));
+        preview.set_window_mode(window_mode);
         let wb_act = weak_board.clone();
         let symbol_inspector = RefCell::new(SymbolInspector::new(move |k: Key| {
             if let Some(d) = wb_act.borrow().as_ref().and_then(|w| w.upgrade()) {
@@ -686,6 +718,7 @@ impl Board {
         panel.append(&top);
         panel.append(&rail);
         panel.append(&subbar);
+        panel.append(&project_bar);
         panel.append(notice.widget());
         panel.append(&banner);
         panel.append(&cards);
@@ -696,21 +729,37 @@ impl Board {
             app,
             &panel,
             Options {
-                width: cfg.board.width,
+                width,
                 max_height: MAX_HEIGHT_SHARE,
-                scrim: scrim(&cfg),
+                scrim: if window_mode { Scrim::Off } else { scrim(&cfg) },
                 ..if plain {
                     Options {
                         layer: false,
                         join_drawers: false,
-                        plain_size: (cfg.board.width as i32, 760),
-                        ..Options::new("concourse", "Concourse")
+                        plain_size: if window_mode {
+                            (1380, 860)
+                        } else {
+                            (cfg.board.width as i32, 760)
+                        },
+                        ..Options::new(
+                            "concourse",
+                            if window_mode {
+                                "Concourse Memory"
+                            } else {
+                                "Concourse"
+                            },
+                        )
                     }
                 } else {
                     Options::new("concourse", "Concourse")
                 }
             },
         );
+        if window_mode {
+            drawer.window().add_css_class("window-mode");
+            drawer.window().set_resizable(true);
+            panel.add_css_class("window-mode");
+        }
         bar_anchor::look::install(
             drawer.window(),
             "concourse",
@@ -837,7 +886,13 @@ impl Board {
             app_letter: RefCell::new(None),
             note_folder: RefCell::new(None),
             logbook_filter: Cell::new(LogbookFilter::All),
+            memory_source: Cell::new(MemorySource::All),
+            memory_project: RefCell::new(None),
+            window_mode,
+            project_bar,
+            project_bar_key: RefCell::new(vec![]),
             shown_doc_hits: RefCell::new(vec![]),
+            shown_memory_hits: RefCell::new(HashMap::new()),
             cur_capture: RefCell::new(None),
             shown_symbols: RefCell::new(vec![]),
             cur_mode: Cell::new(Mode::All),
@@ -877,7 +932,9 @@ impl Board {
             });
         }
         d.connect();
-        sources::watch_daemon(tx_daemon);
+        if !window_mode {
+            sources::watch_daemon(tx_daemon);
+        }
         d
     }
 
@@ -971,6 +1028,10 @@ impl Board {
         self.drawer.on_close(move |_| {
             if let Some(d) = w.upgrade() {
                 d.closed();
+                if d.window_mode {
+                    d.history_saver.flush();
+                    d.app.quit();
+                }
             }
         });
         let w = Rc::downgrade(self);
@@ -1512,6 +1573,14 @@ impl Board {
                     }
                     !same
                 }
+                Part::MemoryStats(st) => {
+                    if d.memory_stats.as_ref() == Some(&st) {
+                        false
+                    } else {
+                        d.memory_stats = Some(st);
+                        true
+                    }
+                }
                 Part::Symbols(b) => {
                     d.symbols = Some(b);
                     true
@@ -1611,6 +1680,11 @@ impl Board {
     }
 
     // ------------------------------------------------------------ open, close
+
+    /// Opens directly in a standalone Tier 5 window (no layer-shell grab or daemon socket).
+    pub fn open_standalone(self: &Rc<Self>, mode: Mode, text: &str) {
+        self.show(mode, text, false, None, None);
+    }
 
     /// Screenshot mode: opens on `mode` with `text`, waits for the sources,
     /// saves the panel and quits.
@@ -1726,6 +1800,8 @@ impl Board {
             d.asked.remove("docs");
             d.asked.remove("clips");
             d.asked.remove("reindex");
+            d.asked.remove("memory");
+            d.asked.remove("memory_reindex");
             d.state = polled_state;
             if d.state.is_some() {
                 d.asked.insert("daemon", Instant::now());
@@ -1774,6 +1850,8 @@ impl Board {
         *self.app_letter.borrow_mut() = None;
         *self.note_folder.borrow_mut() = None;
         self.logbook_filter.set(LogbookFilter::All);
+        self.memory_source.set(MemorySource::All);
+        *self.memory_project.borrow_mut() = None;
         self.preview.reset(fresh);
         self.scroller.vadjustment().set_value(0.0);
         // Suppress the changed signal so open renders once instead of twice.
@@ -1881,6 +1959,9 @@ impl Board {
     /// Leaves after `board.linger` seconds hidden (0: never), or after what
     /// the suite's own config says.
     fn linger(self: &Rc<Self>) {
+        if self.window_mode {
+            return;
+        }
         let secs = self.cfg.borrow().board.linger;
         let saver = self.history_saver.clone();
         self.drawer
@@ -1980,7 +2061,10 @@ impl Board {
             });
         }
         if l.timetable
-            && matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote)
+            && matches!(
+                mode,
+                Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Memory
+            )
             && paths::have_program("timetable")
             && due("agenda", 120)
         {
@@ -2009,7 +2093,7 @@ impl Board {
         if l.logbook
             && matches!(
                 mode,
-                Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Power
+                Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Memory | Mode::Power
             )
             && paths::have_program("logbook")
             && due("logbook", 2)
@@ -2113,6 +2197,26 @@ impl Board {
                 let c = cfg.clone();
                 let prev = self.data.borrow().docs.clone();
                 ask(&self.pool, &self.tx, move || vec![sources::docs(&c, prev)]);
+            }
+            Mode::Memory => {
+                if cfg.memory.enabled && self.first_ask("memory") {
+                    ask(&self.pool, &self.tx, || vec![sources::memory_stats()]);
+                }
+                if self.first_ask("docs") {
+                    let c = cfg.clone();
+                    let prev = self.data.borrow().docs.clone();
+                    ask(&self.pool, &self.tx, move || vec![sources::docs(&c, prev)]);
+                }
+                if cfg.lamps.logbook && paths::have_program("logbook") && self.first_ask("logbook")
+                {
+                    ask(&self.pool, &self.tx, || vec![sources::logbook()]);
+                }
+                if cfg.memory.enabled && self.first_ask("memory_reindex") {
+                    let fresh = cfg.memory.fresh;
+                    self.pool.spawn(move || {
+                        let _ = sources::daemon_state(&Request::ReindexMemory { fresh });
+                    });
+                }
             }
             Mode::Notifs => {
                 let since = NotifQuery::parse(text).since.unwrap_or_else(|| "1w".into());
@@ -2245,6 +2349,7 @@ impl Board {
         }
         self.shown_symbols.borrow_mut().clear();
         self.shown_doc_hits.borrow_mut().clear();
+        self.shown_memory_hits.borrow_mut().clear();
         *self.cur_capture.borrow_mut() = None;
         if q.mode == Mode::Transcripts {
             let words: Vec<String> = q.text.split_whitespace().map(str::to_lowercase).collect();
@@ -2326,6 +2431,187 @@ impl Board {
                     }
                 }
             };
+            return (out, q.mode, q.text);
+        }
+        if q.mode == Mode::Memory {
+            let mq = MemoryQuery::parse(&q.text, now);
+            let eff_source = mq.source.unwrap_or_else(|| self.memory_source.get());
+            let proj_ui = self.memory_project.borrow().clone();
+            let eff_proj = mq.project.clone().or(proj_ui);
+            let mem_limit = if self.window_mode { 80 } else { max };
+            let mut out: Vec<Item> = Vec::new();
+            let mut sections_used = 0usize;
+
+            let want_db = matches!(
+                eff_source,
+                MemorySource::All
+                    | MemorySource::Claude
+                    | MemorySource::Antigravity
+                    | MemorySource::T3
+            );
+            let want_notes = matches!(eff_source, MemorySource::All | MemorySource::Notes);
+            let want_logbook = matches!(eff_source, MemorySource::All | MemorySource::Logbook);
+
+            let (db_rows, db_hits) = if want_db {
+                let proj_key = eff_proj.as_deref().unwrap_or("");
+                let stats_ts = self
+                    .data
+                    .borrow()
+                    .memory_stats
+                    .as_ref()
+                    .and_then(|s| s.indexed_at)
+                    .map(f64::to_bits)
+                    .unwrap_or(0);
+                let key = format!(
+                    "mem:{eff_source:?}:{proj_key}:{stats_ts}:{mem_limit}:{}",
+                    q.text
+                );
+                let mq_c = mq.clone();
+                let eff_proj_c = eff_proj.clone();
+                let cfg_c = cfg.clone();
+                self.find_raw(key, move |_| {
+                    let hits = memory::search(
+                        &paths::memory_db(),
+                        &mq_c,
+                        eff_source,
+                        eff_proj_c.as_deref(),
+                        now,
+                        mem_limit,
+                    );
+                    let rows = rows::memory(&hits, &cfg_c, now);
+                    Some((rows, hits))
+                })
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let db_len = db_rows.len();
+            if !db_hits.is_empty() {
+                let mut map = self.shown_memory_hits.borrow_mut();
+                for h in db_hits {
+                    map.insert(format!("mem:{}:{}", h.session_id, h.seq), h);
+                }
+            }
+
+            let note_rows = if want_notes {
+                let docs_opt = self.data.borrow().docs.clone();
+                if let Some(docs) = docs_opt {
+                    let note_limit = if eff_source == MemorySource::Notes {
+                        mem_limit
+                    } else {
+                        8
+                    };
+                    let hits = docs::search(&docs, None, &mq.text, now, note_limit);
+                    *self.shown_doc_hits.borrow_mut() = hits.clone();
+                    rows::docs(&docs, &hits, &cfg, now)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let lb_rows = if want_logbook {
+                let (lb_opt, agenda) = {
+                    let d = self.data.borrow();
+                    (d.logbook.clone(), d.agenda.clone())
+                };
+                if let Some(st) = lb_opt {
+                    let browse = rows::logbook_browse(
+                        Some(&st),
+                        &st.recordings,
+                        LogbookFilter::All,
+                        &agenda,
+                        now,
+                        &cfg,
+                    );
+                    let lb_limit = if eff_source == MemorySource::Logbook {
+                        mem_limit
+                    } else {
+                        6
+                    };
+                    let words: Vec<String> =
+                        mq.text.split_whitespace().map(str::to_lowercase).collect();
+                    browse
+                        .into_iter()
+                        .filter(|it| {
+                            if words.is_empty() {
+                                return true;
+                            }
+                            let hay = format!("{} {}", it.title, it.sub).to_lowercase();
+                            words.iter().all(|w| hay.contains(w.as_str()))
+                        })
+                        .take(lb_limit)
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            if db_len > 0 {
+                sections_used += 1;
+            }
+            if !note_rows.is_empty() {
+                sections_used += 1;
+            }
+            if !lb_rows.is_empty() {
+                sections_used += 1;
+            }
+
+            if db_len > 0 {
+                for mut it in db_rows {
+                    if self.window_mode {
+                        it.acts
+                            .retain(|a| !matches!(a.action, Action::OpenMemoryWindow { .. }));
+                    }
+                    if sections_used > 1 {
+                        it.section = Some("Agent sessions".into());
+                    } else {
+                        it.section = None;
+                    }
+                    out.push(it);
+                }
+            }
+            if !note_rows.is_empty() {
+                for mut it in note_rows {
+                    if sections_used > 1 {
+                        it.section = Some("Notes".into());
+                    }
+                    out.push(it);
+                }
+            }
+            if !lb_rows.is_empty() {
+                for mut it in lb_rows {
+                    if sections_used > 1 {
+                        it.section = Some("Logbook meetings".into());
+                    }
+                    out.push(it);
+                }
+            }
+
+            if out.is_empty() {
+                if self.stale.get() {
+                    return (vec![say("Searching memory…", "")], q.mode, q.text);
+                }
+                let has_db = paths::memory_db().is_file();
+                if want_db && !has_db {
+                    out.push(say(
+                        "Memory index not built yet",
+                        "Run concourse memory index to index Claude, Antigravity, and T3 sessions",
+                    ));
+                } else if !q.text.trim().is_empty() {
+                    out.push(say(
+                        "No sessions, notes, or meetings match",
+                        "Try fewer words, or filter with project:<repo> from:<source> after:7d",
+                    ));
+                } else {
+                    out.push(say(
+                        "No matching sessions yet",
+                        "Switch source or project above, or type to search",
+                    ));
+                }
+            }
             return (out, q.mode, q.text);
         }
         {
@@ -2729,7 +3015,7 @@ impl Board {
                 )],
             },
             Mode::Run => rows::run_line(&q.text),
-            Mode::Symbols | Mode::Transcripts => vec![],
+            Mode::Symbols | Mode::Transcripts | Mode::Memory => vec![],
             Mode::Dmenu => {
                 let o = self.open.borrow();
                 let all = &o.dmenu_rows;
@@ -2760,9 +3046,18 @@ impl Board {
         key: String,
         job: impl FnOnce(&dyn Fn() -> bool) -> Option<Vec<Item>> + Send + 'static,
     ) -> Vec<Item> {
+        self.find_raw(key, move |still| job(still).map(|rows| (rows, vec![])))
+            .0
+    }
+
+    fn find_raw(
+        &self,
+        key: String,
+        job: impl FnOnce(&dyn Fn() -> bool) -> Option<(Vec<Item>, Vec<MemoryHit>)> + Send + 'static,
+    ) -> (Vec<Item>, Vec<MemoryHit>) {
         let found = self.found.borrow();
         if found.key == key {
-            return found.rows.clone();
+            return (found.rows.clone(), found.memory_hits.clone());
         }
         self.stale.set(true);
         if *self.finding.borrow() != key {
@@ -2773,16 +3068,23 @@ impl Board {
             self.pool.spawn(move || {
                 let still = || latest.load(Ordering::Acquire) == epoch;
                 if still()
-                    && let Some(rows) = job(&still)
+                    && let Some((rows, memory_hits)) = job(&still)
                 {
-                    let _ = tx.send_blocking(Msg::Found(epoch, Found { key: wanted, rows }));
+                    let _ = tx.send_blocking(Msg::Found(
+                        epoch,
+                        Found {
+                            key: wanted,
+                            rows,
+                            memory_hits,
+                        },
+                    ));
                 }
             });
         }
         if found.key.split(':').next() == key.split(':').next() {
-            found.rows.clone()
+            (found.rows.clone(), found.memory_hits.clone())
         } else {
-            vec![]
+            (vec![], vec![])
         }
     }
 
@@ -3015,6 +3317,7 @@ impl Board {
                     (Source::Doc, _) => "Md",
                     (Source::Transcript, _) if is_live => "REC",
                     (Source::Transcript, _) => "Lb",
+                    (Source::Memory, _) => "Mm",
                     _ => "··",
                 };
                 it.icon = Icon::Text(
@@ -3033,6 +3336,7 @@ impl Board {
                         }
                         Source::Transcript if is_live => "Live now".into(),
                         Source::Transcript => "Recordings".into(),
+                        Source::Memory => "Agent sessions".into(),
                         _ => "Private".into(),
                     });
                 }
@@ -3067,12 +3371,13 @@ impl Board {
         };
         self.chip.set_visible(chip.is_some());
         self.chip.set_text(chip.as_deref().unwrap_or(""));
-        for cls in ["go", "stop", "caution"] {
+        for cls in ["go", "stop", "caution", "violet"] {
             self.chip.remove_css_class(cls);
         }
         match mode {
             Mode::Capture => self.chip.add_css_class("go"),
             Mode::Transcripts | Mode::MarkNote => self.chip.add_css_class("stop"),
+            Mode::Memory => self.chip.add_css_class("violet"),
             _ => {}
         }
         let count_str = match n {
@@ -3099,6 +3404,7 @@ impl Board {
             self.render_rail(mode);
         }
         self.render_subbar(mode, in_acts || in_open_with || alt_tab);
+        self.render_project_bar(mode, in_acts || in_open_with || alt_tab);
         // The share banner.
         let share = self
             .data
@@ -3111,10 +3417,10 @@ impl Board {
                 "Screen is shared: typed input bar text is visible; target file context and related items are locked",
             ),
             (true, Verdict::Sharing, _) => Some(
-                "The screen is shared: clipboard, windows, notifications, notes and transcripts are blurred",
+                "The screen is shared: clipboard, windows, notifications, notes, transcripts, and memory are blurred",
             ),
             (true, _, _) => Some(
-                "Checking for a screen share: clipboard, windows, notifications, notes and transcripts are blurred",
+                "Checking for a screen share: clipboard, windows, notifications, notes, transcripts, and memory are blurred",
             ),
             _ => None,
         };
@@ -3145,6 +3451,7 @@ impl Board {
                     | Mode::Notifs
                     | Mode::Transcripts
                     | Mode::MarkNote
+                    | Mode::Memory
             );
         if !show_preview && self.preview.widget().get_visible() {
             self.preview.reset(false);
@@ -3218,7 +3525,7 @@ impl Board {
         let key = {
             let o = self.open.borrow();
             format!(
-                "{mode:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{text}",
+                "{mode:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{text}",
                 o.base,
                 o.acts_of.is_some(),
                 o.open_with.is_some(),
@@ -3227,6 +3534,8 @@ impl Board {
                 self.app_letter.borrow(),
                 self.note_folder.borrow(),
                 self.logbook_filter.get(),
+                self.memory_source.get(),
+                self.memory_project.borrow(),
             )
         };
         if *self.rows_key.borrow() != key {
@@ -3382,7 +3691,7 @@ impl Board {
                 s.right_lbl.set_visible(false);
             }
             let msg = if mode == Mode::All && self.entry.text().is_empty() {
-                "Type to search apps, binds, tasks, notes and files. ; notes  ++ capture  ? logbook  : clip  / files"
+                "Type to search apps, binds, tasks, notes and files. ; notes  ++ capture  ? logbook  ?? memory  : clip  / files"
             } else {
                 "Nothing matches"
             };
@@ -3487,20 +3796,44 @@ impl Board {
                 slot.title_lbl.set_attributes(None);
             }
 
-            let shown_sub = concourse_core::text::one_line_cow(&raw_sub, 200);
-            if shown_sub.is_empty() {
-                slot.sub_lbl.set_visible(false);
-                if !slot.last_sub.is_empty() {
-                    slot.sub_lbl.set_text("");
+            let has_mem_markers = !veiled && raw_sub.contains('\x01');
+            if has_mem_markers {
+                let (clean_sub, sub_runs) = strip_marker_runs(&raw_sub, 200);
+                if slot.last_sub != clean_sub {
+                    slot.sub_lbl.set_text(&clean_sub);
                     slot.last_sub.clear();
+                    slot.last_sub.push_str(&clean_sub);
                 }
+                if !sub_runs.is_empty() {
+                    let (mr, mg, mb) = preview::accent_rgba(&self.list);
+                    let attrs = snippet_highlight_attrs(
+                        &sub_runs,
+                        (mr.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                        (mg.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                        (mb.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                    );
+                    slot.sub_lbl.set_attributes(Some(&attrs));
+                } else {
+                    slot.sub_lbl.set_attributes(None);
+                }
+                slot.sub_lbl.set_visible(!clean_sub.is_empty());
             } else {
-                if slot.last_sub != shown_sub.as_ref() {
-                    slot.sub_lbl.set_text(&shown_sub);
-                    slot.last_sub.clear();
-                    slot.last_sub.push_str(&shown_sub);
+                slot.sub_lbl.set_attributes(None);
+                let shown_sub = concourse_core::text::one_line_cow(&raw_sub, 200);
+                if shown_sub.is_empty() {
+                    slot.sub_lbl.set_visible(false);
+                    if !slot.last_sub.is_empty() {
+                        slot.sub_lbl.set_text("");
+                        slot.last_sub.clear();
+                    }
+                } else {
+                    if slot.last_sub != shown_sub.as_ref() {
+                        slot.sub_lbl.set_text(&shown_sub);
+                        slot.last_sub.clear();
+                        slot.last_sub.push_str(&shown_sub);
+                    }
+                    slot.sub_lbl.set_visible(true);
                 }
-                slot.sub_lbl.set_visible(true);
             }
 
             if slot.last_keys != it.keys {
@@ -3767,6 +4100,57 @@ impl Board {
                     .collect();
                 (SubbarKey::Logbook(counts), idx, specs)
             }
+            Mode::Memory => {
+                let d = self.data.borrow();
+                let (n_claude, n_ag, n_t3, n_sessions) = match &d.memory_stats {
+                    Some(st) => {
+                        let mut c = 0usize;
+                        let mut a = 0usize;
+                        let mut t = 0usize;
+                        for (k, v) in &st.by_kind {
+                            match k.as_str() {
+                                "claude" | "claude-work" => c += v,
+                                "antigravity" => a += v,
+                                "t3" => t += v,
+                                _ => {}
+                            }
+                        }
+                        (c, a, t, st.sessions)
+                    }
+                    None => (0, 0, 0, 0),
+                };
+                let n_notes = d.docs.as_ref().map_or(0, |v| v.len());
+                let n_lb = d.logbook.as_ref().map_or(0, |st| {
+                    st.recordings.len() + usize::from(st.meeting.is_some())
+                });
+                drop(d);
+                let n_all = n_sessions + n_notes + n_lb;
+                let counts = [n_all, n_claude, n_ag, n_t3, n_notes, n_lb];
+                let cur = self.memory_source.get();
+                let idx = MemorySource::ALL.iter().position(|&s| s == cur);
+                let specs = MemorySource::ALL
+                    .iter()
+                    .zip(counts)
+                    .map(|(&s, count)| {
+                        let cb: SubbarAction = Box::new(move |d| {
+                            d.memory_source.set(s);
+                            d.selected.set(0);
+                            d.render();
+                        });
+                        (format!("{} ({count})", s.label()), &["pill"][..], cb)
+                    })
+                    .collect();
+                let key_pairs: Vec<(String, usize)> = MemorySource::ALL
+                    .iter()
+                    .zip(counts)
+                    .map(|(s, c)| (s.label().to_string(), c))
+                    .collect();
+                (
+                    SubbarKey::Memory(usize::from(self.window_mode), key_pairs),
+                    idx,
+                    specs,
+                )
+            }
             Mode::Apps if self.entry.text().is_empty() => {
                 let letters = self.data.borrow().app_letters.clone();
                 let cur = self.app_letter.borrow().clone();
@@ -3829,6 +4213,25 @@ impl Board {
                 self.subbar.append(&b);
                 st.buttons.push(b);
             }
+            if mode == Mode::Memory && !self.window_mode {
+                let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                spacer.set_hexpand(true);
+                self.subbar.append(&spacer);
+                let win_btn = gtk::Button::with_label("Open window");
+                win_btn.set_focusable(false);
+                win_btn.set_focus_on_click(false);
+                win_btn.add_css_class("pill");
+                win_btn.add_css_class("pbtn-window");
+                let w = Rc::downgrade(self);
+                win_btn.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        let query = d.cur_query.borrow().clone();
+                        let it = Item::new("mem:open-window", Source::Memory, "Open Memory window");
+                        d.run(&it, Action::OpenMemoryWindow { query });
+                    }
+                });
+                self.subbar.append(&win_btn);
+            }
             st.key = key;
             st.active_idx = None;
         }
@@ -3843,6 +4246,77 @@ impl Board {
             st.active_idx = active_idx;
         }
         self.subbar.set_visible(true);
+    }
+
+    fn render_project_bar(self: &Rc<Self>, mode: Mode, hide: bool) {
+        if hide
+            || mode != Mode::Memory
+            || (self.open.borrow().privacy.hidden && self.cfg.borrow().memory.private)
+        {
+            self.project_bar.set_visible(false);
+            return;
+        }
+        let max_projects = if self.window_mode { 12 } else { 6 };
+        let projects: Vec<(String, usize)> = self
+            .data
+            .borrow()
+            .memory_stats
+            .as_ref()
+            .map(|st| st.projects.iter().take(max_projects).cloned().collect())
+            .unwrap_or_default();
+        if projects.is_empty() {
+            self.project_bar.set_visible(false);
+            return;
+        }
+        let cur = self.memory_project.borrow().clone();
+        let next_key: Vec<(String, usize, Option<String>)> = projects
+            .iter()
+            .map(|(p, c)| (p.clone(), *c, cur.clone()))
+            .collect();
+        if *self.project_bar_key.borrow() != next_key {
+            clear(&self.project_bar);
+            let all_btn = gtk::Button::with_label("All projects");
+            all_btn.set_focusable(false);
+            all_btn.set_focus_on_click(false);
+            all_btn.add_css_class("pill");
+            all_btn.add_css_class("az");
+            if cur.is_none() {
+                all_btn.add_css_class("active");
+            }
+            let w = Rc::downgrade(self);
+            all_btn.connect_clicked(move |_| {
+                if let Some(d) = w.upgrade() {
+                    *d.memory_project.borrow_mut() = None;
+                    d.selected.set(0);
+                    d.render();
+                }
+            });
+            self.project_bar.append(&all_btn);
+
+            for (proj, count) in &projects {
+                let b = gtk::Button::with_label(&format!("{proj} ({count})"));
+                b.set_focusable(false);
+                b.set_focus_on_click(false);
+                b.add_css_class("pill");
+                b.add_css_class("az");
+                if cur.as_deref() == Some(proj.as_str()) {
+                    b.add_css_class("active");
+                }
+                let pc = proj.clone();
+                let w = Rc::downgrade(self);
+                b.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        let same = d.memory_project.borrow().as_deref() == Some(pc.as_str());
+                        *d.memory_project.borrow_mut() = if same { None } else { Some(pc.clone()) };
+                        d.selected.set(0);
+                        d.render();
+                    }
+                });
+                self.project_bar.append(&b);
+            }
+            *self.project_bar_key.borrow_mut() = next_key;
+        }
+        self.project_bar.set_visible(true);
     }
 
     fn update_preview(self: &Rc<Self>) {
@@ -3928,9 +4402,28 @@ impl Board {
             });
         let doc_hit = if mode == Mode::Notes {
             self.shown_doc_hits.borrow().get(sel).cloned()
+        } else if mode == Mode::Memory {
+            item.as_ref().and_then(|it| {
+                let raw = it.id.strip_prefix("doc:")?;
+                let path_part = raw.split(':').next().unwrap_or(raw);
+                let docs = data.docs.as_ref()?;
+                self.shown_doc_hits
+                    .borrow()
+                    .iter()
+                    .find(|h| {
+                        docs.get(h.doc_idx)
+                            .is_some_and(|d| d.path.to_string_lossy() == path_part)
+                    })
+                    .cloned()
+            })
         } else {
             None
         };
+        let memory_hits_guard = self.shown_memory_hits.borrow();
+        let memory_hit = item
+            .as_ref()
+            .filter(|it| it.source == Source::Memory)
+            .and_then(|it| memory_hits_guard.get(&it.id));
         let doc = item
             .as_ref()
             .filter(|it| it.source == Source::Doc)
@@ -3998,6 +4491,7 @@ impl Board {
             notif,
             doc,
             doc_line,
+            memory_hit,
             capture_plan: capture_plan.as_ref(),
             logbook_status: data.logbook.as_ref(),
             recording,
@@ -5167,6 +5661,10 @@ impl Board {
             self.history_saver.send(snap);
         }
         let closes = action.closes();
+        let is_copy_toast = matches!(
+            action,
+            Action::Copy { .. } | Action::CopyMemoryContext { .. } | Action::SendAgent { .. }
+        );
         // Its row goes or changes, so the actions listed for it do too.
         if matches!(
             action,
@@ -5524,6 +6022,57 @@ impl Board {
                     Err(e) => Err(format!("save meeting note: {e}")),
                 }
             }
+            Action::OpenMemoryWindow { query } => {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "concourse-board".into());
+                let mut argv = vec![exe, "--window".into(), "--mode".into(), "memory".into()];
+                if !query.trim().is_empty() {
+                    argv.push("--query".into());
+                    argv.push(query);
+                }
+                concourse_core::proc::detach(&argv, None)
+                    .map_err(|e| format!("open memory window: {e}"))
+            }
+            Action::CopyMemoryContext {
+                session_id,
+                focus_seq,
+                send,
+            } => {
+                match memory::format_context_for_agent(&paths::memory_db(), &session_id, focus_seq)
+                {
+                    Some(text) => {
+                        if send {
+                            paste = act::is_agent_window(&cfg, &self.here.borrow().class);
+                        }
+                        act::copy(text.as_bytes(), None)
+                    }
+                    None => Err("session context unavailable".into()),
+                }
+            }
+            Action::OpenT3Thread { thread_id, cwd } => {
+                let t3_win = self
+                    .here
+                    .borrow()
+                    .windows
+                    .iter()
+                    .find(|c| c.class.eq_ignore_ascii_case("com.t3tools.T3Code"))
+                    .map(|c| c.address.clone());
+                if let Some(addr) = t3_win {
+                    let _ = act::copy(thread_id.as_bytes(), None);
+                    act::focus_window(&addr)
+                } else {
+                    let uri = format!("t3code://thread/{thread_id}");
+                    if concourse_core::proc::detach(&["xdg-open".into(), uri], None).is_ok() {
+                        Ok(())
+                    } else if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+                        act::terminal(&cfg, "", Some(&dir))
+                    } else {
+                        act::copy(thread_id.as_bytes(), None)
+                    }
+                }
+            }
             Action::Again { then, .. } => {
                 self.run(it, *then);
                 return;
@@ -5533,6 +6082,15 @@ impl Board {
             Err(e) => self
                 .notice
                 .flash(&e, NoticeTone::Error, NoticeTone::Error.lasts()),
+            Ok(()) if closes && self.window_mode => {
+                if is_copy_toast {
+                    self.notice.flash(
+                        "Copied to clipboard",
+                        NoticeTone::Info,
+                        NoticeTone::Info.lasts(),
+                    );
+                }
+            }
             Ok(()) if closes => {
                 self.drawer.close(Close::Asked);
                 if paste {
@@ -5658,20 +6216,93 @@ fn part_used_in(part: &Part, mode: Mode) -> bool {
         Part::YardAll { .. } => matches!(mode, Mode::All | Mode::Yard | Mode::Power),
         Part::Cards(_) => matches!(mode, Mode::All | Mode::Add),
         Part::Repos(_) => matches!(mode, Mode::All | Mode::Files),
-        Part::Agenda(_) => matches!(mode, Mode::All | Mode::Transcripts | Mode::MarkNote),
+        Part::Agenda(_) => matches!(
+            mode,
+            Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Memory
+        ),
         Part::Tannoy(_) | Part::Tablet(_) => mode == Mode::All,
         Part::Layover(_) => matches!(mode, Mode::All | Mode::Power),
         Part::Files(_) => matches!(mode, Mode::All | Mode::Files),
         Part::Clips(_, _) => mode == Mode::Clip,
-        Part::Docs(_) => matches!(mode, Mode::All | Mode::Notes | Mode::Capture),
+        Part::Docs(_) => matches!(mode, Mode::All | Mode::Notes | Mode::Capture | Mode::Memory),
+        Part::MemoryStats(_) => mode == Mode::Memory,
         Part::Symbols(_) => mode == Mode::Symbols,
         Part::Notifs(_) => mode == Mode::Notifs,
         Part::Preflight(_) => mode == Mode::Power,
         Part::Logbook(_) => matches!(
             mode,
-            Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Power
+            Mode::All | Mode::Transcripts | Mode::MarkNote | Mode::Memory | Mode::Power
         ),
     }
+}
+
+fn strip_marker_runs(raw: &str, max_chars: usize) -> (String, Vec<(u32, u32)>) {
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
+    let mut runs = Vec::new();
+    let mut run_start: Option<u32> = None;
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut prev_space = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '\x01' => {
+                if run_start.is_none() {
+                    run_start = Some(out.len() as u32);
+                }
+            }
+            '\x02' => {
+                if let Some(s) = run_start.take()
+                    && out.len() as u32 > s
+                {
+                    runs.push((s, out.len() as u32));
+                }
+            }
+            c if c == '\n' || c == '\r' || c == '\t' || c == ' ' => {
+                if !prev_space && count < max_chars {
+                    out.push(' ');
+                    count += 1;
+                    prev_space = true;
+                }
+            }
+            c => {
+                if count >= max_chars {
+                    truncated = true;
+                    break;
+                }
+                out.push(c);
+                count += 1;
+                prev_space = false;
+            }
+        }
+    }
+    if let Some(s) = run_start
+        && out.len() as u32 > s
+    {
+        runs.push((s, out.len() as u32));
+    }
+    if truncated {
+        out.push('…');
+    }
+    (out, runs)
+}
+
+fn snippet_highlight_attrs(runs: &[(u32, u32)], r16: u16, g16: u16, b16: u16) -> pango::AttrList {
+    let attrs = pango::AttrList::new();
+    for &(s, e) in runs {
+        if e > s {
+            let mut w = pango::AttrInt::new_weight(pango::Weight::Bold);
+            w.set_start_index(s);
+            w.set_end_index(e);
+            attrs.insert(w);
+
+            let mut c = pango::AttrColor::new_foreground(r16, g16, b16);
+            c.set_start_index(s);
+            c.set_end_index(e);
+            attrs.insert(c);
+        }
+    }
+    attrs
 }
 
 fn highlight_attrs(

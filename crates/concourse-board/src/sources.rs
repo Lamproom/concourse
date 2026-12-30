@@ -11,6 +11,7 @@ use concourse_core::item::{Item, Leave};
 use concourse_core::lamps::{
     Card, Day, LogbookStatus, Notif, Recording, Snapshot, Tablet, Tannoy, YardSummary, YardTask,
 };
+use concourse_core::memory::{self, MemoryStats};
 use concourse_core::power;
 use concourse_core::protocol::{Request, State};
 use concourse_core::repos::Repo;
@@ -142,6 +143,7 @@ pub enum Part {
     Files(Arc<FileIndex>),
     Clips(u64, ClipCache),
     Docs(Arc<Vec<Doc>>),
+    MemoryStats(MemoryStats),
     Symbols(SymbolBundle),
     Notifs(Result<Vec<Notif>, String>),
     Logbook(Option<Box<LogbookStatus>>),
@@ -455,6 +457,10 @@ pub fn clips_if_changed(
 pub fn docs(cfg: &Config, prev: Option<Arc<Vec<Doc>>>) -> Part {
     let prev_slice = prev.as_deref().map_or(&[][..], Vec::as_slice);
     Part::Docs(Arc::new(docs::scan_incremental(&cfg.notes, prev_slice)))
+}
+
+pub fn memory_stats() -> Part {
+    Part::MemoryStats(memory::stats(&paths::memory_db()))
 }
 
 pub fn notifs(since: &str) -> Part {

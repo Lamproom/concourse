@@ -27,10 +27,44 @@ pub fn main() -> glib::ExitCode {
     };
     let shoot = flag("--shoot").map(std::path::PathBuf::from);
     let open_with = flag("--open-with").map(std::path::PathBuf::from);
+    let window_mode = args.iter().any(|a| a == "--window");
     let mode = flag("--mode")
         .and_then(|m| concourse_core::query::Mode::from_word(&m))
-        .unwrap_or_default();
+        .unwrap_or(if window_mode {
+            concourse_core::query::Mode::Memory
+        } else {
+            concourse_core::query::Mode::default()
+        });
     let query = flag("--query").unwrap_or_default();
+    if window_mode {
+        let app = boot::application("io.github.nathanielinman.ConcourseMemory");
+        let shoot_c = shoot.clone();
+        boot::on_activate_once(&app, move |app| {
+            let (tx, rx) = async_channel::unbounded::<Msg>();
+            let board = Board::new(app, tx.clone(), true, true);
+            if let Some(out) = shoot_c.clone() {
+                board.shoot(out, mode, &query, open_with.clone());
+            } else {
+                board.open_standalone(mode, &query);
+            }
+            boot::on_terminate({
+                let (drawer, app, saver) =
+                    (board.drawer().clone(), app.clone(), board.history_saver());
+                move || {
+                    saver.flush();
+                    drawer.quit(&app);
+                }
+            });
+            let watches = {
+                let tx = tx.clone();
+                boot::watch_files([paths::config_file()], move || {
+                    let _ = tx.send_blocking(Msg::ConfigChanged);
+                })
+            };
+            boot::run_loop(rx, watches, move |msg| board.handle(msg));
+        });
+        return app.run_with_args::<&str>(&[]);
+    }
     if let Err(e) = std::fs::create_dir_all(paths::runtime_dir()) {
         eprintln!("concourse-board: {}: {e}", paths::runtime_dir().display());
         return glib::ExitCode::FAILURE;
@@ -67,7 +101,7 @@ pub fn main() -> glib::ExitCode {
             eprintln!("concourse-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        let board = Board::new(app, tx.clone(), shoot.is_some());
+        let board = Board::new(app, tx.clone(), shoot.is_some(), false);
         let drawers = boot::join_drawers_when("concourse", board.drawer().open_flag(), &tx, || {
             Msg::OtherDrawerOpened
         });

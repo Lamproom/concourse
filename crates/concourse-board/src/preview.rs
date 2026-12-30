@@ -10,6 +10,7 @@ use concourse_core::lamps::{
     self, Card, LogbookStatus, MeetingMark, Notif, Recording, YardSummary, YardTask,
 };
 use concourse_core::markdown::{self, Block, Span};
+use concourse_core::memory::{self, ContextMessage, MemoryHit};
 use concourse_core::paths;
 use concourse_core::query::Mode;
 use concourse_core::repos::Repo;
@@ -72,6 +73,7 @@ pub struct PreviewCtx<'a> {
     pub notif: Option<&'a Notif>,
     pub doc: Option<&'a Doc>,
     pub doc_line: Option<usize>,
+    pub memory_hit: Option<&'a MemoryHit>,
     pub capture_plan: Option<&'a CapturePlan>,
     pub logbook_status: Option<&'a LogbookStatus>,
     pub recording: Option<&'a Recording>,
@@ -355,14 +357,27 @@ pub struct LogbookIoData {
 }
 
 pub enum PreviewIoData {
-    File { path: PathBuf, data: FileIoData },
+    File {
+        path: PathBuf,
+        data: FileIoData,
+    },
     Logbook(LogbookIoData),
+    Memory {
+        session_id: String,
+        focus_seq: i64,
+        turns: Vec<ContextMessage>,
+    },
 }
 
 enum PreviewIoReq {
     File {
         epoch: u64,
         path: PathBuf,
+    },
+    Memory {
+        epoch: u64,
+        session_id: String,
+        focus_seq: i64,
     },
     Logbook {
         epoch: u64,
@@ -421,6 +436,22 @@ impl PreviewLoader {
                     PreviewIoReq::File { epoch, path } => {
                         let data = load_file_io(&path);
                         (epoch, PreviewIoData::File { path, data })
+                    }
+                    PreviewIoReq::Memory {
+                        epoch,
+                        session_id,
+                        focus_seq,
+                    } => {
+                        let turns =
+                            memory::session_context(&paths::memory_db(), &session_id, focus_seq, 6);
+                        (
+                            epoch,
+                            PreviewIoData::Memory {
+                                session_id,
+                                focus_seq,
+                                turns,
+                            },
+                        )
                     }
                     PreviewIoReq::Logbook {
                         epoch,
@@ -593,6 +624,7 @@ pub struct Preview {
     io_rev: Cell<u64>,
     file_cache: RefCell<HashMap<PathBuf, FileIoData>>,
     logbook_cache: RefCell<HashMap<String, LogbookIoData>>,
+    memory_cache: RefCell<HashMap<(String, i64), Vec<ContextMessage>>>,
     revealed_hash: Rc<RefCell<Option<String>>>,
     logbook_tab: Rc<Cell<LogbookTab>>,
     doc_focus: Rc<RefCell<Option<(String, usize)>>>,
@@ -669,6 +701,7 @@ impl Preview {
             io_rev: Cell::new(0),
             file_cache: RefCell::new(HashMap::new()),
             logbook_cache: RefCell::new(HashMap::new()),
+            memory_cache: RefCell::new(HashMap::new()),
             revealed_hash: Rc::new(RefCell::new(None)),
             logbook_tab: Rc::new(Cell::new(LogbookTab::Brief)),
             doc_focus: Rc::new(RefCell::new(None)),
@@ -732,6 +765,20 @@ impl Preview {
                         cache.clear();
                     }
                     cache.insert(path.clone(), data.clone());
+                    hit
+                }
+                PreviewIoData::Memory {
+                    session_id,
+                    focus_seq,
+                    turns,
+                } => {
+                    let expected = format!("mem:{session_id}:{focus_seq}");
+                    let hit = *id == expected;
+                    let mut cache = self.memory_cache.borrow_mut();
+                    if cache.len() >= PREVIEW_IO_CACHE_CAP {
+                        cache.clear();
+                    }
+                    cache.insert((session_id.clone(), *focus_seq), turns.clone());
                     hit
                 }
                 PreviewIoData::Logbook(data) => {
@@ -800,6 +847,7 @@ impl Preview {
             self.io_epoch.set(self.io_epoch.get().wrapping_add(1));
             self.file_cache.borrow_mut().clear();
             self.logbook_cache.borrow_mut().clear();
+            self.memory_cache.borrow_mut().clear();
             self.thumbs.borrow_mut().clear();
             self.pending.borrow_mut().clear();
         }
@@ -879,7 +927,7 @@ impl Preview {
         let revealed = ctx
             .clip_entry
             .is_some_and(|e| self.revealed_hash.borrow().as_deref() == Some(e.hash.as_str()));
-        let key_query = if matches!(it.source, Source::Doc | Source::Transcript) {
+        let key_query = if matches!(it.source, Source::Doc | Source::Transcript | Source::Memory) {
             ctx.query.to_string()
         } else {
             String::new()
@@ -941,6 +989,18 @@ impl Preview {
             Source::Doc => ctx
                 .doc
                 .map(|d| format!("{}:{}:{}", d.mtime.to_bits(), d.bytes, d.words))
+                .unwrap_or_default(),
+            Source::Memory => ctx
+                .memory_hit
+                .map(|h| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        h.session_id,
+                        h.seq,
+                        h.ts.to_bits(),
+                        h.msg_count
+                    )
+                })
                 .unwrap_or_default(),
             Source::Card => ctx
                 .card
@@ -1035,7 +1095,10 @@ impl Preview {
         } else {
             extra
         };
-        let io_rev = if matches!(it.source, Source::File | Source::Transcript) {
+        let io_rev = if matches!(
+            it.source,
+            Source::File | Source::Transcript | Source::Memory
+        ) {
             self.io_rev.get()
         } else {
             0
@@ -1152,6 +1215,13 @@ impl Preview {
                 Source::Window => self.render_window(it, ctx.workspace),
                 Source::Notif => self.render_notif(it, ctx.notif, ctx.now),
                 Source::Transcript => self.render_logbook(it, &ctx, on_redraw),
+                Source::Memory => {
+                    if let Some(h) = ctx.memory_hit {
+                        self.render_memory(h, ctx.query, ctx.now);
+                    } else {
+                        self.render_fallback(it);
+                    }
+                }
                 _ => self.render_fallback(it),
             }
         }
@@ -1659,6 +1729,158 @@ impl Preview {
         }
     }
 
+    fn render_memory(&self, h: &MemoryHit, query: &str, now: f64) {
+        let tone = match h.kind.as_str() {
+            "claude" => Tone::Frost,
+            "claude-work" => Tone::Caution,
+            "antigravity" => Tone::Violet,
+            "t3" => Tone::Go,
+            _ => Tone::Dim,
+        };
+        let badge = format!(
+            "{} · {}",
+            memory::source_badge(&h.kind).to_uppercase(),
+            if h.project.is_empty() {
+                "SESSION"
+            } else {
+                h.project.as_str()
+            }
+        );
+        let when_short = if h.ts > 0.0 {
+            time::short_ago(h.ts, now)
+        } else {
+            String::new()
+        };
+        self.root.append(&head_row(&badge, Some(tone), &when_short));
+
+        let title = label(&h.title, &["ptitle"]);
+        title.set_wrap(true);
+        title.set_max_width_chars(30);
+        title.set_ellipsize(pango::EllipsizeMode::End);
+        title.set_lines(2);
+        self.root.append(&title);
+
+        let cached = self
+            .memory_cache
+            .borrow()
+            .get(&(h.session_id.clone(), h.seq))
+            .cloned();
+        let turns = match cached {
+            Some(t) => t,
+            None => {
+                self.io_loader.request(PreviewIoReq::Memory {
+                    epoch: self.io_epoch.get(),
+                    session_id: h.session_id.clone(),
+                    focus_seq: h.seq,
+                });
+                vec![]
+            }
+        };
+
+        let sw = gtk::ScrolledWindow::new();
+        sw.set_hscrollbar_policy(gtk::PolicyType::Never);
+        sw.set_min_content_height(140);
+        sw.set_vexpand(true);
+        sw.add_css_class("pwell");
+        let box_turns = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        let accent = accent_hex(&self.root);
+        let words = markdown::query_words(query);
+        if turns.is_empty() {
+            let snip = memory::strip_markers(&h.snippet);
+            let l = label(
+                if snip.is_empty() {
+                    "Loading session context..."
+                } else {
+                    &snip
+                },
+                &["ptext"],
+            );
+            l.set_wrap(true);
+            l.set_max_width_chars(34);
+            l.set_selectable(true);
+            box_turns.append(&l);
+        } else {
+            for t in &turns {
+                let card = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                card.add_css_class("mem-turn");
+                if t.is_match {
+                    card.add_css_class("md-hit");
+                }
+                let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let role_cls = if t.role == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                hdr.append(&label(&t.role.to_uppercase(), &["mem-role", role_cls]));
+                if t.ts > 0.0 {
+                    let ts_lbl = label(
+                        &format!("{} {}", time::date(t.ts), time::clock(t.ts)),
+                        &["mem-ts", "num"],
+                    );
+                    hdr.append(&ts_lbl);
+                }
+                if t.line_no > 0 {
+                    hdr.append(&label(&format!("L{}", t.line_no), &["mem-ts", "num"]));
+                }
+                card.append(&hdr);
+
+                let text_body = match t.content.char_indices().nth(1600) {
+                    Some((idx, _)) => format!("{}...", &t.content[..idx]),
+                    None => t.content.clone(),
+                };
+                let markup = highlight_words_markup(&text_body, &words, &accent);
+                let body = label("", &["ptext"]);
+                body.set_markup(&markup);
+                body.set_wrap(true);
+                body.set_max_width_chars(34);
+                body.set_wrap_mode(pango::WrapMode::WordChar);
+                body.set_xalign(0.0);
+                body.set_selectable(true);
+                card.append(&body);
+                box_turns.append(&card);
+            }
+        }
+        sw.set_child(Some(&box_turns));
+        self.root.append(&sw);
+
+        let mut meta = vec![
+            ("Source", memory::source_badge(&h.kind).to_string()),
+            ("Project", h.project.clone()),
+            ("Turns", h.msg_count.to_string()),
+        ];
+        if h.ts > 0.0 {
+            meta.push((
+                "Date",
+                format!("{} {}", time::date(h.ts), time::clock(h.ts)),
+            ));
+        }
+        if !h.branch.is_empty() {
+            meta.push(("Branch", h.branch.clone()));
+        }
+        if h.kind == "t3" {
+            meta.push(("Thread", h.path.clone()));
+        } else {
+            let p_str = paths::tilde(Path::new(&h.path));
+            meta.push(("File", p_str));
+        }
+        if !h.cwd.is_empty() {
+            meta.push(("CWD", paths::tilde(Path::new(&h.cwd))));
+        }
+        self.root.append(&meta_grid(&meta));
+    }
+
+    pub fn set_window_mode(&self, enabled: bool) {
+        self.root.set_hexpand(false);
+        if enabled {
+            self.root.set_size_request(480, -1);
+            self.root.add_css_class("window-preview");
+        } else {
+            self.root.set_size_request(420, -1);
+            self.root.remove_css_class("window-preview");
+        }
+    }
+
     fn render_doc(
         &self,
         d: &Doc,
@@ -1717,12 +1939,12 @@ impl Preview {
         sw.add_css_class("pwell");
         let body_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let accent_hex = accent_hex(&self.root);
-        let caution_hex = "#ebcb8b";
+        let caution_hex = ink_hex(bar_anchor::look::Ink::of(&self.root).caution);
         if blocks.is_empty() {
             body_box.append(&label("(empty note)", &["pk"]));
         } else {
             for b in &blocks {
-                body_box.append(&render_md_block(b, &words, &accent_hex, caution_hex));
+                body_box.append(&render_md_block(b, &words, &accent_hex, &caution_hex));
             }
         }
         if !d.tags.is_empty() {
@@ -2365,6 +2587,7 @@ fn meta_grid(pairs: &[(&str, String)]) -> gtk::Grid {
         let kl = label(k, &["pk"]);
         let vl = label(v, &["pv"]);
         vl.set_hexpand(true);
+        vl.set_max_width_chars(34);
         vl.set_ellipsize(pango::EllipsizeMode::Middle);
         g.attach(&kl, 0, r as i32, 1, 1);
         g.attach(&vl, 1, r as i32, 1, 1);
@@ -2552,14 +2775,39 @@ pub(crate) fn accent_rgba(w: &impl IsA<gtk::Widget>) -> (f64, f64, f64) {
     bar_anchor::look::Ink::of(w).accent
 }
 
-fn accent_hex(w: &impl IsA<gtk::Widget>) -> String {
-    let (ar, ag, ab) = accent_rgba(w);
+fn ink_hex(rgb: (f64, f64, f64)) -> String {
     format!(
         "#{:02x}{:02x}{:02x}",
-        (ar * 255.0).round() as u8,
-        (ag * 255.0).round() as u8,
-        (ab * 255.0).round() as u8
+        (rgb.0 * 255.0).round() as u8,
+        (rgb.1 * 255.0).round() as u8,
+        (rgb.2 * 255.0).round() as u8
     )
+}
+
+fn accent_hex(w: &impl IsA<gtk::Widget>) -> String {
+    ink_hex(accent_rgba(w))
+}
+
+fn highlight_words_markup(text: &str, words: &[String], accent_hex: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for sp in markdown::inline_spans_with_words(text, words) {
+        match sp {
+            Span::Plain(s) => out.push_str(&glib::markup_escape_text(&s)),
+            Span::Bold(s) => {
+                out.push_str(&format!("<b>{}</b>", glib::markup_escape_text(&s)));
+            }
+            Span::Code(s) => {
+                out.push_str(&format!("<tt>{}</tt>", glib::markup_escape_text(&s)));
+            }
+            Span::Highlight(s) => {
+                out.push_str(&format!(
+                    "<b><span background=\"{accent_hex}40\">{}</span></b>",
+                    glib::markup_escape_text(&s)
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn render_md_block(b: &Block, words: &[String], accent_hex: &str, code_hex: &str) -> gtk::Widget {
