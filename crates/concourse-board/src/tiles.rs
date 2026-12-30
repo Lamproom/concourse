@@ -578,6 +578,8 @@ fn places(places: &[Place], note: &gtk::Label) -> (gtk::Box, Vec<PlaceSlot>) {
         let lamp = label("●", &["lamp", p.tone.class()]);
         let name = label(&p.name, &["pname"]);
         let says = label(&p.says, &["psays"]);
+        // Many machines shorten these: the line must not widen the tiles.
+        says.set_ellipsize(gtk::pango::EllipsizeMode::End);
         one.append(&lamp);
         one.append(&name);
         one.append(&says);
