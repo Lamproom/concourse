@@ -5046,8 +5046,7 @@ impl Board {
         self.selected.set(i);
         self.mark_selected();
         // It is about the row under the pointer, even if a search is on its
-        // way, and an Enter still waiting for that search is dropped.
-        self.waiting_key.set(None);
+        // way.
         self.act_on_selected(key, presses > 1);
     }
 
@@ -5063,6 +5062,8 @@ impl Board {
     }
 
     fn act_on_selected(self: &Rc<Self>, key: Key, repeat: bool) {
+        // An Enter still waiting for its search is not pressed on top of it.
+        self.waiting_key.set(None);
         if self.open.borrow().busy {
             return;
         }
