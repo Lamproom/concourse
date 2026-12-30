@@ -243,7 +243,11 @@ fn json<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> Option<T> 
 
 /// [`json`] for a tool whose exit code says how things stand and not whether
 /// it answered: its stdout counts either way.
-fn json_any_exit<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> Option<T> {
+fn json_any_exit<T: serde::de::DeserializeOwned>(
+    name: &str,
+    args: &[&str],
+    limit: Duration,
+) -> Option<T> {
     let prog = paths::program(name);
     if !prog.exists() {
         return None;
@@ -251,7 +255,7 @@ fn json_any_exit<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> O
     let p = prog.display().to_string();
     let mut argv = vec![p.as_str()];
     argv.extend_from_slice(args);
-    let why = match proc::output_any(&argv, LIMIT) {
+    let why = match proc::output_any(&argv, limit) {
         Ok((status, out, err)) => match serde_json::from_str(&out) {
             Ok(v) => return Some(v),
             Err(_) if !status.success() && !err.trim().is_empty() => err.trim().to_string(),
@@ -352,12 +356,13 @@ pub fn binds() -> Part {
 }
 
 /// What `lamproom-session` says leaving would cut off, or nothing when it is
-/// not installed or does not answer.
+/// not installed or does not answer. It asks four tools, 2 s each at most.
 pub fn preflight(how: Leave) -> Option<power::Preflight> {
     // It exits with a failure when something blocks.
     json_any_exit(
         "lamproom-session",
         &["preflight", "--action", how.name(), "--json"],
+        Duration::from_secs(10),
     )
 }
 
@@ -373,7 +378,7 @@ pub fn yard() -> Part {
             })
         });
         // It exits 1 while something is red.
-        let sum_h = s.spawn(|| json_any_exit::<YardSummary>("yard", &["summary"]));
+        let sum_h = s.spawn(|| json_any_exit::<YardSummary>("yard", &["summary"], LIMIT));
         let tasks = ls_h.join().ok().flatten();
         let summary = sum_h.join().ok().flatten();
         Part::YardAll { tasks, summary }

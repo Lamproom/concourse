@@ -86,6 +86,18 @@ impl Preflight {
     }
 }
 
+/// What to ask, once, when the preflight did not answer: silence does not mean
+/// that nothing would be cut off.
+pub fn unanswered(how: Leave, shown: &[String]) -> Option<Action> {
+    const ASKED: &str = "preflight";
+    if shown.iter().any(|s| s == ASKED) {
+        return None;
+    }
+    let says = "The check for what this would cut off did not answer";
+    let shown = [shown, &[ASKED.to_owned()]].concat();
+    Some(again(how, &[says.to_owned()], shown))
+}
+
 /// "a is running", "a and 2 more are running", or nothing.
 pub fn busy(running: &[String]) -> Option<String> {
     match running {
@@ -289,6 +301,20 @@ mod tests {
         }
         let lock = rows.iter().find(|r| r.id == "power:lock").unwrap();
         assert!(matches!(lock.acts[0].action, Action::Spawn { .. }));
+    }
+
+    /// A check that hangs asks once more, and does not block for good.
+    #[test]
+    fn a_silent_preflight_asks_once() {
+        let Some(Action::Again { then, .. }) = unanswered(Leave::Reboot, &["logbook".into()])
+        else {
+            panic!("a silent check let it through")
+        };
+        let Action::Leave { how, shown } = *then else {
+            panic!("asks about something else")
+        };
+        assert_eq!((how, shown.len()), (Leave::Reboot, 2));
+        assert_eq!(unanswered(how, &shown), None);
     }
 
     #[test]

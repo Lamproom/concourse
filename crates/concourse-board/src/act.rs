@@ -5,6 +5,7 @@ use concourse_core::config::{Config, PasteBackend};
 use concourse_core::hypr::Client;
 use concourse_core::item::{Action, Leave};
 use concourse_core::paths;
+use concourse_core::power;
 use concourse_core::proc;
 use concourse_core::protocol::{self, Request, State};
 use std::io::{BufRead, BufReader, Write};
@@ -340,9 +341,14 @@ pub fn leave(how: Leave, shown: &[String]) -> Result<Option<Action>, String> {
     let installed = paths::have_program("lamproom-session");
     let session = paths::program("lamproom-session").display().to_string();
     let mut force = false;
-    if installed && let Some(now) = crate::sources::preflight(how) {
-        if let Some(ask) = now.unseen(how, shown) {
-            return Ok(Some(ask));
+    if installed {
+        let now = crate::sources::preflight(how);
+        let ask = match &now {
+            Some(p) => p.unseen(how, shown),
+            None => power::unanswered(how, shown),
+        };
+        if ask.is_some() {
+            return Ok(ask);
         }
         force = now.needs_force();
     }

@@ -1412,14 +1412,6 @@ impl Board {
                         d.rebuild_repo_rows(&cfg);
                         ch = true;
                     }
-                    // Jobs of a Switchyard that went quiet would stand in for
-                    // the ones it runs now.
-                    let running = summary.as_ref().map(YardSummary::running);
-                    let running = running.unwrap_or_default();
-                    if d.running != running {
-                        d.running = running;
-                        ch = true;
-                    }
                     if let Some(s) = summary
                         && d.summary.as_ref() != Some(&s)
                     {
