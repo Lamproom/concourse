@@ -142,7 +142,10 @@ impl<'a> P<'a> {
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek() {
             self.i += 1;
             let r = self.term()?;
-            v = if c == '+' { v + r } else { v - r };
+            let sum = if c == '+' { v + r } else { v - r };
+            // What is left of 0.1 + 0.2 - 0.3 is rounding, not a result.
+            let noise = sum.fract() != 0.0 && sum.abs() < 1e-15 * v.abs().max(r.abs());
+            v = if noise { 0.0 } else { sum };
         }
         Some(v)
     }
@@ -232,12 +235,14 @@ impl<'a> P<'a> {
                     *dst = src.to_ascii_lowercase();
                 }
                 let name = &lower[..n.len()];
+                // sin(pi) is 0: its pi is only as near as an `f64` gets.
+                let turn = |v: f64| if v.abs() < 1e-15 * a.abs() { 0.0 } else { v };
                 Some(match (name, b) {
                     (b"sqrt", None) => a.sqrt(),
                     (b"abs", None) => a.abs(),
-                    (b"sin", None) => a.sin(),
-                    (b"cos", None) => a.cos(),
-                    (b"tan", None) => a.tan(),
+                    (b"sin", None) => turn(a.sin()),
+                    (b"cos", None) => turn(a.cos()),
+                    (b"tan", None) => turn(a.tan()),
                     (b"ln", None) => a.ln(),
                     (b"log", None) => a.log10(),
                     (b"log2", None) => a.log2(),
@@ -286,16 +291,32 @@ pub fn eval_if_math(s: &str) -> Option<f64> {
     }
 }
 
-/// `2026-12-30`, `30/12/2026`, `555-1234`: digits people look up, not sums.
+/// `2026-12-30`, `30/12/2026`, `800-555-1234`: digits people look up, not
+/// sums.
 fn date_or_phone(s: &str) -> bool {
-    let groups = |sep: char| -> Option<Vec<usize>> {
+    let groups = |sep: char| -> Option<Vec<(usize, u32)>> {
         s.split(sep)
-            .map(|g| (!g.is_empty() && g.bytes().all(|b| b.is_ascii_digit())).then_some(g.len()))
+            .map(|g| {
+                let digits = g.bytes().all(|b| b.is_ascii_digit());
+                Some((g.len(), g.parse().ok().filter(|_| digits)?))
+            })
             .collect()
     };
-    let date = |g: &[usize]| matches!(g, [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4]);
-    groups('-').is_some_and(|g| date(&g) || g.ends_with(&[3, 4]))
-        || groups('/').is_some_and(|g| date(&g))
+    let date = |g: &[(usize, u32)]| {
+        matches!(
+            g,
+            [(4, 1900..=2100), (_, 1..=12), (_, 1..=31)]
+                | [(_, 1..=12), (_, 1..=31), (4, 1900..=2100)]
+                | [(_, 1..=31), (_, 1..=12), (4, 1900..=2100)]
+        )
+    };
+    let phone = |g: &[(usize, u32)]| {
+        matches!(
+            g,
+            [(3, _), (3, _), (4, _)] | [(1, _), (3, _), (3, _), (4, _)]
+        )
+    };
+    groups('-').is_some_and(|g| date(&g) || phone(&g)) || groups('/').is_some_and(|g| date(&g))
 }
 
 /// Whether text typed into the mixed box is math rather than a name: it
@@ -311,9 +332,12 @@ pub fn format(v: f64) -> String {
         return format!("{}", v as i128);
     }
     // An `f64` holds 15 digits for certain. A result past the point needs no
-    // more than ten of them there.
+    // more than ten of them there, and a longer one keeps all it has.
     let whole = size.log10().floor().max(-1.0) as i32 + 1;
-    let digits = (whole + 10).clamp(10, 15) as usize;
+    let digits = match whole {
+        16.. => 17,
+        _ => (whole + 10).clamp(10, 15) as usize,
+    };
     let Ok(short) = format!("{v:.*e}", digits - 1).parse::<f64>() else {
         return v.to_string();
     };
@@ -358,7 +382,11 @@ mod tests {
         assert_eq!(e("1234567.89*1"), "1234567.89");
         assert_eq!(e("1/3"), "0.3333333333");
         assert_eq!(e("1/2^40"), "9.094947018e-13");
-        assert_eq!(e("sin(pi)-sin(pi)"), "0");
+        assert_eq!(e("0.1+0.2-0.3"), "0");
+        assert_eq!(e("1-0.9-0.1"), "0");
+        assert_eq!(e("sin(pi) + cos(pi/2)"), "0");
+        assert_eq!(e("1e15+1-1e15"), "1");
+        assert_eq!(e("1e16/3"), "3333333333333333.5");
     }
 
     #[test]
@@ -371,7 +399,10 @@ mod tests {
         assert!(looks_like_math("385*2"));
         assert!(!looks_like_math("plos-origins"));
         assert!(!looks_like_math("2026-12-30"));
-        assert!(!looks_like_math("555-1234"));
+        assert!(!looks_like_math("800-555-1234"));
+        for sum in ["1000/10/5", "1200/12/4", "2000-50-25", "500-1200"] {
+            assert!(looks_like_math(sum), "{sum}");
+        }
         assert!(!looks_like_math("50%-20"));
         assert!(looks_like_math("100-37"));
         assert!(looks_like_math("10/4/2"));
