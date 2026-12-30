@@ -1875,22 +1875,35 @@ pub fn verbs(v: &Verbs, ctx: &Ctx) -> Vec<Item> {
     out
 }
 
+/// The row for a sum or a conversion.
 pub fn calc(text: &str) -> Option<Item> {
-    let v = crate::calc::eval(text)?;
-    Some(calc_value(text, v))
+    conversion(text).or_else(|| Some(sum(text, crate::calc::eval(text)?)))
 }
 
-/// Builds a calculator row from an already-evaluated `value`.
-pub fn calc_value(text: &str, value: f64) -> Item {
-    let r = crate::calc::format(value);
-    Item::new("calc", Source::Calc, format!("= {r}"))
+/// The same in the mixed box, where most text is a search.
+pub fn calc_mixed(text: &str) -> Option<Item> {
+    conversion(text).or_else(|| Some(sum(text, crate::calc::eval_if_math(text)?)))
+}
+
+fn conversion(text: &str) -> Option<Item> {
+    let c = crate::calc::convert(text)?;
+    Some(calc_value(text, c.value, &c.note))
+}
+
+fn sum(text: &str, value: f64) -> Item {
+    calc_value(text, crate::calc::format(value), "")
+}
+
+/// Shows `value` with `note` after it, and copies only `value`.
+fn calc_value(text: &str, value: String, note: &str) -> Item {
+    Item::new("calc", Source::Calc, format!("= {value}{note}"))
         .sub(format!("{} · Enter copies", text.trim()))
         .text_icon("=", Tone::Go)
         .act(
             "copy",
             Key::Enter,
             Action::Copy {
-                text: r.clone(),
+                text: value.clone(),
                 paste: false,
             },
         )
@@ -1898,7 +1911,7 @@ pub fn calc_value(text: &str, value: f64) -> Item {
             "paste",
             Key::CtrlEnter,
             Action::Copy {
-                text: r,
+                text: value,
                 paste: true,
             },
         )
@@ -2102,6 +2115,13 @@ mod tests {
     fn calc_and_web() {
         assert_eq!(calc("2^10").unwrap().title, "= 1024");
         assert!(calc("kitty").is_none());
+        // The unit is shown, and stays out of what Enter copies.
+        let c = calc_mixed("5 mi to km").unwrap();
+        assert_eq!(c.title, "= 8.04672 km");
+        match &c.acts[0].action {
+            Action::Copy { text, .. } => assert_eq!(text, "8.04672"),
+            a => panic!("{a:?}"),
+        }
         let w = web("rust & gtk", &Config::default());
         match &w.acts[0].action {
             Action::Spawn { argv, .. } => {

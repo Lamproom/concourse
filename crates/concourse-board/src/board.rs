@@ -33,7 +33,7 @@ use concourse_core::share::{CheckAction, OpenPrivacy, Verdict};
 use concourse_core::symbols::{Symbol, SymbolGroup};
 use concourse_core::tiles::{self, Dir};
 use concourse_core::yard::{self, Place};
-use concourse_core::{calc, desktop, files, matcher, paths, power, time};
+use concourse_core::{desktop, files, matcher, paths, power, time};
 use gtk::prelude::*;
 use gtk::{gdk, glib, pango};
 use std::borrow::Cow;
@@ -2420,10 +2420,7 @@ impl Board {
                         }
                         out
                     } else {
-                        let mut out = vec![];
-                        if let Some(v) = calc::eval_if_math(&q.text) {
-                            out.push(rows::calc_value(&q.text, v));
-                        }
+                        let mut out: Vec<Item> = rows::calc_mixed(&q.text).into_iter().collect();
                         let s = self.seen(now);
                         let cands: Vec<(usize, matcher::Candidate<'_>)> = all_refs
                             .iter()
@@ -2726,7 +2723,10 @@ impl Board {
             }
             Mode::Calc => match rows::calc(&q.text) {
                 Some(c) => vec![c],
-                None => vec![say("Type a sum", "2^10, 15% of 80, sqrt(2), 0xff + 1")],
+                None => vec![say(
+                    "Type a sum or a conversion",
+                    "15% of 80, 72F to C, 255 to hex, 2pm PST to CET",
+                )],
             },
             Mode::Run => rows::run_line(&q.text),
             Mode::Symbols | Mode::Transcripts => vec![],

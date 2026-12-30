@@ -90,9 +90,26 @@ A prefix narrows it to one source:
 | `?` | logbook | browse meetings, Timetable titles, marks, briefs and transcript hits |
 | `?+` | mark note | drop a timestamped mark with a short aside into a live Logbook meeting |
 | `+` | new task | `+fix the lamp project:tannoy +bug`; the project comes from the focused terminal's repo |
-| `=` | math | `2^10 + 15% of 80` |
+| `=` | math | `2^10 + 15% of 80`, `72F to C`, `255 to hex` |
 | `>` | shell | Enter runs it quietly, Ctrl+Enter in the terminal |
 | `#` | Switchyard | only its tasks, as rows |
+
+Sums and conversions work without the `=` too. A conversion is an amount, `to`
+or `in`, and what you want; Enter copies the result without its unit.
+
+| Converts | Between | |
+|---|---|---|
+| temperature | C, F, K | `72F to C` |
+| storage | B, KB to PB, KiB to PiB | `3.4 GiB to MB` |
+| length | mm, cm, m, km, in, ft, yd, mi | `68 in to cm` |
+| mass | mg, g, kg, oz, lb | `2.5 kg to lb` |
+| whole numbers | hex, bin, oct, dec | `255 to hex`, `0xff to dec` |
+| frame time | ms, fps, hz | `16.67ms to fps` |
+| clock time | zones, `UTC+2`, `local` | `2pm PST to CET`, `now in UTC` |
+
+A zone's abbreviation is a fixed offset: PST is UTC-8 in July too, when Seattle
+is on PDT. `ET`, `CT`, `MT` and `PT` follow US daylight time, and a time without
+a zone is yours. `CST`, `IST` and `BST` are the US, Indian and British ones.
 
 A Switchyard task with ` @fri 17:30` after its name runs then. A task that
 asks before it runs or stops asks here too: a second Enter, or Switchyard's own

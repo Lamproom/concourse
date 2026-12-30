@@ -101,7 +101,7 @@ impl Mode {
             Mode::Transcripts => "Browse meetings, titles, marks, or words · ?+ adds a mark note",
             Mode::MarkNote => "Short aside to attach to a live Logbook mark",
             Mode::Add => "A new Waybill task: title, project:name, +tag",
-            Mode::Calc => "An expression",
+            Mode::Calc => "A sum, or a conversion: 5 mi to km",
             Mode::Run => "A shell line",
             Mode::Dmenu => "",
         }
