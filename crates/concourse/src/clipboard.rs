@@ -1391,9 +1391,12 @@ mod linux {
                             let _ = reply.send(res);
                             return Err("clipboard selection update failed".into());
                         }
-                        save_owned_clip(persisted_mime.as_deref(), &persisted);
-                        record_clip_bytes(d, &persisted, "", time::now());
                         let _ = reply.send(Ok(()));
+                        save_owned_clip(persisted_mime.as_deref(), &persisted);
+                        // Stored on a thread of its own: this one hands the
+                        // copy to the window it is pasted in.
+                        let (d, at) = (d.clone(), time::now());
+                        std::thread::spawn(move || record_clip_bytes(&d, &persisted, "", at));
                     }
                     Ok(ClipCmd::ReceiveAfterHint {
                         offer_gen,
