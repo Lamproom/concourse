@@ -350,7 +350,7 @@ pub fn leave(how: Leave, shown: &[String]) -> Result<Option<Action>, String> {
         if ask.is_some() {
             return Ok(ask);
         }
-        force = now.needs_force();
+        force = now.is_some_and(|p| p.needs_force());
     }
     let managed = std::env::var_os("LAMPROOM_SESSION_ID").is_some_and(|v| !v.is_empty());
     let argv: Vec<&str> = if installed && managed {

@@ -668,7 +668,7 @@ impl Board {
         let wb_act = weak_board.clone();
         let symbol_inspector = RefCell::new(SymbolInspector::new(move |k: Key| {
             if let Some(d) = wb_act.borrow().as_ref().and_then(|w| w.upgrade()) {
-                d.activate(k, false);
+                d.act_on_selected(k, false);
             }
         }));
         preview
@@ -1415,6 +1415,7 @@ impl Board {
                     if let Some(s) = summary
                         && d.summary.as_ref() != Some(&s)
                     {
+                        d.running = s.running();
                         d.summary = Some(s);
                         ch = true;
                     }
@@ -3086,6 +3087,7 @@ impl Board {
         };
         self.count_label.set_text(&count_text);
         if !in_open_with
+            && !in_acts
             && base != Mode::Dmenu
             && self.entry.placeholder_text().as_deref() != Some(mode.placeholder())
         {
@@ -3855,7 +3857,7 @@ impl Board {
         let w = Rc::downgrade(self);
         let on_act = move |k: Key| {
             if let Some(d) = w.upgrade() {
-                d.activate(k, false);
+                d.act_on_selected(k, false);
             }
         };
         if mode == Mode::Symbols {
@@ -4678,8 +4680,11 @@ impl Board {
         let chord = gdk::ModifierType::CONTROL_MASK
             | gdk::ModifierType::ALT_MASK
             | gdk::ModifierType::SUPER_MASK;
-        let writes =
-            key == gdk::Key::BackSpace || key.to_unicode().is_some_and(|c| !c.is_control());
+        // A dead key or Compose starts a letter.
+        let starts = |n: &str| n.starts_with("dead_") || n == "Multi_key";
+        let writes = key == gdk::Key::BackSpace
+            || key.to_unicode().is_some_and(|c| !c.is_control())
+            || key.name().is_some_and(|n| starts(&n));
         writes
             && !mods.intersects(chord)
             && self.view() == View::List
@@ -4938,7 +4943,7 @@ impl Board {
         self.selected.set(row);
         self.render();
         let at = row_now(&self.shown.borrow(), &it);
-        if let Some(i) = at.filter(|i| *i != self.selected.get()) {
+        if let Some(i) = at {
             self.select(i);
         }
     }
@@ -5040,21 +5045,27 @@ impl Board {
         }
         self.selected.set(i);
         self.mark_selected();
-        self.activate(key, presses > 1);
+        // It is about the row under the pointer, even if a search is on its
+        // way.
+        self.act_on_selected(key, presses > 1);
     }
 
     /// Runs what `key` does on the selected row. `repeat`: the key is held
     /// down or the click is part of a double click, so it can't confirm.
     fn activate(self: &Rc<Self>, key: Key, repeat: bool) {
+        // What is on show answers an earlier query: the key waits.
+        if self.stale.get() && self.view() == View::List && !self.open.borrow().busy {
+            self.waiting_key.set(Some(key));
+            return;
+        }
+        self.act_on_selected(key, repeat);
+    }
+
+    fn act_on_selected(self: &Rc<Self>, key: Key, repeat: bool) {
         if self.open.borrow().busy {
             return;
         }
         if repeat && key == Key::Enter && self.open.borrow().open_with.is_some() {
-            return;
-        }
-        // What is on show answers an earlier query: the key waits.
-        if self.stale.get() && self.view() == View::List {
-            self.waiting_key.set(Some(key));
             return;
         }
         // Nothing typed finds this tile, so Enter is not about it.

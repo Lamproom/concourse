@@ -535,6 +535,11 @@ impl TileView {
             self.last_note_tone.set(Some(s.note_tone));
         }
         let prev_armed = self.last_armed.replace(s.armed);
+        if prev_armed.is_some() != s.armed.is_some() {
+            // Busy machines may not squeeze out what a second press does.
+            let room = if s.armed.is_some() { 36 } else { -1 };
+            self.note.set_width_chars(room);
+        }
         let mut last_off = self.last_off.borrow_mut();
         let same_len = last_off.len() == self.slots.len();
         for (i, slot) in self.slots.iter().enumerate() {
