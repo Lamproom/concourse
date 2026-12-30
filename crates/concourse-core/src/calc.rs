@@ -126,6 +126,9 @@ fn lex<'a>(s: &'a str) -> Option<Vec<Tok<'a>>> {
 struct P<'a> {
     t: Vec<Tok<'a>>,
     i: usize,
+    /// A step came out far smaller than what went into it, so its last
+    /// digits are rounding: 19.99 - 20 + 0.01, sin(pi).
+    lost: bool,
 }
 
 impl<'a> P<'a> {
@@ -142,10 +145,9 @@ impl<'a> P<'a> {
         while let Some(Tok::Op(c @ ('+' | '-'))) = self.peek() {
             self.i += 1;
             let r = self.term()?;
-            let sum = if c == '+' { v + r } else { v - r };
-            // What is left of 0.1 + 0.2 - 0.3 is rounding, not a result.
-            let noise = sum.fract() != 0.0 && sum.abs() < 1e-15 * v.abs().max(r.abs());
-            v = if noise { 0.0 } else { sum };
+            let size = v.abs().max(r.abs());
+            v = if c == '+' { v + r } else { v - r };
+            self.lost |= v.abs() < 1e-3 * size;
         }
         Some(v)
     }
@@ -235,15 +237,12 @@ impl<'a> P<'a> {
                     *dst = src.to_ascii_lowercase();
                 }
                 let name = &lower[..n.len()];
-                // sin(pi) is 0: its pi is only as near as an `f64` gets.
-                let dust = (1e-15 * a.abs()).min(1e-9);
-                let turn = |v: f64| if v.abs() < dust { 0.0 } else { v };
-                Some(match (name, b) {
+                let v = match (name, b) {
                     (b"sqrt", None) => a.sqrt(),
                     (b"abs", None) => a.abs(),
-                    (b"sin", None) => turn(a.sin()),
-                    (b"cos", None) => turn(a.cos()),
-                    (b"tan", None) => turn(a.tan()),
+                    (b"sin", None) => a.sin(),
+                    (b"cos", None) => a.cos(),
+                    (b"tan", None) => a.tan(),
                     (b"ln", None) => a.ln(),
                     (b"log", None) => a.log10(),
                     (b"log2", None) => a.log2(),
@@ -255,7 +254,9 @@ impl<'a> P<'a> {
                     (b"max", Some(b)) => a.max(b),
                     (b"pow", Some(b)) => a.powf(b),
                     _ => return None,
-                })
+                };
+                self.lost |= v.abs() < 1e-9 * a.abs() && matches!(name, b"sin" | b"cos" | b"tan");
+                Some(v)
             }
             _ => None,
         }
@@ -273,9 +274,17 @@ pub fn eval(s: &str) -> Option<f64> {
     if t.is_empty() {
         return None;
     }
-    let mut p = P { t, i: 0 };
+    let (i, lost) = (0, false);
+    let mut p = P { t, i, lost };
     let v = p.expr()?;
-    (p.i == p.t.len() && v.is_finite()).then_some(v)
+    if p.i != p.t.len() || !v.is_finite() {
+        return None;
+    }
+    // Ten places are all such a result has.
+    if p.lost {
+        return format!("{v:.10}").parse().ok();
+    }
+    Some(v)
 }
 
 /// Evaluates `s` only when it looks like math rather than a word search.
@@ -333,10 +342,10 @@ pub fn format(v: f64) -> String {
         return format!("{}", v as i128);
     }
     // An `f64` holds 15 digits for certain. A result past the point needs no
-    // more than ten of them there, and one with 16 before it keeps all.
+    // more than ten of them there, and a very long one keeps all it has.
     let whole = size.log10().floor().max(-1.0) as i32 + 1;
     let digits = match whole {
-        16 => 17,
+        14..=16 => 17,
         _ => (whole + 10).clamp(10, 15) as usize,
     };
     let Ok(short) = format!("{v:.*e}", digits - 1).parse::<f64>() else {
@@ -384,7 +393,10 @@ mod tests {
         assert_eq!(e("1/3"), "0.3333333333");
         assert_eq!(e("1/2^40"), "9.094947018e-13");
         assert_eq!(e("0.1+0.2-0.3"), "0");
-        assert_eq!(e("1-0.9-0.1"), "0");
+        assert_eq!(e("19.99-20+0.01"), "0");
+        assert_eq!(e("(10.1-10)*10-1"), "0");
+        assert_eq!(e("1000000.1-1000000"), "0.1");
+        assert_eq!(e("(1.6e-19+3.2e-19)*1e19"), "4.8");
         assert_eq!(e("sin(pi) + cos(pi/2)"), "0");
         assert_eq!(e("1e15+1-1e15"), "1");
         assert_eq!(e("1e16/3"), "3333333333333333.5");
