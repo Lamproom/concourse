@@ -241,6 +241,28 @@ fn json<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> Option<T> 
     }
 }
 
+/// [`json`] for a tool whose exit code says how things stand and not whether
+/// it answered: its stdout counts either way.
+fn json_any_exit<T: serde::de::DeserializeOwned>(name: &str, args: &[&str]) -> Option<T> {
+    let prog = paths::program(name);
+    if !prog.exists() {
+        return None;
+    }
+    let p = prog.display().to_string();
+    let mut argv = vec![p.as_str()];
+    argv.extend_from_slice(args);
+    let why = match proc::output_any(&argv, LIMIT) {
+        Ok((status, out, err)) => match serde_json::from_str(&out) {
+            Ok(v) => return Some(v),
+            Err(_) if !status.success() && !err.trim().is_empty() => err.trim().to_string(),
+            Err(e) => e.to_string(),
+        },
+        Err(e) => e,
+    };
+    eprintln!("concourse-board: {name} {}: {why}", args.join(" "));
+    None
+}
+
 pub fn apps() -> Part {
     let data_dirs = desktop::data_dirs();
     let app_dirs: Vec<PathBuf> = data_dirs.iter().map(|d| d.join("applications")).collect();
@@ -332,14 +354,11 @@ pub fn binds() -> Part {
 /// What `lamproom-session` says leaving would cut off, or nothing when it is
 /// not installed or does not answer.
 pub fn preflight(how: Leave) -> Option<power::Preflight> {
-    // It exits with a failure when something blocks, and says what on stdout.
-    let prog = paths::program("lamproom-session");
-    let mut c = proc::command(&prog.display().to_string());
-    c.args(["preflight", "--action", how.name(), "--json"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let out = c.output().ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    // It exits with a failure when something blocks.
+    json_any_exit(
+        "lamproom-session",
+        &["preflight", "--action", how.name(), "--json"],
+    )
 }
 
 /// Switchyard's tasks and machines; neither when it does not answer.
@@ -353,7 +372,8 @@ pub fn yard() -> Part {
                     .collect::<Vec<_>>()
             })
         });
-        let sum_h = s.spawn(|| json::<YardSummary>("yard", &["summary"]));
+        // It exits 1 while something is red.
+        let sum_h = s.spawn(|| json_any_exit::<YardSummary>("yard", &["summary"]));
         let tasks = ls_h.join().ok().flatten();
         let summary = sum_h.join().ok().flatten();
         Part::YardAll { tasks, summary }
