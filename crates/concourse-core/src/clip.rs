@@ -784,6 +784,9 @@ pub fn image_kind(d: &[u8]) -> Option<Option<(u32, u32)>> {
 /// to know it by. A key's kinds of letters alternate far more than a path's
 /// or a long name's.
 fn aws_secret(w: &str) -> bool {
+    if w.len() != 40 {
+        return false;
+    }
     let kind = |b: u8| match b {
         b'a'..=b'z' => 1,
         b'A'..=b'Z' => 2,
@@ -792,8 +795,7 @@ fn aws_secret(w: &str) -> bool {
         _ => 0,
     };
     let kinds: Vec<u8> = w.bytes().map(kind).collect();
-    kinds.len() == 40
-        && !kinds.contains(&0)
+    !kinds.contains(&0)
         && (1..=3).all(|k| kinds.contains(&k))
         && kinds.windows(2).filter(|p| p[0] != p[1]).count() >= 16
 }
