@@ -365,6 +365,8 @@ struct Open {
     privacy: OpenPrivacy,
     /// The actions of this row are listed instead of the rows.
     acts_of: Option<Item>,
+    /// The row it was opened from.
+    acts_row: usize,
     /// Inline "Open with..." menu state for a file row.
     open_with: Option<OpenWithState>,
     busy: bool,
@@ -397,6 +399,8 @@ pub struct Board {
     prev_selected: Cell<Option<(ActiveView, usize)>>,
     active_view: Cell<ActiveView>,
     scroll_queued: Cell<bool>,
+    /// The list is a new one: bring its selected row into view.
+    scroll_due: Cell<bool>,
     row_slots: RefCell<Vec<RowSlot>>,
     symbols_grid: RefCell<SymbolsGrid>,
     symbol_inspector: RefCell<SymbolInspector>,
@@ -782,6 +786,7 @@ impl Board {
             prev_selected: Cell::new(None),
             active_view: Cell::new(ActiveView::Rows),
             scroll_queued: Cell::new(false),
+            scroll_due: Cell::new(false),
             row_slots: RefCell::new(vec![]),
             symbols_grid,
             symbol_inspector,
@@ -920,9 +925,20 @@ impl Board {
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let w = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, mods| match w.upgrade() {
-            Some(d) => d.key(key, mods),
-            None => glib::Propagation::Proceed,
+        keys.connect_key_pressed(move |ctl, key, _, mods| {
+            let Some(d) = w.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let done = d.key(key, mods);
+            if done == glib::Propagation::Proceed && d.types(key, mods) {
+                // Text selected in the preview took the focus: typing still
+                // searches.
+                d.entry.grab_focus_without_selecting();
+                if d.entry.delegate().is_some_and(|text| ctl.forward(&text)) {
+                    return glib::Propagation::Stop;
+                }
+            }
+            done
         });
         let w = Rc::downgrade(self);
         keys.connect_key_released(move |_, key, _, _| {
@@ -1396,6 +1412,14 @@ impl Board {
                         d.rebuild_repo_rows(&cfg);
                         ch = true;
                     }
+                    // Jobs of a Switchyard that went quiet would stand in for
+                    // the ones it runs now.
+                    let running = summary.as_ref().map(YardSummary::running);
+                    let running = running.unwrap_or_default();
+                    if d.running != running {
+                        d.running = running;
+                        ch = true;
+                    }
                     if let Some(s) = summary
                         && d.summary.as_ref() != Some(&s)
                     {
@@ -1411,14 +1435,6 @@ impl Board {
                         let open: Vec<Card> = v.iter().filter(|c| c.open()).cloned().collect();
                         d.card_rows = rows::cards(&open);
                         d.open_cards = open;
-                    // Jobs of a Switchyard that went quiet would stand in for
-                    // the ones it runs now.
-                    let running = summary.as_ref().map(YardSummary::running);
-                    let running = running.unwrap_or_default();
-                    if d.running != running {
-                        d.running = running;
-                        ch = true;
-                    }
                         d.cards = v;
                         d.rebuild_repo_rows(&cfg);
                         true
@@ -1716,6 +1732,7 @@ impl Board {
             d.preflight = None;
             d.asked.remove("docs");
             d.asked.remove("clips");
+            d.asked.remove("reindex");
             d.state = polled_state;
             if d.state.is_some() {
                 d.asked.insert("daemon", Instant::now());
@@ -1742,6 +1759,7 @@ impl Board {
                 dmenu_rows,
                 privacy,
                 acts_of: None,
+                acts_row: 0,
                 open_with: None,
                 busy: false,
                 cwd,
@@ -2436,11 +2454,15 @@ impl Board {
                         out.extend(order.into_iter().map(|i| all_refs[i].clone()));
                         if q.text.chars().count() >= 3 && d.files.is_some() {
                             // Search runs off-thread once typing pauses.
+                            // Rows of the index before this one stay until
+                            // the new one is searched.
                             let hits = self.mixed_files.borrow();
-                            if hits.0 == d.files_ver && hits.1 == q.text {
+                            if hits.1 == q.text {
                                 out.extend(hits.2.iter().cloned());
-                            } else {
-                                drop(hits);
+                            }
+                            let current = hits.0 == d.files_ver && hits.1 == q.text;
+                            drop(hits);
+                            if !current {
                                 let already_inflight = self.files_inflight.borrow().as_ref()
                                     == Some(&(true, d.files_ver, q.text.clone(), MIXED_FILES));
                                 if !already_inflight {
@@ -2473,10 +2495,10 @@ impl Board {
                     if cached.0 == d.files_ver && cached.1 == q.text && cached.2 == max {
                         cached.3.clone()
                     } else {
-                        let fallback = if cached.0 == d.files_ver && !cached.3.is_empty() {
-                            cached.3.clone()
-                        } else {
+                        let fallback = if cached.3.is_empty() {
                             vec![say("Searching files…", "")]
+                        } else {
+                            cached.3.clone()
                         };
                         drop(cached);
                         self.stale.set(true);
@@ -3071,7 +3093,10 @@ impl Board {
             _ => count_str,
         };
         self.count_label.set_text(&count_text);
-        if mode != base && mode != Mode::All {
+        if !in_open_with
+            && base != Mode::Dmenu
+            && self.entry.placeholder_text().as_deref() != Some(mode.placeholder())
+        {
             self.entry.set_placeholder_text(Some(mode.placeholder()));
         }
         let show_rail = !in_acts && !in_open_with && !alt_tab && mode != Mode::Dmenu;
@@ -3161,6 +3186,7 @@ impl Board {
             ActiveView::Rows
         };
         self.set_active_view(next_view);
+        self.ask_anew(&items);
         *self.shown.borrow_mut() = items;
         self.mark_selected();
         self.update_preview();
@@ -3180,13 +3206,23 @@ impl Board {
         }
     }
 
+    /// Forgets a first press when what it asked about has changed: a job that
+    /// started since was never shown.
+    fn ask_anew(&self, next: &[Item]) {
+        let armed = self.again.borrow().armed(Instant::now()).map(String::from);
+        if let Some(armed) = armed
+            && find_again_action(&self.shown.borrow(), &armed) != find_again_action(next, &armed)
+        {
+            self.again.borrow_mut().reset();
+        }
+    }
+
     /// Keeps the selection on its row when the list changes by itself (a new
     /// clip, a window that opened): on a list, once it was moved by hand, or
     /// where Enter acts on what is there, once the list has settled.
     fn follow(&self, items: &[Item], mode: Mode, text: &str) {
         let key = {
             let o = self.open.borrow();
-        self.ask_anew(&items);
             format!(
                 "{mode:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{text}",
                 o.base,
@@ -3203,20 +3239,10 @@ impl Board {
             *self.rows_key.borrow_mut() = key;
             self.rows_since.set(Instant::now());
             self.anchored.set(false);
+            self.scroll_due.set(true);
             return;
         }
         let settled = matches!(mode, Mode::Clip | Mode::Windows | Mode::Notifs)
-    /// Forgets a first press when what it asked about has changed: a job that
-    /// started since was never shown.
-    fn ask_anew(&self, next: &[Item]) {
-        let armed = self.again.borrow().armed(Instant::now()).map(String::from);
-        if let Some(armed) = armed
-            && find_again_action(&self.shown.borrow(), &armed) != find_again_action(next, &armed)
-        {
-            self.again.borrow_mut().reset();
-        }
-    }
-
             && self.rows_since.get().elapsed() >= SETTLED;
         if !(self.anchored.get() || settled) || self.view() == View::Tiles {
             return;
@@ -3225,13 +3251,7 @@ impl Board {
         let Some(was) = shown.get(self.selected.get()) else {
             return;
         };
-        // Two windows of one app share an id; what Enter does tells them apart.
-        let enter = |it: &Item| it.action_for(Key::Enter).map(|a| a.action.clone());
-        let at = items
-            .iter()
-            .position(|it| it.id == was.id && enter(it) == enter(was))
-            .or_else(|| items.iter().position(|it| it.id == was.id));
-        if let Some(i) = at {
+        if let Some(i) = row_now(items, was) {
             self.selected.set(i);
         }
     }
@@ -4275,6 +4295,9 @@ impl Board {
     }
 
     fn card(self: &Rc<Self>, which: &str) {
+        if self.open.borrow().busy {
+            return;
+        }
         let prog = |n: &str| paths::program(n).display().to_string();
         let action = match which {
             "TIMETABLE" => {
@@ -4295,9 +4318,6 @@ impl Board {
             "SWITCHYARD" => Action::spawn(&[prog("yard"), "show".into(), "--center".into()]),
             "TANNOY" => Action::spawn(&[prog("tannoy"), "play-pause".into()]),
             "LOGBOOK" => Action::Mode(Mode::Transcripts),
-        if self.open.borrow().busy {
-            return;
-        }
             _ => return,
         };
         let it = Item::new(format!("card:{which}"), Source::Verb, which);
@@ -4490,9 +4510,11 @@ impl Board {
         {
             old.remove_css_class("selected");
         }
+        // The same row redrawn stays where the wheel left it.
+        let moved = self.scroll_due.take() || prev != Some((view, sel));
         if let Some(new) = self.widget_for(view, sel) {
             new.add_css_class("selected");
-            if !self.scroll_queued.replace(true) {
+            if moved && !self.scroll_queued.replace(true) {
                 let w = Rc::downgrade(self);
                 glib::idle_add_local_once(move || {
                     let Some(d) = w.upgrade() else { return };
@@ -4593,6 +4615,22 @@ impl Board {
         self.select(next);
     }
 
+    /// Up or Down on a grid. The first and last rows have nothing past them.
+    fn step_row(self: &Rc<Self>, cols: usize, down: bool) {
+        let (at, last) = (
+            self.selected.get(),
+            self.shown.borrow().len().saturating_sub(1),
+        );
+        let to = if !down {
+            at.checked_sub(cols)
+        } else {
+            (at / cols < last / cols).then(|| (at + cols).min(last))
+        };
+        if let Some(to) = to {
+            self.select(to);
+        }
+    }
+
     fn select(self: &Rc<Self>, i: usize) {
         self.selected.set(i);
         self.anchored.set(true);
@@ -4643,6 +4681,20 @@ impl Board {
         true
     }
 
+    /// Whether `key` would write in the search box, were the focus there.
+    fn types(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {
+        let chord = gdk::ModifierType::CONTROL_MASK
+            | gdk::ModifierType::ALT_MASK
+            | gdk::ModifierType::SUPER_MASK;
+        let writes =
+            key == gdk::Key::BackSpace || key.to_unicode().is_some_and(|c| !c.is_control());
+        writes
+            && !mods.intersects(chord)
+            && self.view() == View::List
+            && !gtk::prelude::GtkWindowExt::focus(self.drawer.window())
+                .is_some_and(|f| f.is_ancestor(&self.entry) || f == self.entry)
+    }
+
     fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
         use gdk::Key as K;
         let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
@@ -4687,20 +4739,24 @@ impl Board {
                 if self.open.borrow().open_with.is_some() {
                     self.leave_open_with();
                 } else if self.open.borrow().acts_of.is_some() {
-                    self.open.borrow_mut().acts_of = None;
-                    self.selected.set(0);
-                    self.render();
+                    self.leave_acts();
                 } else {
                     self.drawer.close(Close::Escape);
                 }
                 stop
             }
             K::Down | K::KP_Down => {
-                self.step(grid_cols.unwrap_or(1), false);
+                match grid_cols {
+                    Some(cols) => self.step_row(cols as usize, true),
+                    None => self.step(1, false),
+                }
                 stop
             }
             K::Up | K::KP_Up => {
-                self.step(-grid_cols.unwrap_or(1), false);
+                match grid_cols {
+                    Some(cols) => self.step_row(cols as usize, false),
+                    None => self.step(-1, false),
+                }
                 stop
             }
             K::Right | K::KP_Right if grid_cols.is_some() && self.entry.text().is_empty() => {
@@ -4853,11 +4909,12 @@ impl Board {
             self.leave_open_with();
             return;
         }
+        if self.open.borrow().acts_of.is_some() {
+            self.leave_acts();
+            return;
+        }
         let cur = self.shown.borrow().get(self.selected.get()).cloned();
-        let leaving = self.open.borrow().acts_of.is_some();
-        if leaving {
-            self.open.borrow_mut().acts_of = None;
-        } else if let Some(it) = cur
+        if let Some(it) = cur
             .as_ref()
             .filter(|it| it.source == Source::File && it.id.starts_with("file:"))
             .cloned()
@@ -4865,13 +4922,33 @@ impl Board {
             self.enter_open_with(it);
             return;
         } else if let Some(it) = cur.filter(|it| it.acts.len() > 1) {
-            self.open.borrow_mut().acts_of = Some(it);
+            let mut o = self.open.borrow_mut();
+            o.acts_of = Some(it);
+            o.acts_row = self.selected.get();
         } else {
             return;
         }
         self.preview.reset(false);
         self.selected.set(0);
         self.render();
+    }
+
+    /// Back from a row's actions to the row.
+    fn leave_acts(self: &Rc<Self>) {
+        let Some((it, row)) = ({
+            let mut o = self.open.borrow_mut();
+            let row = o.acts_row;
+            o.acts_of.take().map(|it| (it, row))
+        }) else {
+            return;
+        };
+        self.preview.reset(false);
+        self.selected.set(row);
+        self.render();
+        let at = row_now(&self.shown.borrow(), &it);
+        if let Some(i) = at.filter(|i| *i != self.selected.get()) {
+            self.select(i);
+        }
     }
 
     fn enter_open_with(self: &Rc<Self>, it: Item) {
@@ -5082,6 +5159,13 @@ impl Board {
             self.history_saver.send(snap);
         }
         let closes = action.closes();
+        // Its row goes or changes, so the actions listed for it do too.
+        if matches!(
+            action,
+            Action::ClipForget(_) | Action::ClipPin(_) | Action::CloseWindow(_)
+        ) {
+            self.leave_acts();
+        }
         let mut paste = false;
         let result: Result<(), String> = match action {
             Action::Spawn { argv, dir } => concourse_core::proc::detach(&argv, dir.as_deref())
@@ -5279,8 +5363,18 @@ impl Board {
                 Ok(())
             }
             Action::Query(q) => {
+                // Its prefix is read only by the mixed box.
+                {
+                    let mut o = self.open.borrow_mut();
+                    o.base = Mode::All;
+                    o.acts_of = None;
+                }
+                self.selected.set(0);
+                self.suppress_changed.set(true);
                 self.entry.set_text(&q);
+                self.suppress_changed.set(false);
                 self.entry.set_position(-1);
+                self.render();
                 Ok(())
             }
             Action::Mode(m) => {
@@ -5522,6 +5616,21 @@ fn clip_hits(
         .into_iter()
         .map(|i| kept[i].clone())
         .collect()
+}
+
+/// Where the row `was` is now. Two windows of one app share an id: what Enter
+/// does tells them apart, and one that closed leaves its place to the next.
+fn row_now(items: &[Item], was: &Item) -> Option<usize> {
+    let enter = |it: &Item| it.action_for(Key::Enter).map(|a| a.action.clone());
+    let same = |it: &Item| it.id == was.id;
+    items
+        .iter()
+        .position(|it| same(it) && enter(it) == enter(was))
+        .or_else(|| {
+            (was.source != Source::Window)
+                .then(|| items.iter().position(same))
+                .flatten()
+        })
 }
 
 fn find_again_action(items: &[Item], armed: &str) -> Option<Action> {
