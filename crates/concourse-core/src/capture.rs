@@ -80,10 +80,11 @@ pub fn parse(input: &str, docs: &[Doc], cfg: &Notes, now: f64) -> Option<Capture
         // `@"a note.md"#heading text`: a quoted name may hold spaces and `#`.
         let quoted = rest.strip_prefix('"').and_then(|r| r.split_once('"'));
         let (note_q, spec, body) = match quoted {
-            Some((name, rest)) => {
+            Some((name, rest)) if rest.starts_with('#') => {
                 let (spec, body) = split_target_body(rest);
                 (Some(name.trim()), spec, body)
             }
+            Some((name, rest)) => (Some(name.trim()), "", rest),
             None => {
                 let (spec, body) = split_target_body(rest);
                 (None, spec, body)
@@ -191,6 +192,10 @@ fn starts_with_lower(a: &str, b_lower: &str) -> bool {
 }
 
 fn resolve_doc<'a>(q: &str, docs: &'a [Doc]) -> Option<&'a Doc> {
+    // TODO.md and todo.md may both be there.
+    if let Some(d) = docs.iter().find(|d| d.rel == q) {
+        return Some(d);
+    }
     let ql = q.to_lowercase();
     let mut tier2: Option<&'a Doc> = None;
     let mut tier3: Option<&'a Doc> = None;
@@ -644,6 +649,7 @@ mod tests {
         let docs = [
             doc("a/README.md"),
             doc("b/README.md"),
+            doc("b/readme.md"),
             doc("c d/to do #1.md"),
         ];
         let cfg = Notes::default();
