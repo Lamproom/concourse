@@ -573,7 +573,7 @@ pub fn doctor() -> i32 {
         None => check(
             false,
             "compositor IPC",
-            "no Hyprland, sway, or niri socket answered",
+            "no Hyprland, sway, niri, or Roadbed socket answered",
         ),
     }
     let board = paths::sibling("concourse-board");

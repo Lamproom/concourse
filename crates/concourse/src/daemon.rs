@@ -1298,7 +1298,7 @@ impl Inner {
     }
 }
 
-/// Takes niri's answer to whether the screen is cast.
+/// Takes niri's or Roadbed's answer to whether the screen is cast.
 fn hear_niri(d: &Shared, status: &bar_anchor::ScreencastStatus) {
     let active = matches!(status, bar_anchor::ScreencastStatus::Active { .. });
     let changed = d
@@ -1366,7 +1366,7 @@ fn watch_compositor_screencast(d: Shared) {
                 | bar_anchor::ScreencastStatus::Inactive),
             ) => {
                 hear_niri(&d, &status);
-                if let Some(sock) = bar_anchor::niri::socket()
+                if let Some(sock) = bar_anchor::wm::niri_like_socket()
                     && let Ok(mut s) = UnixStream::connect(&sock)
                     && std::io::Write::write_all(&mut s, b"\"EventStream\"\n").is_ok()
                 {
@@ -1386,7 +1386,7 @@ fn watch_compositor_screencast(d: Shared) {
                     }
                 }
                 // The stream ended. The last word stands for the 2 s until
-                // niri is asked again, so a cast that goes on never blinks.
+                // the compositor is asked again, so a cast that goes on never blinks.
             }
             Ok(bar_anchor::ScreencastStatus::Unsupported { compositor, reason }) => {
                 if !logged_unsupported {
@@ -1405,7 +1405,7 @@ fn watch_compositor_screencast(d: Shared) {
                 std::thread::sleep(Duration::from_secs(30));
                 continue;
             }
-            // Nothing says a niri cast still runs, and niri may be gone.
+            // Nothing says a cast still runs, and the compositor may be gone.
             Err(_) => hear_niri(&d, &bar_anchor::ScreencastStatus::Inactive),
         }
         std::thread::sleep(Duration::from_secs(2));
