@@ -385,6 +385,8 @@ struct Open {
 pub struct Board {
     app: gtk::Application,
     drawer: Rc<Drawer>,
+    #[cfg(test)]
+    panel: gtk::Box,
     tx: async_channel::Sender<Msg>,
     pool: WorkerPool,
     history_saver: HistorySaver,
@@ -920,6 +922,8 @@ impl Board {
             scroller,
             preview,
             footer,
+            #[cfg(test)]
+            panel,
         });
         *weak_board.borrow_mut() = Some(Rc::downgrade(&d));
         {
@@ -6413,4 +6417,74 @@ fn alt_held(w: &gtk::ApplicationWindow) -> bool {
         .default_seat()
         .and_then(|s| s.keyboard())
         .is_some_and(|k| k.modifier_state().contains(gdk::ModifierType::ALT_MASK))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_has_no_hex_colors() {
+        assert_eq!(
+            bar_anchor::kit::has_hex_color(APP_CSS),
+            None,
+            "style.css must use only @ba_* tokens"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg = bar_anchor::config::Config {
+                scale,
+                ..bar_anchor::config::Config::default()
+            };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let (tx, _rx) = async_channel::unbounded();
+            let b = Board::new(&app, tx, true, false);
+            if is_large {
+                b.drawer.window().add_css_class("scale-large");
+            }
+            b.drawer.window().present();
+            pump(40);
+            let base_w = b.cfg.borrow().board.width;
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            bar_anchor::kit::assert_width_fit(&b.panel, cap, scale_name);
+            bar_anchor::kit::assert_font_floor(&b.panel, floor, scale_name);
+            b.drawer.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
+    }
 }

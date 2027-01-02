@@ -20,9 +20,8 @@ libc.workspace = true
 # ignore, watches and serves the Wayland clipboard, and sends the paste chord
 # via zwp-virtual-keyboard-v1; elsewhere these are stubs.
 [target.'cfg(target_os = "linux")'.dependencies]
-bar-anchor = { workspace = true, features = ["screencast"] }
+bar-anchor = { workspace = true, features = ["screencast", "clipboard", "paste"] }
 ignore = "0.4"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-wayland-protocols-misc = { version = "0.3", features = ["client"] }

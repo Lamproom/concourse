@@ -15,10 +15,11 @@ pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 #[allow(dead_code)]
 pub(crate) const MAX_BYTES: usize = 32 * 1024 * 1024;
 
-pub(crate) const PASSWORD_HINT_MIME: &str = "x-kde-passwordManagerHint";
+pub(crate) use bar_anchor::clipboard::{
+    PASSWORD_HINT_MIME, TEXT_MIMES as TEXT_PRIORITY, is_secret_hint,
+};
 pub(crate) const OWNED_MIME: &str = "application/x-concourse-owned";
 
-const TEXT_PRIORITY: &[&str] = &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
 const IMAGE_PRIORITY: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,31 +86,6 @@ pub(crate) fn decide_selection(mimes: &[String]) -> SelectionAction {
     }
 }
 
-/// Returns `true` when an `x-kde-passwordManagerHint` payload should be
-/// treated as secret (fails closed on timeout, read error, empty, or unknown).
-/// Only an explicit `"public"` value allows recording.
-pub(crate) fn is_secret_hint(raw: Option<&[u8]>) -> bool {
-    let Some(bytes) = raw else {
-        return true;
-    };
-    let mut s = bytes;
-    while let Some(&b) = s.first() {
-        if b == 0 || b.is_ascii_whitespace() {
-            s = &s[1..];
-        } else {
-            break;
-        }
-    }
-    while let Some(&b) = s.last() {
-        if b == 0 || b.is_ascii_whitespace() {
-            s = &s[..s.len() - 1];
-        } else {
-            break;
-        }
-    }
-    !s.eq_ignore_ascii_case(b"public")
-}
-
 pub(crate) fn copy_mimes(mime: Option<&str>) -> Vec<&str> {
     match mime.filter(|m| !m.is_empty()) {
         Some(m) => vec![m, OWNED_MIME],
@@ -126,18 +102,20 @@ pub(crate) fn copy_mimes(mime: Option<&str>) -> Vec<&str> {
 mod linux {
     use super::*;
     use crate::{daemon, store};
+    use bar_anchor::clipboard::{
+        EventFd, connect_wayland, make_pipe, read_fd_limited, roundtrip_timeout, write_fd_timeout,
+    };
     use concourse_core::clip::{Copied, SLOWEST_COPY, Store};
     use concourse_core::{paths, time};
     use std::io::ErrorKind;
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::os::unix::net::UnixStream;
+    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
     use wayland_client::backend::{ObjectId, WaylandError};
     use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
     use wayland_client::{
-        Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop, event_created_child,
+        Connection, Dispatch, Proxy, QueueHandle, delegate_noop, event_created_child,
     };
     use wayland_protocols::ext::data_control::v1::client::{
         ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
@@ -162,53 +140,6 @@ mod linux {
     const INIT_TIMEOUT: Duration = Duration::from_secs(2);
     const COPY_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-    struct EventFd(OwnedFd);
-
-    impl EventFd {
-        fn new() -> std::io::Result<Self> {
-            // SAFETY: creating an owned non-blocking cloexec eventfd.
-            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // SAFETY: `fd` is a fresh unique fd returned by `eventfd`.
-            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
-        }
-
-        fn signal(&self) {
-            let one = 1u64;
-            // SAFETY: writing 8 bytes to our non-blocking eventfd.
-            unsafe {
-                libc::write(
-                    self.0.as_raw_fd(),
-                    (&one as *const u64).cast::<libc::c_void>(),
-                    std::mem::size_of::<u64>(),
-                );
-            }
-        }
-
-        fn drain(&self) {
-            let mut val = 0u64;
-            loop {
-                // SAFETY: reading 8 bytes from our non-blocking eventfd.
-                let n = unsafe {
-                    libc::read(
-                        self.0.as_raw_fd(),
-                        (&mut val as *mut u64).cast::<libc::c_void>(),
-                        std::mem::size_of::<u64>(),
-                    )
-                };
-                if n <= 0 {
-                    break;
-                }
-            }
-        }
-
-        fn as_raw_fd(&self) -> RawFd {
-            self.0.as_raw_fd()
-        }
-    }
-
     struct CounterGuard(Arc<AtomicUsize>);
 
     impl Drop for CounterGuard {
@@ -226,164 +157,6 @@ mod linux {
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return Some(CounterGuard(counter.clone())),
                 Err(next) => cur = next,
-            }
-        }
-    }
-
-    fn set_nonblock(fd: RawFd) -> bool {
-        // SAFETY: `fd` is a valid owned descriptor.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 {
-                return false;
-            }
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) == 0
-        }
-    }
-
-    fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid 2-element output array for `pipe2`.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were freshly created by `pipe2`.
-        let rfd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let wfd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        if !set_nonblock(rfd.as_raw_fd()) {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok((rfd, wfd))
-    }
-
-    /// Reads to the end, giving up after `idle` without a byte or `total`
-    /// altogether.
-    fn read_fd_limited(
-        fd: OwnedFd,
-        max_bytes: usize,
-        idle: Duration,
-        total: Duration,
-    ) -> Option<Vec<u8>> {
-        let last = Instant::now() + total;
-        let mut deadline = last.min(Instant::now() + idle);
-        let raw = fd.as_raw_fd();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 8192];
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: raw,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to one valid `pollfd`.
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if rc < 0 {
-                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
-            if rc == 0 {
-                return None;
-            }
-            if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-                loop {
-                    let take = buf
-                        .len()
-                        .min(max_bytes.saturating_add(1).saturating_sub(out.len()));
-                    if take == 0 {
-                        return None;
-                    }
-                    // SAFETY: `buf[..take]` is valid writable memory.
-                    let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), take) };
-                    if n > 0 {
-                        let got = n as usize;
-                        if out.len().saturating_add(got) > max_bytes {
-                            return None;
-                        }
-                        out.extend_from_slice(&buf[..got]);
-                        deadline = last.min(Instant::now() + idle);
-                    } else if n == 0 {
-                        return Some(out);
-                    } else {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == ErrorKind::Interrupted {
-                            continue;
-                        }
-                        if err.kind() == ErrorKind::WouldBlock {
-                            break;
-                        }
-                        return None;
-                    }
-                }
-                if (pfd.revents & libc::POLLERR) != 0 {
-                    return None;
-                }
-            }
-        }
-    }
-
-    /// Writes all of `data`, giving up after `idle` in which nothing was read:
-    /// a slow reader still gets everything.
-    fn write_fd_timeout(fd: OwnedFd, data: &[u8], idle: Duration) {
-        let raw = fd.as_raw_fd();
-        if !set_nonblock(raw) {
-            return;
-        }
-        let mut deadline = Instant::now() + idle;
-        let mut off = 0usize;
-        while off < data.len() {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return;
-            }
-            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: raw,
-                events: libc::POLLOUT,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to one valid `pollfd`.
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if rc < 0 {
-                if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
-            }
-            if rc == 0 || (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-                return;
-            }
-            if (pfd.revents & libc::POLLOUT) != 0 {
-                loop {
-                    let rem_slice = &data[off..];
-                    // SAFETY: writing from valid immutable slice; handle EPIPE cleanly.
-                    let n = unsafe { libc::write(raw, rem_slice.as_ptr().cast(), rem_slice.len()) };
-                    if n > 0 {
-                        off += n as usize;
-                        if off >= data.len() {
-                            return;
-                        }
-                        deadline = Instant::now() + idle;
-                    } else if n == 0 {
-                        return;
-                    } else {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == ErrorKind::Interrupted {
-                            continue;
-                        }
-                        if err.kind() == ErrorKind::WouldBlock {
-                            break;
-                        }
-                        // EPIPE or other write failure: reader went away.
-                        return;
-                    }
-                }
             }
         }
     }
@@ -437,111 +210,6 @@ mod linux {
             };
             assert_eq!(slow(Duration::from_secs(10)).unwrap().len(), 10);
             assert!(slow(Duration::from_millis(200)).is_none());
-        }
-    }
-
-    /// Connects to Wayland using the environment first, falling back to the
-    /// first `wayland-*` socket in `$XDG_RUNTIME_DIR` without mutating env.
-    pub(crate) fn connect_wayland() -> Result<Connection, String> {
-        if let Ok(conn) = Connection::connect_to_env() {
-            return Ok(conn);
-        }
-        let rt = std::env::var_os("XDG_RUNTIME_DIR")
-            .ok_or_else(|| "Wayland unavailable (XDG_RUNTIME_DIR unset)".to_string())?;
-        let rt = std::path::PathBuf::from(rt);
-        let Ok(rd) = std::fs::read_dir(&rt) else {
-            return Err("Wayland unavailable (cannot read XDG_RUNTIME_DIR)".into());
-        };
-        let mut socks: Vec<std::path::PathBuf> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name();
-                let s = name.to_string_lossy();
-                (s.starts_with("wayland-") && !s.ends_with(".lock")).then_some(e.path())
-            })
-            .collect();
-        socks.sort();
-        for sock in socks {
-            if let Ok(stream) = UnixStream::connect(&sock)
-                && let Ok(conn) = Connection::from_socket(stream)
-            {
-                return Ok(conn);
-            }
-        }
-        Err("Wayland compositor socket not found".into())
-    }
-
-    /// Performs a Wayland display roundtrip bounded by `timeout`.
-    pub(crate) fn roundtrip_timeout<S>(
-        conn: &Connection,
-        queue: &mut EventQueue<S>,
-        state: &mut S,
-        is_done: impl Fn(&S) -> bool,
-        reset_done: impl FnOnce(&mut S),
-        timeout: Duration,
-    ) -> Result<(), String>
-    where
-        S: Dispatch<wl_callback::WlCallback, ()> + 'static,
-    {
-        reset_done(state);
-        let qh = queue.handle();
-        let _cb = conn.display().sync(&qh, ());
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(err) = conn.protocol_error() {
-                return Err(format!("Wayland protocol error: {err}"));
-            }
-            if is_done(state) {
-                return Ok(());
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err("Wayland roundtrip timed out".into());
-            }
-            if let Err(e) = conn.flush() {
-                match e {
-                    WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock => {}
-                    other => return Err(format!("Wayland flush failed: {other}")),
-                }
-            }
-            queue
-                .dispatch_pending(state)
-                .map_err(|e| format!("Wayland dispatch failed: {e}"))?;
-            if is_done(state) {
-                return Ok(());
-            }
-            let Some(guard) = queue.prepare_read() else {
-                continue;
-            };
-            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` points to one valid `pollfd`.
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                drop(guard);
-                if err.kind() == ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("Wayland poll failed: {err}"));
-            }
-            if rc == 0 {
-                drop(guard);
-                return Err("Wayland roundtrip timed out".into());
-            }
-            if let Err(e) = guard.read() {
-                match e {
-                    WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock => {}
-                    other => return Err(format!("Wayland read failed: {other}")),
-                }
-            }
-            queue
-                .dispatch_pending(state)
-                .map_err(|e| format!("Wayland dispatch failed: {e}"))?;
         }
     }
 
@@ -749,7 +417,7 @@ mod linux {
     #[derive(Clone)]
     pub struct ClipboardHandle {
         tx: mpsc::Sender<ClipCmd>,
-        wake: Arc<EventFd>,
+        wake: Option<Arc<EventFd>>,
     }
 
     impl ClipboardHandle {
@@ -762,7 +430,9 @@ mod linux {
                     reply: reply_tx,
                 })
                 .map_err(|_| "clipboard watcher thread stopped".to_string())?;
-            self.wake.signal();
+            if let Some(wake) = &self.wake {
+                wake.signal();
+            }
             reply_rx
                 .recv_timeout(COPY_REPLY_TIMEOUT)
                 .map_err(|_| "clipboard copy timed out".to_string())?
@@ -776,13 +446,11 @@ mod linux {
             Err(e) => {
                 eprintln!("concourse: eventfd (clipboard): {e}");
                 daemon::set_watcher(&d, Some(format!("clipboard eventfd: {e}")));
-                // Return a dummy disconnected handle; caller errors cleanly on copy.
+                // Return a disconnected handle; caller errors cleanly on copy.
                 let (dead_tx, _dead_rx) = mpsc::channel();
-                // SAFETY: fall back only if kernel eventfd creation failed; never polled.
-                let dummy = EventFd(unsafe { OwnedFd::from_raw_fd(libc::dup(0)) });
                 return ClipboardHandle {
                     tx: dead_tx,
-                    wake: Arc::new(dummy),
+                    wake: None,
                 };
             }
         };
@@ -791,7 +459,10 @@ mod linux {
             .name("concourse-clip".into())
             .spawn(move || run_watcher(d, rx, wake_bg))
             .expect("spawn concourse-clip thread");
-        ClipboardHandle { tx, wake }
+        ClipboardHandle {
+            tx,
+            wake: Some(wake),
+        }
     }
 
     #[derive(Default)]
@@ -1530,8 +1201,6 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{ClipboardHandle, probe_data_control, spawn};
-#[cfg(target_os = "linux")]
-pub(crate) use linux::{connect_wayland, roundtrip_timeout};
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Clone)]

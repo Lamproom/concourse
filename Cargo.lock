@@ -66,8 +66,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.17.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.17.0#8e208062c47022f85fd21fd03f77f61ab255d754"
+version = "0.18.1"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.18.1#ef6096511b2bf436dced52c3d7ab28cb6e76ef1d"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -80,6 +80,10 @@ dependencies = [
  "serde_json",
  "socket2",
  "toml",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -194,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "concourse"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "bar-anchor",
  "concourse-core",
@@ -204,13 +208,12 @@ dependencies = [
  "serde_json",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-misc",
  "wayland-protocols-wlr",
 ]
 
 [[package]]
 name = "concourse-board"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -224,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "concourse-core"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "bar-anchor",
  "libc",

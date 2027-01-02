@@ -162,7 +162,7 @@
   font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 0.8px;
-  padding: 1px 6px;
+  padding: 0.14em 0.50em 0.10em 0.50em;
   border-radius: 4px;
   background: @ba_well;
   border: 1px solid @ba_border;
@@ -258,21 +258,21 @@
   background: alpha(@ba_go, 0.12);
   border: 1px solid alpha(@ba_go, 0.45);
   border-radius: 5px;
-  padding: 1px 7px;
+  padding: 0.14em 0.58em 0.10em 0.58em;
 }
 .concourse .rows .row .meta.caution {
   color: @ba_caution;
   background: alpha(@ba_caution, 0.12);
   border: 1px solid alpha(@ba_caution, 0.45);
   border-radius: 5px;
-  padding: 1px 7px;
+  padding: 0.14em 0.58em 0.10em 0.58em;
 }
 .concourse .rows .row .meta.stop {
   color: @ba_stop;
   background: alpha(@ba_stop, 0.14);
   border: 1px solid alpha(@ba_stop, 0.50);
   border-radius: 5px;
-  padding: 1px 7px;
+  padding: 0.14em 0.58em 0.10em 0.58em;
 }
 .concourse .rows .row .tag {
   color: @ba_dim;
@@ -533,7 +533,7 @@
   background: alpha(@ba_violet, 0.12);
   border: 1px solid alpha(@ba_violet, 0.42);
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 0.14em 0.50em 0.10em 0.50em;
 }
 .concourse .preview .sec-chip {
   font-size: 0.85em;
@@ -542,7 +542,7 @@
   background: alpha(@ba_caution, 0.12);
   border: 1px solid alpha(@ba_caution, 0.45);
   border-radius: 5px;
-  padding: 1px 6px;
+  padding: 0.14em 0.50em 0.10em 0.50em;
 }
 .concourse .preview .diff-line {
   font-size: 0.96em;
@@ -594,7 +594,7 @@
   background: @ba_well;
   border: 1px solid alpha(@ba_accent, 0.45);
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 0.14em 0.50em 0.10em 0.50em;
 }
 .concourse .preview .mkind {
   font-size: 0.82em;
@@ -603,7 +603,7 @@
   background: alpha(@ba_caution, 0.12);
   border: 1px solid alpha(@ba_caution, 0.45);
   border-radius: 4px;
-  padding: 1px 6px;
+  padding: 0.14em 0.50em 0.10em 0.50em;
 }
 
 /* ---- symbols 8-column grid ---- */
@@ -771,7 +771,7 @@
   border: 1px solid @ba_border;
   border-bottom-width: 2px;
   border-radius: 5px;
-  padding: 1px 7px;
+  padding: 0.14em 0.58em 0.10em 0.58em;
   font-size: 0.96em;
   font-weight: bold;
 }
